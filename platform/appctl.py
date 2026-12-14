@@ -724,6 +724,10 @@ def egress_destination_refusal(inst, name, d):
     if t.get("through"):
         return (f"'{name}' goes through a tunnel app, a route out by construction. "
                 "It is refused while this instance is closed (RFC-0068 §3.3).")
+    if t.get("app"):
+        return (f"'{name}' calls another app of this tenant, whose own way out this "
+                "instance cannot see. It is refused while this instance is closed "
+                "(RFC-0068 §4, RFC-0146 §15).")
     if not egress_destination_allowed(d):
         return (f"'{name}' is not allowed for this closed tenant (RFC-0068 §4). "
                 "The server admin allows it: oaap tenant egress <label> "
@@ -849,7 +853,8 @@ def egress_allow_destination(tid, name, reason, who="root", role="root"):
     d = (dests.get(tid) or {}).get(name)
     if not d:
         raise EgressRefused(f"no destination '{name}' in this tenant")
-    if d.get("kind") == "tcp" or (d.get("target") or {}).get("through"):
+    if d.get("kind") == "tcp" or (d.get("target") or {}).get("through") \
+            or (d.get("target") or {}).get("app"):
         raise EgressRefused(f"'{name}' cannot be allowed: only an http destination "
                             "that does not go through a tunnel app passes the "
                             "gateway alone (RFC-0068 §4)")
@@ -1183,7 +1188,8 @@ def egress_facts(tid, t, reg=None, rule_check=None):
                 "read": egress_read_sentence(read) if read else "never",
                 "read_bad": not read or bool(read.get("refused")),
                 "bound": [k for k, _n in destination_bindings(reg, tid, dn)]})
-        elif d.get("kind") != "tcp" and not (d.get("target") or {}).get("through"):
+        elif d.get("kind") != "tcp" and not (d.get("target") or {}).get("through") \
+                and not (d.get("target") or {}).get("app"):
             f["allowable"].append({"name": dn, "target": dest_target_text(d)})
     f["other_bindings"] = [
         {"instance": n, "need": need, "destination": dn,
@@ -1960,6 +1966,10 @@ def write_destinations_caddy(reg=None):
                 continue
             via = (d.get("target") or {}).get("via")
             through = (d.get("target") or {}).get("through")
+            app_t = (d.get("target") or {}).get("app")
+            if app_t:
+                lines += _app_target_route(reg, name, inst, need, tid, app_t, n)
+                continue
             if through:
                 # RFC-0060 D4: a tunnel APP of this tenant, asked NOW --
                 # an instance that is gone, asleep or holds no tunnel is
@@ -2045,6 +2055,43 @@ def write_destinations_caddy(reg=None):
         f.write(text)
     os.replace(tmp, path)
     return True
+
+
+def _app_target_route(reg, name, inst, need, tid, local, n):
+    """The body of one binding to an `app` target (RFC-0146 §15).
+
+    No person goes along: every identity header is dropped. What the
+    target learns instead is WHO calls -- the gateway sets the source
+    headers itself, and every instance site strips them from a client,
+    so a flow can believe them. Only the declared path is reachable:
+    the listener's own matcher sees the CLEANED path (measured on
+    oaap-test 2026-12-14: every `..` and `%2e%2e` that would leave
+    /destinations/<need> got the 403 of the fallback), and a `..` left
+    inside is refused once more here before it is passed on."""
+    upstream, base, why = app_upstream(reg, tid, local)
+    if why:
+        return [f"\t\trespond {_caddy_quote(why)} 502", "\t}"]
+    app_id = str(inst.get("app_id") or "")
+    return (["\t\troute {"]
+            + strip_identity("\t\t\t")
+            + [f"\t\t\trequest_header -{h}" for h in SOURCE_HEADERS]
+            + [f"\t\t\turi strip_prefix /destinations/{need}",
+               f"\t\t\t@up{n} path_regexp (^|/)\\.\\.(/|$)",
+               f"\t\t\trespond @up{n} \"A call may not climb out of the path the "
+               f"app takes calls on.\" 400",
+               f"\t\t\trewrite * {base}{{uri}}",
+               f"\t\t\treverse_proxy http://{upstream} {{",
+               "\t\t\t\theader_up -X-Forwarded-For",
+               "\t\t\t\theader_up -X-Forwarded-Proto",
+               "\t\t\t\theader_up -X-Forwarded-Host",
+               # nothing of the caller's own credentials either: the target
+               # trusts the source headers, never a key the caller chose
+               "\t\t\t\theader_up -Authorization",
+               "\t\t\t\theader_up -Cookie",
+               f"\t\t\t\theader_up X-OAAP-Source-Instance {_caddy_quote(name)}",
+               f"\t\t\t\theader_up X-OAAP-Source-App {_caddy_quote(app_id or '-')}",
+               f"\t\t\t\theader_up X-OAAP-Source-Tenant {_caddy_quote(tid or '-')}",
+               "\t\t\t}", "\t\t}", "\t}"])
 
 
 def _propagation_route(name, inst, need, tid, dname):
@@ -5089,6 +5136,25 @@ def destination_add(tid, name, kind, target, auth_type="none", user="",
                 f"this tenant has no tunnel instance '{local}' -- an instance "
                 "whose app declares a service with tun: true (RFC-0060)")
         target_obj = {"through": f"{local}/{tname}"}
+    elif (target or "").strip().startswith("app:"):
+        # RFC-0146 §15 (F1 of RFC-0152 stage 5): another app of THIS tenant,
+        # called without a person, only under the path its manifest names
+        # (services.<s>.calls). The gateway is the only caller that reaches
+        # the container, so there is no credential to keep.
+        if kind != "http":
+            raise DestinationRefused("an app target is http only")
+        local = parse_app_target(target)
+        _k, inst = find_instance(load_registry(), tid, local)
+        if inst is None or not calls_service(inst):
+            raise DestinationRefused(
+                f"this tenant has no instance '{local}' that takes calls -- an "
+                "instance whose app declares a service with calls: /<path> "
+                "(manifest 0.31)")
+        if auth_type != "none":
+            raise DestinationRefused(
+                "an app target takes no credential: only the gateway reaches the "
+                "app, and it says which instance calls (X-OAAP-Source-Instance)")
+        target_obj = {"app": local}
     elif (target or "").strip().startswith("via:"):
         # oaap.net.connector 2.5: through a tunnel this node accepts.
         # HTTP only in 0.1, and only a tunnel of THIS tenant -- the
@@ -6233,6 +6299,8 @@ def dest_target_text(d):
     t = d.get("target") or {}
     if t.get("through"):
         return f"through {t['through']}"
+    if t.get("app"):
+        return f"app {t['app']}"
     return f"via {t['via']}" if t.get("via") else t.get("direct", "")
 
 
@@ -6244,6 +6312,49 @@ def parse_through(target):
         raise DestinationRefused("a tunnel-app target is through:<instance>/<name>, "
                                  f"both [a-z0-9-] (got '{t}')")
     return m.group(1), m.group(2)
+
+
+CALLS_PATH_RE = r"(/[A-Za-z0-9._~-]+)+"
+
+
+def parse_app_target(target):
+    """`app:<instance>` -> instance, or raise (RFC-0146 §15)."""
+    t = (target or "").strip()
+    m = re.fullmatch(rf"app:({DEST_NAME_RE})", t)
+    if not m:
+        raise DestinationRefused(f"an app target is app:<instance>, [a-z0-9-] (got '{t}')")
+    return m.group(1)
+
+
+def calls_service(inst):
+    """The service of an instance that takes calls without a person
+    (manifest 0.31 services.<s>.calls), or None. Only a path in the
+    recorded shape counts -- a hand-edited record opens nothing."""
+    for s in instance_services(inst or {}):
+        if (isinstance(s, dict) and isinstance(s.get("calls"), str)
+                and re.fullmatch(CALLS_PATH_RE, s["calls"]) and ".." not in s["calls"]):
+            return s
+    return None
+
+
+def app_upstream(reg, tid, local):
+    """(`container:port`, path, '') for an `app` target, or ('', '', the
+    sentence the caller gets instead). Asked every time the listener is
+    written, like a tunnel app (RFC-0146 §15)."""
+    _key, inst = find_instance(reg, tid, local)
+    if inst is None:
+        return "", "", (f"The instance '{local}' does not exist (any more) on this "
+                        "node (RFC-0146 §15).")
+    s = calls_service(inst)
+    if s is None:
+        return "", "", (f"The instance '{local}' takes no calls: its app declares "
+                        "no service with calls: /<path> (RFC-0146 §15).")
+    if is_rehearsal(inst):
+        return "", "", f"'{local}' is a rehearsal and takes no calls (RFC-0030)."
+    if is_standby(inst):
+        return "", "", (f"The instance '{local}' is asleep (standby) -- wake it to "
+                        "call it (RFC-0146 §15).")
+    return f"{s['container']}:{s.get('port') or inst.get('svc_port')}", s["calls"], ""
 
 
 def tunnel_service(inst):
@@ -7108,7 +7219,7 @@ def _read_file(path):
 # node already in the field, or every extension to the format becomes a
 # flag day for the whole fleet.
 MANIFEST_MAJOR = 0
-MANIFEST_MINOR = 30     # 0.30 adds 'apis' (an app's own API as an offering, RFC-0147 §11, runtime 2.51); 0.29 adds routes[].may_be_public (RFC-0146 §14, runtime 2.50); 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
+MANIFEST_MINOR = 31     # 0.31 adds services.<s>.calls (calls without a person through a destination app:<instance>, RFC-0146 §15, runtime 2.52); 0.30 adds 'apis' (an app's own API as an offering, RFC-0147 §11, runtime 2.51); 0.29 adds routes[].may_be_public (RFC-0146 §14, runtime 2.50); 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
                         # 0.3 adds data_model/contributes/consumes
                         # (RFC-0031 Schritt 2, oaap.data.model 0.1);
                         # 0.4 adds launchpad.group/embeddable
@@ -18803,6 +18914,15 @@ def validate_manifest(m):
             # socket for this one container -- the same rule as `tun`.
             if "docker_socket" in svc and not isinstance(svc["docker_socket"], bool):
                 errs.append(f"services.{sname}.docker_socket: true or false")
+            # Manifest 0.31 (RFC-0146 §15): the one path under which other
+            # apps of the tenant call this service without a person, through
+            # a destination app:<instance>. Never the root: the editor, the
+            # setup door and every person route would be reachable.
+            if "calls" in svc and not (isinstance(svc["calls"], str)
+                                       and re.fullmatch(CALLS_PATH_RE, svc["calls"])
+                                       and ".." not in svc["calls"]):
+                errs.append(f"services.{sname}.calls: a path like /dienst "
+                            "(letters, digits, . _ ~ -), never / and never ..")
         # Manifest 0.9 (RFC-0061 §3.2): same rule as `tun` -- a key is
         # minted for a literal true and nothing else.
         if "cases" in m:
@@ -36601,6 +36721,9 @@ def _install_from_dir(pkg, args, source):
                 rec["tun"] = True
         if svc.get("docker_socket") is True and not rehearsal:
             rec["docker_socket"] = True
+        # Manifest 0.31: recorded as declared, asked by the listener
+        if isinstance(svc.get("calls"), str):
+            rec["calls"] = svc["calls"]
         services.append(rec)
 
     primary = services[0]
