@@ -36,5 +36,12 @@ EXPOSE 8000
 # worker warms every provider's description on a thread of its own and
 # refreshes an expired one behind the request (app.py _discovery).
 # test/test_identity_self_call.py runs exactly this line under gunicorn.
+# No keep-alive (0.1.507): the threaded worker keeps a connection open for
+# 2 s after an answer, the sync one closed it at once. go-auth (the
+# broker's ACL check) reuses its idle connection; a check that came 2 s
+# after the last one met identity closing it -- EOF, the broker dropped the
+# client ("Bad socket ... Unknown error"). A node with commands subscribes,
+# waits 2 s, then publishes: oaapx01 lost ~90 sender runs a day, two in a
+# row were a node.silent mail (2026-12-10..14).
 ENV OAAP_IDENTITY_WARM_DISCOVERY=1
-CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "2", "--threads", "8", "app:app"]
+CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "2", "--threads", "8", "--keep-alive", "0", "app:app"]

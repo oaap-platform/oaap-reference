@@ -76,6 +76,8 @@ ok("zwei Arbeiter wie bisher", opt("--workers") == "2", cmd)
 threads = int(opt("--threads") or 1)
 ok("jeder Arbeiter hat Threads (mindestens 4)", threads >= 4, cmd)
 ok("die App ist app:app", cmd[-1:] == ["app:app"], cmd)
+ok("kein Keep-Alive (0.1.507: go-auth traf die schließende Verbindung)",
+   opt("--keep-alive") == "0", cmd)
 IMAGE_ENV = dict(re.findall(r'^ENV\s+(\w+)=(\S+)\s*$', src, re.M))
 ok("das Image wärmt die Beschreibungen der Anbieter vor",
    IMAGE_ENV.get("OAAP_IDENTITY_WARM_DISCOVERY") == "1", IMAGE_ENV)
@@ -265,6 +267,16 @@ try:
     ok("die abgelaufene Beschreibung wurde dahinter erneuert, je Arbeiter einmal",
        before < SELF_CALLS["wk"] <= before + 2, SELF_CALLS)
     ok("die Drossel hat nie gewartet", SELF_CALLS["slow"] == 0, SELF_CALLS)
+    # 0.1.507: every answer closes its connection -- no idle one for a
+    # client (go-auth) to reuse at the moment the server drops it
+    import http.client
+    hc = http.client.HTTPConnection("127.0.0.1", ID_PORT, timeout=5)
+    hc.request("GET", "/throttle")
+    hr = hc.getresponse()
+    hr.read()
+    ok("jede Antwort schließt die Verbindung (Connection: close)",
+       (hr.getheader("Connection") or "").lower() == "close", hr.getheaders())
+    hc.close()
 finally:
     proc.terminate()
     proc.wait(10)
