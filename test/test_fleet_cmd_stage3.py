@@ -188,8 +188,8 @@ ok("eigenes Archiv: die Unit des Timers, ohne zu warten",
 ok("später (Later), vier Stunden", isinstance(res, ms.Later) and res.within == 4 * 3600
    and res.wait["kind"] == "tenant-backup" and res.wait["tid"] == "t-v", vars(res))
 ok("im Protokoll des Mandanten, mit Person und Kommando",
-   TA and TA[-1][0][:2] == ("fleet.command", "t-v") and TA[-1][1]["who"] == CMD["by"]
-   and CMD["id"] in TA[-1][1]["detail"], TA)
+   TA and TA[-1][0][:2] == ("fleet.command", "t-v") and TA[-1][1]["who"] == "joerg (hub oaapi01)"
+   and TA[-1][1]["role"] == "server_admin" and CMD["id"] in TA[-1][1]["detail"], TA)
 ok("die Sicherung von heute Nacht ist NICHT das Ergebnis",
    a._fleet_cmd_follow("backup.tenant", res.wait, NOW) is None)
 started = a._iso_now()
@@ -199,9 +199,14 @@ LAST["t-v"] = {"state": "ok", "started": started, "bytes": 420_000_000, "total_s
 r = a._fleet_cmd_follow("backup.tenant", res.wait, NOW)
 ok("fertig: erledigt mit Größe und Dauer", r and r[0] == "done" and "0.42 GB" in r[1]
    and "31 s" in r[1], r)
+# V-list 15.12.: the tenant's log said only "gestartet"
+ok("fertig: das Ergebnis steht auch im Protokoll des Mandanten",
+   TA[-1][0][:2] == ("fleet.command", "t-v") and "0.42 GB" in TA[-1][1]["detail"]
+   and CMD["id"] in TA[-1][1]["detail"] and TA[-1][1]["who"] == "joerg (hub oaapi01)", TA[-1])
 LAST["t-v"] = {"state": "failed", "started": started, "message": "kein Platz"}
 r = a._fleet_cmd_follow("backup.tenant", res.wait, NOW)
 ok("fehlgeschlagen: mit dem Grund", r and r[0] == "failed" and "kein Platz" in r[1], r)
+ok("fehlgeschlagen: auch im Protokoll des Mandanten", "kein Platz" in TA[-1][1]["detail"], TA[-1])
 SYSTEMCTL.clear()
 LAST["t-v"] = {"state": "running", "started": started}
 res = a._fleet_cmd_backup_tenant({"tenant": "vuebung"}, CMD, NOW)
@@ -252,7 +257,7 @@ try:
     a.restart_instance = lambda name, inst, **k: DONE.append(k) or "restarted, running since 2026-12-05 10:00 UTC"
     a.fleet_command_run(ICMD["id"])
     ok("der Läufer handelt als server_admin im Namen der Person und des Kommandos",
-       DONE and DONE[0]["role"] == "server_admin" and ICMD["by"] in DONE[0]["who"]
+       DONE and DONE[0]["role"] == "server_admin" and "joerg (hub oaapi01)" in DONE[0]["who"] and "server_admin" not in DONE[0]["who"]
        and ICMD["id"] in DONE[0]["who"], DONE)
     r = a._fleet_cmd_follow("instance.restart", res.wait, NOW + 30)
     ok("Ergebnis aus der Datei der Unit: erledigt", r and r[0] == "done" and "vuebung-wiki: restarted" in r[1], r)

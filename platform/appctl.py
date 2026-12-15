@@ -42843,7 +42843,7 @@ def _fleet_cmd_reboot_plan(args, cmd, now):
     import datetime
     tz = host_care.local_tz()
     plan = host_care.manual_plan(args.get("at", ""), args.get("reason", ""),
-                                 str(cmd.get("by") or "hub"), critical=False, tz=tz)
+                                 _fleet_cmd_who(cmd.get("by")), critical=False, tz=tz)
     if plan.get("shortened"):
         raise RuntimeError("ein Neustart per Kommando braucht mindestens 24 h Vorlauf -- "
                            "früher entscheidet ein Mensch am Knoten")
@@ -42917,10 +42917,20 @@ def _fleet_cmd_role(cmd):
         else "server_admin"
 
 
+def _fleet_cmd_who(by):
+    """The sender as a log's "Wer" column shows it. The hub signs a command
+    "<person> (server_admin, hub <h>)" or "(tenant_admin <t>, hub <h>)";
+    the log has a column of its own for the role, so the role leaves the
+    name (V-list 15.12.: "(server_admin)" stood there twice)."""
+    by = str(by or "hub")
+    by = re.sub(r"\(server_admin, ", "(", by)
+    return re.sub(r"\(tenant_admin (\S+), ", r"(Mandant \1, ", by)
+
+
 def _fleet_cmd_tenant_audit(tid, cmd, detail):
     """A tenant verb also in that tenant's own log (§2.6, RFC-0022 1.7)."""
     audit_tenant("fleet.command", tid, subject=str((cmd.get("args") or {}).get("instance", "")),
-                 who=str(cmd.get("by") or "hub")[:160], role=_fleet_cmd_role(cmd),
+                 who=_fleet_cmd_who(cmd.get("by"))[:160], role=_fleet_cmd_role(cmd),
                  detail=f"{cmd.get('verb')} -- Kommando {cmd.get('id')} der Zentrale: {detail}"[:300])
 
 
@@ -42939,7 +42949,11 @@ def _fleet_cmd_backup_tenant(args, cmd, now):
             + ("seine Daten sind in der Sicherung des Knotens (backup.run)" if cls == "node"
                else "er ist von der Sicherung ausgenommen"))
     last = tenant_backup_last(tid)
-    wait = {"kind": "tenant-backup", "tid": tid, "label": label}
+    # who and which command ride along: the result goes to the tenant's
+    # log too, not only to the hub's list (V-list 15.12.)
+    wait = {"kind": "tenant-backup", "tid": tid, "label": label,
+            "id": str(cmd.get("id") or ""), "by": str(cmd.get("by") or ""),
+            "role": str(cmd.get("role") or "")}
     if last.get("state") == "running":
         return ms.Later(f"eine Sicherung von {label} läuft schon seit "
                         f"{str(last.get('started'))[:16]}; ihr Ergebnis folgt",
@@ -42971,12 +42985,21 @@ def _fleet_cmd_follow_tenant(wait):
     label = wait.get("label") or wait.get("tid")
     if last.get("state") == "ok":
         b = int(last.get("bytes") or 0)
-        return ("done", f"Sicherung von {label} fertig: {b / 1e9:.2f} GB in "
-                        f"{last.get('total_seconds', '?')} s",
-                {"bytes": b, "total_seconds": last.get("total_seconds"),
-                 "finished": last.get("finished", "")})
-    return ("failed", f"Sicherung von {label} fehlgeschlagen: "
-            + str(last.get("message") or "ohne Grund")[:220], None)
+        res = ("done", f"Sicherung von {label} fertig: {b / 1e9:.2f} GB in "
+                       f"{last.get('total_seconds', '?')} s",
+               {"bytes": b, "total_seconds": last.get("total_seconds"),
+                "finished": last.get("finished", "")})
+    else:
+        res = ("failed", f"Sicherung von {label} fehlgeschlagen: "
+               + str(last.get("message") or "ohne Grund")[:220], None)
+    if wait.get("id"):
+        try:
+            _fleet_cmd_tenant_audit(str(wait.get("tid")), {
+                "id": wait["id"], "by": wait.get("by"), "role": wait.get("role"),
+                "verb": "backup.tenant", "args": {}}, res[1])
+        except Exception as exc:  # noqa: BLE001 -- the hub still gets its answer
+            print(f"fleet command: tenant log skipped ({exc})", file=sys.stderr)
+    return res
 
 
 def _fleet_cmd_instance(args, cmd, now):
@@ -43059,7 +43082,7 @@ def fleet_command_run(cid):
         die("fleet command run <id>")
     job = _read_json_file(os.path.join(FLEET_CMD_RUNS, cid + ".job")) or {}
     verb, name = str(job.get("verb") or ""), str(job.get("instance") or "")
-    who = f"{job.get('by') or 'hub'} -- Kommando {cid}"[:200]
+    who = f"{_fleet_cmd_who(job.get('by'))} -- Kommando {cid}"[:200]
     role = _fleet_cmd_role(job)
     state, text = "failed", ""
     try:
@@ -43229,6 +43252,19 @@ def fleet_command_args(verb, at="", reason="", tenant="", instance=""):
     extra = [k for k, v in given.items() if v and k not in want]
     if extra:
         die(f"{verb} takes no --{extra[0]}")
+    if verb == "reboot.plan" and given["at"]:
+        # V-list 15.12.: the help says "at least 24 h ahead", yet the hub
+        # sent a shorter plan and only the node refused it. Judge it here
+        # with the same rule on the hub's clock; the node still judges on
+        # its own, which stays the last word.
+        try:
+            plan = host_care.manual_plan(given["at"], given["reason"] or "-", "hub",
+                                         critical=False, tz=host_care.local_tz())
+        except ValueError as e:
+            die(f"reboot.plan --at: {e}")
+        if plan.get("shortened"):
+            die("reboot.plan needs at least 24 h lead (on the hub's clock) -- "
+                "a sooner restart is decided by a person on the node")
     return {k: given[k] for k in want}
 
 
@@ -52224,6 +52260,10 @@ def cmd_backup(args):
                 print(f"  last run: {v['last'].get('state')} "
                       f"{str(v['last'].get('finished') or v['last'].get('started') or '')[:16]}"
                       + (f" -- {v['last'].get('message')}" if v["last"].get("message") else ""))
+            # V-list 15.12.: this view is only the setting. Say where the
+            # archive itself comes from, so nobody waits for it here.
+            print(f"  archive now: sudo oaap backup create --tenant {args.target} "
+                  "--to <folder>")
             return
         try:
             print(backup_tenant_set(tid, getattr(args, "cls", None), args.at or None,
@@ -52637,6 +52677,8 @@ def _node_archive(out_dir, out_file, out_path):
     print("SECURITY: this file contains ALL platform secrets, password hashes")
     print("and app data — guard it like a master key (permissions are 0600).")
     print("Restore on a prepared machine with: sudo ./install.sh restore <file>")
+    print(f"Restore one instance on this node with: "
+          f"sudo oaap backup restore-instance <instance> --from {out_path}")
 
 
 def _deploy_from_registry(name, inst):

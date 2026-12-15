@@ -70,8 +70,16 @@ a._care_announce = lambda events, **k: ANNOUNCED.append((events, k))
 
 print("=== A: Angaben eines Verbs ===")
 ok("ping: keine Angaben", a.fleet_command_args("ping") == {})
-ok("reboot.plan: Zeit und Grund", a.fleet_command_args("reboot.plan", "2026-12-07 03:00", " Kernel ")
-   == {"at": "2026-12-07 03:00", "reason": "Kernel"})
+import datetime as _dt
+_far = (_dt.datetime.now() + _dt.timedelta(days=3)).strftime("%Y-%m-%d %H:%M")
+_near = (_dt.datetime.now() + _dt.timedelta(hours=5)).strftime("%Y-%m-%d %H:%M")
+ok("reboot.plan: Zeit und Grund", a.fleet_command_args("reboot.plan", _far, " Kernel ")
+   == {"at": _far, "reason": "Kernel"})
+# V-list 15.12.: the hub sent a shorter plan, only the node refused it
+ok("reboot.plan: weniger als 24 h schon an der Zentrale abgelehnt",
+   "24 h" in raises(a.fleet_command_args, "reboot.plan", _near, "Kernel"))
+ok("reboot.plan: Unsinn als Zeit an der Zentrale abgelehnt",
+   "--at" in raises(a.fleet_command_args, "reboot.plan", "morgen früh", "Kernel"))
 ok("reboot.cancel: Grund darf leer sein", a.fleet_command_args("reboot.cancel") == {"reason": ""})
 ok("ping --at: abgelehnt", "takes no --at" in raises(a.fleet_command_args, "ping", "2026-12-07 03:00"))
 
@@ -132,10 +140,10 @@ text, data = a._fleet_cmd_reboot_plan({"at": later, "reason": "Kernel 6.18.56"},
 plan = hc.load_plan(a.APPS_DIR) or {}
 ok("in 2 Tagen: gespeichert als Plan von Hand, Pflege, mit Kommando-Nummer",
    plan.get("source") == "manual" and plan.get("urgency") == "care"
-   and plan.get("via") == f"command {CMD['id']}" and plan.get("by") == CMD["by"], plan)
+   and plan.get("via") == f"command {CMD['id']}" and plan.get("by") == "joerg (hub oaapi01)", plan)
 ok("angekündigt wie von Hand, mit Zentrale und Person",
    ANNOUNCED and ANNOUNCED[-1][0][0][0] == "reboot.planned"
-   and "by command from the hub" in ANNOUNCED[-1][0][0][2] and ANNOUNCED[-1][1]["who"] == CMD["by"],
+   and "by command from the hub" in ANNOUNCED[-1][0][0][2] and ANNOUNCED[-1][1]["who"] == "joerg (hub oaapi01)",
    ANNOUNCED[-1:])
 ok("Antwort nennt die Zeit", later[:10] in text and data["at_local"].startswith(later[:10]), text)
 text, data = a._fleet_cmd_reboot_cancel({"reason": "doch nicht"}, CMD, 0)

@@ -2989,7 +2989,7 @@ def _gate_answer(code, text, doc=None):
 
 def _gate_refusal(name):
     shown = name if gates.NAME_RE.match(name or "") else "?"
-    resp = _gate_answer(401, f"Tor {shown}: Anmeldung fehlt oder Schluessel ungueltig")
+    resp = _gate_answer(401, f"Tor {shown}: Anmeldung fehlt oder Schlüssel ungültig")
     resp.headers["WWW-Authenticate"] = f'Basic realm="OAAP-Tor {shown}", charset="UTF-8"'
     return resp
 
@@ -3042,7 +3042,7 @@ def gate_door(name, rest=""):
             gates.gate_key(tid, gate["name"])) or {}
         last = st.get("last_delivery") if isinstance(st, dict) else ""
         text = text.rstrip("\n") + "\nZuletzt angenommen: " + (
-            f"{last} (gezaehlt jede Minute)" if last else "noch nie") + "\n"
+            f"{last} (gezählt jede Minute)" if last else "noch nie") + "\n"
         return _gate_answer(200, text, {
             "last_delivery": last or "",
             "gate": gate["name"], "tenant": _label_of(tid) or tid, "access": label,

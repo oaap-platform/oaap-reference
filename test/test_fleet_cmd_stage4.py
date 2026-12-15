@@ -182,6 +182,9 @@ a._fleet_cmd_tenant_audit("t-v", {"role": "tenant_admin", "verb": "backup.tenant
                                   "by": "anna (tenant_admin kunde, hub h)", "args": {}}, "x")
 ok("Protokoll des Mandanten: Rolle tenant_admin, Person", TA[-1][1]["role"] == "tenant_admin"
    and "anna" in TA[-1][1]["who"], TA)
+# V-list 15.12.: the role has a column of its own, it leaves the name
+ok("Protokoll des Mandanten: Rolle nicht doppelt", TA[-1][1]["who"] == "anna (Mandant kunde, hub h)"
+   and "tenant_admin" not in TA[-1][1]["who"], TA[-1])
 real_run, real_which = a.subprocess.run, a.shutil.which
 a.shutil.which = lambda x: "/usr/bin/" + x
 a.subprocess.run = lambda argv, *x, **k: types.SimpleNamespace(returncode=0, stdout="", stderr="")

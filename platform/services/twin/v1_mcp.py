@@ -22,7 +22,7 @@ from urllib.parse import quote
 
 MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 SERVER = "oaap-twin-v1"
-VERSION = "0.29"
+VERSION = "0.33"   # oaap.data.twin -- raise with the spec (V-list 15.12.: stood at 0.29)
 # A page over MCP is smaller than over REST (500): an answer goes into a
 # model's context.
 LIST_MAX = 100
