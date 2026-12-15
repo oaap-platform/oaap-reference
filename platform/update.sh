@@ -81,13 +81,14 @@ usable() { [ -n "$1" ] && [ -d "$1/.git" ]; }
 
 # RFC-0148: the other addresses of the platform repository, from the
 # INSTALLED origin.json (this script is the old one; the file beside
-# the installed code is what this node knows). Empty on a node whose
-# code predates origin.json.
+# the installed code is what this node knows), without the address
+# that just failed ($1). Empty on a node whose code predates origin.json.
 alt_repos() {
+  local failed="${1%/}"; failed="${failed%.git}"
   [ -f "$APP_DIR/services/origin.py" ] || return 0
   python3 "$APP_DIR/services/origin.py" urls repo oaap-reference 2>/dev/null \
     | while IFS= read -r u; do
-        [ -n "$u" ] && [ "${u%/}" != "${REPO%/}" ] && [ "${u%/}.git" != "${REPO%/}" ] && printf '%s\n' "$u"
+        [ -n "$u" ] && [ "${u,,}" != "${failed,,}" ] && printf '%s\n' "$u"
       done
 }
 
@@ -101,7 +102,7 @@ if ! usable "$SRC"; then
     if ! GIT_TERMINAL_PROMPT=0 git clone --quiet --branch "$REF" "$REPO" "$SRC"; then
       # RFC-0148: the recorded address may have moved -- try the other
       # addresses this version knows, in order.
-      for alt in $(alt_repos); do
+      for alt in $(alt_repos "$REPO"); do
         rm -rf "$SRC"
         if GIT_TERMINAL_PROMPT=0 git clone --quiet --branch "$REF" "$alt" "$SRC"; then
           say "  cloned from $alt instead"; break
@@ -124,13 +125,13 @@ UP="origin/$REF"
 if ! GIT_TERMINAL_PROMPT=0 g fetch --quiet origin "$REF"; then
   say "fetch from the recorded repository failed — trying the other addresses of the platform ..."
   delivered=""
-  for alt in $(alt_repos); do
+  for alt in $(alt_repos "$(g config --get remote.origin.url)"); do
     if GIT_TERMINAL_PROMPT=0 g fetch --quiet "$alt" "+$REF:refs/remotes/oaap-fallback/$REF" 2>/dev/null; then
       delivered="$alt"; UP="oaap-fallback/$REF"; break
     fi
   done
   [ -n "$delivered" ] || fail "fetch failed — is the network up and the recorded repository reachable?"
-  say "  delivered by $delivered (the recorded source stays $(g remote get-url origin))"
+  say "  delivered by $delivered (the recorded source stays $(g config --get remote.origin.url))"
 fi
 new_rev="$(g rev-parse --short "$UP")"
 new_ver="$(g show "$UP:VERSION" 2>/dev/null | tr -d '[:space:]' || echo '?')"
