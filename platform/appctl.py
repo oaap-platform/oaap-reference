@@ -47098,6 +47098,14 @@ def reconcile_shipped_sources():
         if seen != (cur.get("shipped_urls") or []):
             cur["shipped_urls"] = seen
             changed = True
+        # the label "<owner> / <repo>" we wrote follows the move as well;
+        # one the operator wrote is not one of ours and stays
+        ours = {f"{_origin._owner(f)} / {str(shipped['origin']).split(' / ', 1)[-1]}"
+                for f in _origin.load()}
+        if cur.get("origin") in ours and cur["origin"] != shipped["origin"] \
+                and (url == shipped["url"] or url in seen):
+            cur["origin"] = shipped["origin"]
+            changed = True
         if url == shipped["url"]:
             if was != shipped["url"]:
                 cur["shipped_url"] = shipped["url"]

@@ -173,7 +173,7 @@ old = "https://raw.githubusercontent.com/MDJoerg/oaap-apps/main/oaap-store.json"
 srcs = appctl.load_sources()[0]
 for s in srcs:
     if s["id"] == "oaap.platform":
-        s.update(url=old, shipped_url=old, shipped_urls=[old])
+        s.update(url=old, shipped_url=old, shipped_urls=[old], origin="MDJoerg / oaap-apps")
 appctl.save_sources(srcs, [])
 lines = appctl.reconcile_shipped_sources()
 cur = {s["id"]: s for s in appctl.load_sources()[0]}
@@ -182,6 +182,26 @@ ok("after the move the stored URL follows to the new primary",
        "https://raw.githubusercontent.com/oaap-platform/"), str(lines))
 ok("and the old address stays in the history",
    old in cur["oaap.platform"].get("shipped_urls", []))
+ok("the origin label follows too",
+   cur["oaap.platform"].get("origin") == "oaap-platform / oaap-apps",
+   str(cur["oaap.platform"].get("origin")))
+srcs = appctl.load_sources()[0]
+for s in srcs:
+    if s["id"] == "oaap.platform":
+        s["origin"] = "MDJoerg / oaap-apps"   # a node that moved with 0.1.511
+appctl.save_sources(srcs, [])
+appctl.reconcile_shipped_sources()
+cur = {s["id"]: s for s in appctl.load_sources()[0]}
+ok("a label left behind after the URL moved is caught up",
+   cur["oaap.platform"].get("origin") == "oaap-platform / oaap-apps")
+srcs = appctl.load_sources()[0]
+for s in srcs:
+    if s["id"] == "oaap.platform":
+        s["origin"] = "Unser Team"
+appctl.save_sources(srcs, [])
+appctl.reconcile_shipped_sources()
+cur = {s["id"]: s for s in appctl.load_sources()[0]}
+ok("a label the operator wrote stays", cur["oaap.platform"].get("origin") == "Unser Team")
 
 print("\n=== a destination at the previous home follows (stage 3) ===")
 appctl.save_destinations({"t1": {
