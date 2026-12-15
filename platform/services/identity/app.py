@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 from flask import (Flask, g, make_response, redirect, render_template_string,
                    request, session)
 from flask.sessions import SecureCookieSessionInterface
+from itsdangerous import BadSignature
 from markupsafe import Markup
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -414,6 +415,31 @@ class DomainAwareSessionInterface(SecureCookieSessionInterface):
         if scope:
             return scope
         return super().get_cookie_domain(app)
+
+    def open_session(self, app, request):
+        """The FIRST cookie of this name that THIS node signed.
+
+        A node whose name lies under another node's name (oaap-test under
+        oaap-demo.duckdns.org) receives both nodes' `oaap_session`: the
+        parent's is widened to its whole name. The browser sends the older
+        one first, Flask reads only the first, the foreign signature makes
+        it an empty session -- and what this node wrote (a sign-in, a
+        realm attempt) is never read back (V14: "keinen begonnenen
+        Anmeldeversuch" outside a private window). A foreign cookie is
+        skipped, never written to and never trusted."""
+        s = self.get_signing_serializer(app)
+        if s is None:
+            return None
+        vals = request.cookies.getlist(self.get_cookie_name(app))
+        if len(vals) < 2:
+            return super().open_session(app, request)
+        max_age = int(app.permanent_session_lifetime.total_seconds())
+        for val in vals:
+            try:
+                return self.session_class(s.loads(val, max_age=max_age))
+            except BadSignature:
+                continue
+        return self.session_class()
 
 
 app.session_interface = DomainAwareSessionInterface()

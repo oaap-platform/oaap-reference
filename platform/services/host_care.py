@@ -1256,8 +1256,15 @@ def case_ops(events, plan, stored, host, tz=None):
             if detail == "the reboot window was removed":
                 why = "das Neustart-Fenster wurde entfernt"
             else:
-                tail = detail.split("cancelled", 1)[1].lstrip(": ").strip() if "cancelled" in detail else ""
-                why = "vom Betreiber zurückgenommen" + (f": {tail}" if tail else "")
+                tail = detail.split("cancelled", 1)[1].strip() if "cancelled" in detail else ""
+                # the audit line stays English; the case says it in words
+                # (V10: "by command from the hub" stood in a German case)
+                via_hub = tail.startswith("by command from the hub")
+                if via_hub:
+                    tail = tail[len("by command from the hub"):]
+                tail = tail.lstrip(": ").strip()
+                why = ("über die Zentrale zurückgenommen" if via_hub
+                       else "vom Betreiber zurückgenommen") + (f": {tail}" if tail else "")
             ops.append({"op": "close", "text": f"Abgesagt — {why}."})
     return ops
 

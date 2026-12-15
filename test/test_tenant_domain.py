@@ -675,5 +675,31 @@ ok("KÖDER: eine wartende Domain zeigt nicht die Anmeldung des Mandanten", "Clau
 body = get("/auth/login", f"bec.{HOST}").get_data(as_text=True)
 ok("der Ort unter dem Knoten zeigt die Anmeldung weiter", "Mit dem Vereinskonto anmelden" in body)
 
+# V14: a node under another node's name gets the parent's oaap_session
+# too (Domain=<parent>), the older one first. The attempt this node
+# wrote must still be found, the foreign cookie skipped.
+from flask import Flask as _Flask                              # noqa: E402
+_hub = _Flask("hub")
+_hub.secret_key = "die-zentrale-hat-ein-anderes-geheimnis"
+foreign = ident.DomainAwareSessionInterface().get_signing_serializer(_hub).dumps({"accounts": {"X": {"user": "root"}}})
+r = get("/auth/oidc/start", DOM)
+mine = next(v.split(";", 1)[0].split("=", 1)[1] for k, v in r.headers.items()
+            if k.lower() == "set-cookie" and v.startswith("oaap_session="))
+bare = ident.app.test_client(use_cookies=False)             # only the header below counts
+
+
+def cb(cookie):
+    return bare.get("/auth/oidc/callback?error=access_denied&state=x",
+                  headers={"Host": DOM, "X-Forwarded-Host": DOM, "X-Forwarded-Proto": "https",
+                           "Cookie": cookie}).get_data(as_text=True)
+
+
+body = cb(f"oaap_session={foreign}; oaap_session={mine}")
+ok("V14: das fremde Cookie der Zentrale zuerst -- der begonnene Versuch wird trotzdem gefunden",
+   "keinen begonnenen Anmeldeversuch" not in body and "abgelehnt" in body, body[:300])
+body = cb(f"oaap_session={foreign}")
+ok("KÖDER: nur das fremde Cookie -- kein Versuch, nichts davon übernommen",
+   "keinen begonnenen Anmeldeversuch" in body, body[:300])
+
 print("ALLE PASS" if not fails else f"{fails} FAIL")
 sys.exit(1 if fails else 0)

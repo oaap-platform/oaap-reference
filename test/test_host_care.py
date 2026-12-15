@@ -610,6 +610,15 @@ ok("cancelled by hand with a reason: the operator's words",
    ops == [{"op": "close", "text": "Abgesagt — vom Betreiber zurückgenommen: glibc kam doch nicht."}], ops)
 ops = hc.case_ops([("reboot.cancelled", "manual", "2026-11-08 04:15 CET cancelled")], None, m, HOST, BERLIN)
 ok("cancelled by hand without a reason", ops[0]["text"] == "Abgesagt — vom Betreiber zurückgenommen.", ops)
+ops = hc.case_ops([("reboot.cancelled", "manual", "2026-11-08 04:15 CET cancelled by command from the hub")],
+                  None, m, HOST, BERLIN)
+ok("cancelled from the hub: German words, no English left (V10)",
+   ops == [{"op": "close", "text": "Abgesagt — über die Zentrale zurückgenommen."}], ops)
+ops = hc.case_ops([("reboot.cancelled", "manual",
+                    "2026-11-08 04:15 CET cancelled by command from the hub: Wartung verschoben")],
+                  None, m, HOST, BERLIN)
+ok("cancelled from the hub with a reason: the reason kept",
+   ops[0]["text"] == "Abgesagt — über die Zentrale zurückgenommen: Wartung verschoben.", ops)
 ops = hc.case_ops([("reboot.planned", "manual", "x")], m, None, HOST, BERLIN)
 ok("a plan by hand: the reason in the operator's words, the maker named",
    "Grund (joerg, von Hand geplant): glibc update" in ops[0]["body"] and ops[0]["ref"] == "manual:hand:2026-11-06T10:00:00Z", ops[0])
