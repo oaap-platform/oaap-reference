@@ -241,6 +241,18 @@ nd, _a, _s = rv.wizard_parts(WB, instances=INST)
 ok("die Felder tragen Auswahl und Satz", nd[0]["options"] and nd[1]["missing"], nd)
 ok("ohne Instanzliste bleibt alles wie bisher",
    all(not f["options"] and not f["missing"] for f in rv.wizard_parts(WB)[0]))
+import copy as _copy                                           # noqa: E402
+WB2 = _copy.deepcopy(WB)
+WB2["needs"]["models"]["or_destination"] = {"need": "chat", "name": "ki"}
+st = rv.need_state(WB2, INST)
+ok("V28-Rest: mit or_destination ist der Bedarf über die Destination ki erfüllt",
+   not st["models"]["missing"] and "Destination „ki“ von chat" in st["models"]["via"], st["models"])
+nd, _a, _s = rv.wizard_parts(WB2, instances=INST)
+ok("…das Feld trägt den Weg statt eines Fehlers",
+   nd[1]["via"] and not nd[1]["missing"], nd[1])
+st = rv.need_state(WB2, [i for i in INST if i["app"] != "chat"])
+ok("…ohne Chat mit Destination bleibt es beim Satz mit dem Store",
+   not st["models"].get("via") and "Store" in st["models"]["missing"], st["models"])
 ok("V30: Suche über Titel und Beschreibung, mehrere Wörter, Groß/klein egal",
    [x["id"] for x in rv.filter_templates(cards, "HILFE")] == ["hilfe-assistent"]
    and len(rv.filter_templates(cards, "")) == len(cards)

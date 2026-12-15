@@ -143,6 +143,13 @@ def need_state(recipe, instances):
         if len(mine) > 1:
             st["options"] = [{"name": i["name"], "purpose": i.get("purpose") or ""}
                              for i in sorted(mine, key=lambda x: x["name"])]
+        elif not mine and isinstance((spec or {}).get("or_destination"), dict) and _via(
+                recipe, spec["or_destination"], instances):
+            # V28 rest: the need is met by the destination, as the host decides
+            od = spec["or_destination"]
+            st["via"] = (f"über die Destination „{od.get('name')}“ von "
+                         f"{', '.join(_via(recipe, od, instances))} – der Modellname wird "
+                         "genommen, wie er unten steht")
         elif not mine and not (spec or {}).get("install"):
             label = (spec or {}).get("label") or app
             via = [i["name"] for i in instances or [] if i.get("app") == CHAT_APP
@@ -160,6 +167,14 @@ def need_state(recipe, instances):
                                  "noch einmal.")
         out[n] = st
     return out
+
+
+def _via(recipe, od, instances):
+    """The instances of the app of need `od.need` that have the destination
+    need `od.name` bound -- tenant_recipe.resolve_needs `or_destination`."""
+    app = (((recipe or {}).get("needs") or {}).get(od.get("need")) or {}).get("app")
+    return [i["name"] for i in instances or [] if app and i.get("app") == app
+            and (i.get("destinations") or {}).get(od.get("name"))]
 
 
 def fields(recipe, preview=None, prefill=None, instances=None):
@@ -189,7 +204,8 @@ def fields(recipe, preview=None, prefill=None, instances=None):
         out.append({"name": n, "kind": "need", "label": spec.get("label") or n,
                     "app": spec.get("app", ""), "value": needs_used.get(n, ""),
                     "install": bool(spec.get("install")),
-                    "options": st.get("options") or [], "missing": st.get("missing") or ""})
+                    "options": st.get("options") or [], "missing": st.get("missing") or "",
+                    "via": st.get("via") or ""})
     for n, spec in (recipe.get("params") or {}).items():
         kind = spec.get("kind", "text")
         f = {"name": n, "kind": kind, "label": spec.get("label") or n,

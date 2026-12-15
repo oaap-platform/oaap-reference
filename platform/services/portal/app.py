@@ -19438,9 +19438,11 @@ Mandanten <strong>{{ label }}</strong>.</p>
       <option value="">– bitte wählen –</option>
       {% for o in f.options %}<option value="{{ o.name }}" {% if o.name == f.value %}selected{% endif %}>{{ o.name }}{% if o.purpose %} – {{ o.purpose }}{% endif %}</option>{% endfor %}
     </select>
+    {% elif f.via %}<span class="muted">keine Instanz nötig</span>
     {% elif f.missing %}<input id="f-{{ f.name }}" name="{{ f.name }}" value="{{ f.value }}" placeholder="fehlt im Mandanten">
     {% else %}<input id="f-{{ f.name }}" name="{{ f.name }}" value="{{ f.value }}" placeholder="leer = die einzige im Mandanten">{% endif %}</td>
     <td class="muted">{% if f.options %}im Mandanten {{ f.options|length }}-mal – eine wählen
+      {% elif f.via %}{{ f.via }}
       {% elif f.missing %}<span class="err">{{ f.missing }}</span>
       {% elif f.install %}fehlt sie, wird sie installiert{% else %}muss es im Mandanten geben{% endif %}</td></tr>
   {% endfor %}

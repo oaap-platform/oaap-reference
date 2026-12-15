@@ -13610,6 +13610,15 @@ def _recipe_versions(tid):
             for k, i in tenant_instances(load_registry(), tid).items()}
 
 
+def _recipe_bound(tid):
+    """{key: [destination need]} of this tenant's instances -- a need with
+    `or_destination` is met by a bound destination (V28). A binding whose
+    destination is gone counts as none, as in destination_env."""
+    own = load_destinations().get(tid or "") or {}
+    return {k: sorted(n for n, d in (i.get("destinations") or {}).items() if d in own)
+            for k, i in tenant_instances(load_registry(), tid).items()}
+
+
 def _recipe_prepare(rid, label, given, role, doc=None, digest=None,
                     actor_tid=None, read_list=None, soft=False):
     """-> (doc, digest, profile, values, chosen, choices, problems) with
@@ -13638,7 +13647,7 @@ def _recipe_prepare(rid, label, given, role, doc=None, digest=None,
             raise tenant_build.Refusal(f"'{k}' is set by the node, not given")
     vals, problems, chosen = tenant_recipe.resolve_needs(
         doc, _recipe_instances(tid), picks, lambda loc: instance_key(tid, loc),
-        _recipe_versions(tid))
+        _recipe_versions(tid), _recipe_bound(tid))
     if problems:
         raise tenant_build.Refusal("; ".join(problems))
     lists = {}
@@ -13647,6 +13656,12 @@ def _recipe_prepare(rid, label, given, role, doc=None, digest=None,
         read_list = read_list or _recipe_list_reader()
         for pname, spec in item_params:
             c = chosen.get(spec.get("need")) or {}
+            if c.get("destination"):
+                # V28: no instance to ask; the destination's target answers
+                lists[pname] = (f"'{c.get('via')}' erreicht die Modelle über die "
+                                f"Destination {c['destination']} -- der Wert wird "
+                                "genommen, wie er ist; er muss dort freigegeben sein")
+                continue
             lists[pname] = (read_list(c["key"], spec.get("item_kind"))
                             if c and not c.get("install") else
                             "die App wird erst installiert -- der Wert wird "

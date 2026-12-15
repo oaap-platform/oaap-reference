@@ -152,6 +152,59 @@ vals, probs, _c = tr.resolve_needs(HILFE, MINE, {"vertipper": "x"}, pk)
 ok("ein vertippter Bedarf wird genannt", any("vertipper" in p for p in probs), probs)
 
 print("")
+print("V28: Modelle über die Destination ki des Chats statt eines KI-Gateways")
+TERMINE_P = os.path.join(HERE, "..", "..", "oaap-apps", "apps", "webbau", "assistants",
+                         "webbau-termine.json")
+with open(TERMINE_P, encoding="utf-8") as f:
+    TERMINE = json.load(f)
+ok("die Vorlage webbau-termine ist mit or_destination gültig",
+   tr.recipe_problems(TERMINE) == [], tr.recipe_problems(TERMINE))
+OHNE_GW = [("vu-web", "web", "webbau"), ("vu-werkzeuge", "werkzeuge", "mcp-gateway"),
+           ("vu-chat", "chat", "chat")]
+pkv = lambda loc: "vu-" + loc                                  # noqa: E731
+vals, probs, chosen = tr.resolve_needs(TERMINE, OHNE_GW, {}, pkv,
+                                       bound={"vu-chat": ["ki"]})
+ok("kein KI-Gateway, Chat mit Destination ki: erfüllt, Wert leer",
+   not probs and vals["models"] == "" and vals["models_key"] == ""
+   and chosen["models"].get("destination") == "ki" and chosen["models"]["via"] == "chat",
+   (vals, probs, chosen))
+vals, probs, _c = tr.resolve_needs(TERMINE, OHNE_GW, {}, pkv, bound={"vu-chat": []})
+ok("kein KI-Gateway, keine Destination: die Meldung nennt beide Wege",
+   len(probs) == 1 and "Destination 'ki'" in probs[0] and "im Store" in probs[0], probs)
+vals, probs, _c = tr.resolve_needs(TERMINE, OHNE_GW, {}, pkv,
+                                   bound={"vu-werkzeuge": ["ki"]})
+ok("die Destination muss am Chat hängen, nicht an einer anderen Instanz",
+   len(probs) == 1, probs)
+MIT_GW = OHNE_GW + [("vu-modelle", "modelle", "ai-gateway")]
+vals, probs, chosen = tr.resolve_needs(TERMINE, MIT_GW, {}, pkv, bound={"vu-chat": ["ki"]})
+ok("gibt es ein KI-Gateway, wird es genommen",
+   not probs and vals["models_key"] == "vu-modelle"
+   and not chosen["models"].get("destination"), (vals, probs))
+vals, probs, _c = tr.resolve_needs(TERMINE, OHNE_GW + [("vu-chat2", "chat2", "chat")], {},
+                                   pkv, bound={"vu-chat": ["ki"]})
+ok("zwei Chats ohne Wahl: nur die Frage nach dem Chat, keine zweite Meldung",
+   len(probs) == 1 and "mehrere" in probs[0], probs)
+vals, probs, _c = tr.resolve_needs(TERMINE, OHNE_GW + [("vu-chat2", "chat2", "chat")],
+                                   {"chat": "chat2"}, pkv, bound={"vu-chat": ["ki"]})
+ok("…gewählt wird der Chat ohne Destination: abgelehnt", len(probs) == 1, probs)
+d = copy.deepcopy(TERMINE)
+d["needs"]["models"]["or_destination"] = {"need": "models", "name": "ki"}
+r, p = refused(d, "or_destination")
+ok("or_destination auf sich selbst: abgelehnt", r, p)
+d = copy.deepcopy(TERMINE)
+d["needs"]["models"]["or_destination"] = {"need": "chat"}
+r, p = refused(d, "or_destination")
+ok("or_destination ohne Namen: abgelehnt", r, p)
+d = copy.deepcopy(TERMINE)
+d["needs"]["models"]["install"] = True
+r, p = refused(d, "exclude")
+ok("or_destination und install schließen sich aus", r, p)
+d = copy.deepcopy(TERMINE)
+d["steps"][0]["items"][4]["gateway"] = "{models_key}"
+r, p = refused(d, "no step may name")
+ok("ein Schritt, der die Instanz des Bedarfs nennt, verträgt kein or_destination", r, p)
+
+print("")
 print("Was ein tenant_admin selbst darf (§5, S5)")
 plan_ok = [("a", "app.setup", {}), ("b", "manual", {}), ("c", "destination.ensure",
                                                        {"auth": "none"}),

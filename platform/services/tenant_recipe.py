@@ -60,7 +60,7 @@ SETUP_ITEM_MAX = 128
 RELEASE_RE = re.compile(r"^recipe:([a-z0-9][a-z0-9-]{0,62})@([0-9]{1,4})$")
 RESERVED = ("label", "tenant", tb.SELECTION_REF)
 KEY_SUFFIX = "_key"
-NEED_KEYS = ("app", "label", "install", "name", "min_version")
+NEED_KEYS = ("app", "label", "install", "name", "min_version", "or_destination")
 NEEDS_MAX = 12
 TITLE_MAX = 120
 
@@ -128,6 +128,22 @@ def recipe_problems(doc):
                                or not tb.WORD_RE.match(str(spec["name"]))):
             out.append(f"need '{n}': 'name' is the proposed instance name of an "
                        "app the recipe may install (install: true)")
+        # V28 (Vorprüfung 15.12.): a need met instead by a destination that
+        # another need's instance has bound -- the chat's `ki` for models
+        if "or_destination" in spec:
+            od = spec["or_destination"]
+            if (not isinstance(od, dict) or set(od) != {"need", "name"}
+                    or od.get("need") not in needs or od.get("need") == n
+                    or not tb.WORD_RE.match(str(od.get("name") or ""))):
+                out.append(f"need '{n}': 'or_destination' is {{\"need\": <another "
+                           "need>, \"name\": <the destination need>}")
+            elif spec.get("install") is True:
+                out.append(f"need '{n}': 'or_destination' and 'install' exclude "
+                           "each other")
+            elif ("{" + n + "}" in json.dumps(doc.get("steps"))
+                  or "{" + n + KEY_SUFFIX + "}" in json.dumps(doc.get("steps"))):
+                out.append(f"need '{n}': with 'or_destination' no step may name "
+                           "the app's instance -- there may be none")
     for name, spec in params.items():
         if not tb.PARAM_RE.match(name) or name in RESERVED or name in taken:
             out.append(f"parameter '{name}': the name is not allowed (it is "
@@ -394,7 +410,7 @@ def read_recipe_file(path):
 
 # ------------------------------------------------- the instances (D2, D3)
 
-def resolve_needs(doc, instances, given, planned_key, versions=None):
+def resolve_needs(doc, instances, given, planned_key, versions=None, bound=None):
     """-> (values, problems, chosen).
 
     `instances`: [(key, local name, app id)] of THIS tenant only -- the
@@ -409,8 +425,14 @@ def resolve_needs(doc, instances, given, planned_key, versions=None):
     not met by an instance that runs an older version -- one sentence, the
     instance stays as it is. An instance the recipe would install gets the
     current version and is not judged.
+
+    `bound` ({key: [destination need]}, V28): a need with `or_destination`
+    and no instance of its app is met when the instance chosen for the
+    named other need has that destination bound -- the chat that reaches
+    its models through the destination `ki`. Its value is then empty.
     """
     values, problems, chosen = {}, [], {}
+    later = []
     for n, spec in (doc.get("needs") or {}).items():
         app = spec.get("app")
         mine = [(k, loc) for k, loc, a in instances if a == app]
@@ -430,6 +452,9 @@ def resolve_needs(doc, instances, given, planned_key, versions=None):
                             f"({', '.join(loc for _k, loc in mine)}) -- wähle eine "
                             f"(im Portal in der Liste, auf der Kommandozeile mit "
                             f"--param {n}=<name>)")
+            continue
+        elif isinstance(spec.get("or_destination"), dict):
+            later.append((n, spec))
             continue
         elif spec.get("install") is True:
             loc = spec.get("name") or n.replace("_", "-")
@@ -460,6 +485,25 @@ def resolve_needs(doc, instances, given, planned_key, versions=None):
             continue
         values[n], values[n + KEY_SUFFIX] = hit[1], hit[0]
         chosen[n] = {"app": app, "name": hit[1], "key": hit[0], "install": False}
+    for n, spec in later:
+        od, app = spec["or_destination"], spec.get("app")
+        other = chosen.get(od["need"])
+        if other and not other.get("install") and od["name"] in (
+                (bound or {}).get(other["key"]) or ()):
+            values[n], values[n + KEY_SUFFIX] = "", ""
+            chosen[n] = {"app": app, "name": "", "key": "", "install": False,
+                         "destination": od["name"], "via": other["name"]}
+            continue
+        if not other:
+            continue      # the other need has its own problem already
+        o_app = ((doc.get("needs") or {}).get(od["need"]) or {}).get("app")
+        problems.append(f"dieser Mandant hat keine App {app} "
+                        f"({spec.get('label') or n}), und der Instanz "
+                        f"'{other['name']}' ({o_app}) ist keine Destination "
+                        f"'{od['name']}' zugeordnet -- entweder im Portal bei "
+                        f"'{other['name']}' unter Destinationen den Bedarf "
+                        f"'{od['name']}' zuordnen, oder die App {app} im Store "
+                        "für diesen Mandanten installieren; dann noch einmal starten")
     for n in given:
         if n not in (doc.get("needs") or {}):
             problems.append(f"'{n}' ist keine benötigte App dieses Rezepts")
