@@ -165,9 +165,15 @@ pkv = lambda loc: "vu-" + loc                                  # noqa: E731
 vals, probs, chosen = tr.resolve_needs(TERMINE, OHNE_GW, {}, pkv,
                                        bound={"vu-chat": ["ki"]})
 ok("kein KI-Gateway, Chat mit Destination ki: erfüllt, Wert leer",
-   not probs and vals["models"] == "" and vals["models_key"] == ""
+   not probs and "models" not in vals and "models_key" not in vals
    and chosen["models"].get("destination") == "ki" and chosen["models"]["via"] == "chat",
    (vals, probs, chosen))
+prof = tr.as_profile(TERMINE)
+values, probs = tb.param_values(prof, dict(
+    vals, label="vu", tenant="vu", quelle_ampel="green", model="standard", ceiling="green"))
+ok("…und die ausgefüllte Fassung verlangt keinen Wert für models (live gefunden auf oaap-test)",
+   not probs and values.get("models") is None, probs)
+ok("…der Plan geht durch", bool(tb.plan(prof, values)))
 vals, probs, _c = tr.resolve_needs(TERMINE, OHNE_GW, {}, pkv, bound={"vu-chat": []})
 ok("kein KI-Gateway, keine Destination: die Meldung nennt beide Wege",
    len(probs) == 1 and "Destination 'ki'" in probs[0] and "im Store" in probs[0], probs)

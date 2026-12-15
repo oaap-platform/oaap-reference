@@ -357,8 +357,11 @@ def as_profile(doc):
               "tenant": {"kind": "word", "required": True}}
     steps = []
     for n, spec in (doc.get("needs") or {}).items():
-        params[n] = {"kind": "word", "required": True}
-        params[n + KEY_SUFFIX] = {"kind": "word", "required": True}
+        # V28: a need that a destination may meet has no value then -- not
+        # required, and no step names it (recipe_problems)
+        must = not (isinstance(spec, dict) and isinstance(spec.get("or_destination"), dict))
+        params[n] = {"kind": "word", "required": must}
+        params[n + KEY_SUFFIX] = {"kind": "word", "required": must}
         if isinstance(spec, dict) and spec.get("install") is True:
             steps.append({"id": _install_step_id(n), "type": "app.install",
                           "app": spec.get("app"), "name": "{" + n + "}"})
@@ -429,7 +432,7 @@ def resolve_needs(doc, instances, given, planned_key, versions=None, bound=None)
     `bound` ({key: [destination need]}, V28): a need with `or_destination`
     and no instance of its app is met when the instance chosen for the
     named other need has that destination bound -- the chat that reaches
-    its models through the destination `ki`. Its value is then empty.
+    its models through the destination `ki`. It then has no value.
     """
     values, problems, chosen = {}, [], {}
     later = []
@@ -490,7 +493,6 @@ def resolve_needs(doc, instances, given, planned_key, versions=None, bound=None)
         other = chosen.get(od["need"])
         if other and not other.get("install") and od["name"] in (
                 (bound or {}).get(other["key"]) or ()):
-            values[n], values[n + KEY_SUFFIX] = "", ""
             chosen[n] = {"app": app, "name": "", "key": "", "install": False,
                          "destination": od["name"], "via": other["name"]}
             continue

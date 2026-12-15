@@ -14568,7 +14568,9 @@ def _print_recipe_preview(p, as_json=False):
           f"'{p['tenant']}' -- {p['title']}")
     for n, c in p["needs"].items():
         print(f"  {n:<10} {c['app']:<14} {c['name']}"
-              + ("  (wird installiert)" if c["install"] else ""))
+              + ("  (wird installiert)" if c["install"] else "")
+              + (f"keine Instanz -- über die Destination {c['destination']} von "
+                 f"'{c.get('via')}'" if c.get("destination") else ""))
     for n, c in (p.get("choices") or {}).items():
         if c.get("light"):
             print(f"  {n:<10} Ampel {c['value'] or '?'}"
