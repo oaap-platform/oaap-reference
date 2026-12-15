@@ -253,6 +253,11 @@ ok("Störung: Stack rot, der Container down",
    bi[("stack", "gastdb")]["values"]["light"] == "red"
    and bi[("container", "gastdb-db-1")]["values"]["state"] == "down"
    and bi[("container", "gastdb-web-1")]["values"]["state"] == "ok")
+FS_STOP = {"services": dict(FG["services"], db=dict(FG["services"]["db"], state="exited", exit=137))}
+si = {(i["kind"], i["name"]): i for i in at.read_tenant_answer(s.stack_assets("gastdb", REC, FS_STOP, info, {}))}
+ok("V7: ein gestoppter Container ist sofort nicht erreichbar, nicht erst nach der Frist",
+   si[("container", "gastdb-db-1")]["values"]["state"] == "down"
+   and si[("container", "gastdb-web-1")]["values"]["state"] == "ok")
 ok("ein Digest, der keiner ist, kommt nicht in den Zwilling",
    "digest" not in at._values("image", {"name": "x", "digest": "nicht<script>"}))
 ok("Modell 0.3.0", am.VERSION == "0.3.0")

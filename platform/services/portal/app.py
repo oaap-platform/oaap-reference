@@ -109,7 +109,7 @@ def _twin_call(method, path, **kw):
     identity's own '/internal/*' (this file's own top comment)."""
     headers = kw.pop("headers", {})
     headers["X-OAAP-Person-User"] = caller_name()
-    headers["X-OAAP-Person-Tenant"] = caller_scope()[1]
+    headers["X-OAAP-Person-Tenant"] = _twin_tenant() or ""
     headers["X-OAAP-Person-Roles"] = ",".join(caller_roles())
     return TWIN_INTERNAL.request(method, f"{TWIN}{path}", headers=headers,
                                  timeout=kw.pop("timeout", 8), **kw)
@@ -6206,7 +6206,7 @@ def _rights_view(name, inst):
     # offered only when that is the instance's tenant (a server_admin on
     # another tenant's instance types the key; the worker checks it).
     types, groups = [], []
-    if "twin" in rights and caller_scope()[1] == resolve_tenant(inst.get("tenant")):
+    if "twin" in rights and _twin_tenant() == resolve_tenant(inst.get("tenant")):
         got, _err = _twin_types_or_error()
         types = [t["key"] for t in twin_view.object_types(got)]
         # D11: the group types on those object types, for a write grant
@@ -16568,24 +16568,52 @@ def setup_submit():
 # RFC-0123 D21, RFC-0145 §9) on every '/internal/twin/*' person route,
 # reads included, and the write routes check their narrower role on top.
 
+def _twin_tenant():
+    """The tenant the twin pages (and the events pages) act on, or None.
+
+    V1 (Vorprüfung 15.12.): the tenant of the ADDRESS, the same reading the
+    Integration page uses -- `_recipe_scope()` is that rule (a server_admin
+    at a tenant's place: that tenant; a tenant_admin: their own, never at
+    another tenant's place). Everyone it does not cover keeps their own
+    tenant, at their own place or at the node's address; at another
+    tenant's place there is none (None), so nobody reads a tenant through a
+    place that is not theirs, nor their own data under another's colours."""
+    sc = _recipe_scope()
+    if sc:
+        return sc[0]
+    role, mine = caller_scope()
+    at = host_tenant_scope(request.host)[0]
+    if at and at != mine:
+        return None
+    return mine or None
+
+
+def _twin_place_denied():
+    if _twin_tenant() is None:
+        return ("Zugriff verweigert: an dieser Adresse gibt es für dieses Konto "
+                "keinen Mandanten -- den Zwilling an der Adresse des eigenen "
+                "Mandanten öffnen."), 403
+    return None
+
+
 def require_twin():
     if not (caller_roles() & {"user", "keyuser", "admin", "tenant_admin"}):
         return ("Zugriff verweigert: der Zwilling erfordert eine "
                 "Mandantenrolle (user, keyuser, admin oder tenant_admin)."), 403
-    return None
+    return _twin_place_denied()
 
 
 def require_twin_write():
     if not (caller_roles() & {"admin", "keyuser", "tenant_admin"}):
         return ("Zugriff verweigert: erfordert die Rolle admin, keyuser "
                 "oder tenant_admin."), 403
-    return None
+    return _twin_place_denied()
 
 
 def require_twin_admin():
     if "tenant_admin" not in caller_roles():
         return "Zugriff verweigert: erfordert die Rolle tenant_admin.", 403
-    return None
+    return _twin_place_denied()
 
 
 def _bare(urn):
@@ -16676,6 +16704,9 @@ TWIN_OBJECT_BODY = """
 {% if error %}<p class="err">{{ error }}</p>{% endif %}
 {% if msg %}<p class="ok">{{ msg }}</p>{% endif %}
 {% if obj %}
+<p class="muted twin-id">Kennung <code id="twin-obj-id" style="user-select:all">{{ obj.id }}</code>
+  <button type="button" title="Kennung in die Zwischenablage kopieren"
+    onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('twin-obj-id').textContent).then(()=>{this.textContent='Kopiert'})">Kopieren</button></p>
 {% if obj.replica %}
 <div class="card{{ ' warn' if obj.replica.ended_at else '' }}"><p>Kopie aus der Freigabe
 <code>{{ obj.replica.share }}</code> von <code>{{ obj.replica.address }}</code> -- nur der Anbieter
@@ -17142,7 +17173,7 @@ Erlaubnis für genau dieses Ziel, auch für personenbezogene Typen.</p>
 def require_events_admin():
     if not caller_roles() & {"tenant_admin", "server_admin"}:
         return "Zugriff verweigert: erfordert die Rolle tenant_admin.", 403
-    return None
+    return _twin_place_denied()
 
 
 @app.get("/ereignisse")
@@ -17172,7 +17203,7 @@ def events_asyncapi(instance=None):
     denied = require_events_admin()
     if denied:
         return denied
-    params = {"label": tenant_label(caller_scope()[1])}
+    params = {"label": tenant_label(_twin_tenant())}
     if instance:
         params["instance"] = instance
     try:
@@ -17353,7 +17384,7 @@ def require_twin_erase():
     if not (caller_roles() & {"tenant_admin", "server_admin"}):
         return ("Zugriff verweigert: Löschen im Zwilling erfordert die Rolle "
                 "tenant_admin (RFC-0090 D6)."), 403
-    return None
+    return _twin_place_denied()
 
 
 def _backup_until():
@@ -19322,10 +19353,20 @@ Assistenten pflegst Du im Chat oder im MCP-Gateway.</p>
 """ + RECIPE_BANNER + """
 <div class="card">
 <h2>Vorlage wählen</h2>
+{% if total %}
+<form method="get" action="/assistenten" class="filterbar" style="margin-bottom:.6rem">
+  <label for="tpl-q">Suchen</label>
+  <input type="search" name="q" id="tpl-q" value="{{ q }}" placeholder="Titel oder Beschreibung"
+         oninput="var w=this.value.toLowerCase().split(/\\s+/).filter(Boolean),n=0;document.querySelectorAll('[data-tpl]').forEach(function(e){var h=e.dataset.tpl,s=w.every(function(x){return h.indexOf(x)>=0});e.style.display=s?'':'none';n+=s?1:0});document.getElementById('tpl-n').textContent=n">
+  <button class="secondary">Suchen</button>
+  {% if q %}<a class="rowaction" href="/assistenten">Zurücksetzen</a>{% endif %}
+  <span class="muted"><span id="tpl-n">{{ cards|length }}</span> von {{ total }}</span>
+</form>
+{% endif %}
 {% if cards %}
 <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(16rem,1fr));gap:1rem">
 {% for c in cards %}
-  <div class="card" style="margin:0">
+  <div class="card" style="margin:0" data-tpl="{{ (c.title ~ ' ' ~ c.summary ~ ' ' ~ c.app ~ ' ' ~ c.id)|lower }}">
     <h3 style="margin-top:0">{{ c.title }}</h3>
     {% if c.app %}<p class="muted" style="margin-top:-.5rem">von der App {{ c.app }}{% if c.app_instance %} ({{ c.app_instance }}){% endif %}</p>{% endif %}
     <p>{{ c.summary }}</p>
@@ -19344,6 +19385,7 @@ Assistenten pflegst Du im Chat oder im MCP-Gateway.</p>
   </div>
 {% endfor %}
 </div>
+{% elif q %}<p class="muted">Keine Vorlage passt zu „{{ q }}“. <a href="/assistenten">Alle zeigen</a></p>
 {% else %}<p class="muted">Auf diesem Knoten gibt es keine Vorlage für Assistenten.</p>{% endif %}
 </div>
 <div class="card">
@@ -19391,9 +19433,16 @@ Mandanten <strong>{{ label }}</strong>.</p>
 <table>
   <tr><th>App</th><th>Instanz</th><th></th></tr>
   {% for f in needs %}
-  <tr><td>{{ f.label }}</td>
-    <td><input name="{{ f.name }}" value="{{ f.value }}" placeholder="leer = die einzige im Mandanten"></td>
-    <td class="muted">{% if f.install %}fehlt sie, wird sie installiert{% else %}muss es im Mandanten geben{% endif %}</td></tr>
+  <tr><td><label for="f-{{ f.name }}">{{ f.label }}</label></td>
+    <td>{% if f.options %}<select id="f-{{ f.name }}" name="{{ f.name }}" required>
+      <option value="">– bitte wählen –</option>
+      {% for o in f.options %}<option value="{{ o.name }}" {% if o.name == f.value %}selected{% endif %}>{{ o.name }}{% if o.purpose %} – {{ o.purpose }}{% endif %}</option>{% endfor %}
+    </select>
+    {% elif f.missing %}<input id="f-{{ f.name }}" name="{{ f.name }}" value="{{ f.value }}" placeholder="fehlt im Mandanten">
+    {% else %}<input id="f-{{ f.name }}" name="{{ f.name }}" value="{{ f.value }}" placeholder="leer = die einzige im Mandanten">{% endif %}</td>
+    <td class="muted">{% if f.options %}im Mandanten {{ f.options|length }}-mal – eine wählen
+      {% elif f.missing %}<span class="err">{{ f.missing }}</span>
+      {% elif f.install %}fehlt sie, wird sie installiert{% else %}muss es im Mandanten geben{% endif %}</td></tr>
   {% endfor %}
 </table>
 {% for f in asked if not f.write_tool %}{{ widget(f) }}{% endfor %}
@@ -19444,6 +19493,23 @@ Kennung schon anders – eine andere Kennung wählen. Sonst den Konflikt in der 
 """
 
 
+def _recipe_tenant_instances(tid):
+    """V28/V29: this tenant's instances as a template's needs see them --
+    [{key, name, app, purpose, destinations}], rehearsals left out (the host
+    counts them the same way, appctl._recipe_instances). The purpose from
+    the description and the non-secret config the host reported."""
+    out = []
+    for key, inst in sorted(load_instances().items()):
+        if (resolve_tenant(inst.get("tenant")) or "") != tid or inst.get("rehearsal"):
+            continue
+        values = (_config_view(key) or {}).get("values") or {}
+        out.append({"key": key, "name": local_name(key, inst),
+                    "app": str(inst.get("app_id") or ""),
+                    "purpose": recipe_view.instance_purpose(inst, values),
+                    "destinations": dict(inst.get("destinations") or {})})
+    return out
+
+
 @app.get("/assistenten")
 def assistant_templates_page():
     sc = _recipe_scope()
@@ -19451,8 +19517,10 @@ def assistant_templates_page():
         return _recipe_denied()
     tid, label, role = sc
     rv = _recipe_view()
+    cards = recipe_view.templates_for(rv, label, role)
+    q = (request.args.get("q") or "").strip()[:80]
     return page(ASSISTANT_LIST_BODY, "Assistenten", "assistants", label=label, role=role,
-                cards=recipe_view.templates_for(rv, label, role),
+                cards=recipe_view.filter_templates(cards, q), q=q, total=len(cards),
                 runs=recipe_view.template_runs(rv, label),
                 job=_recipe_job(tid, role, request.args.get("job", "")),
                 error=request.args.get("err"))
@@ -19540,7 +19608,8 @@ def assistant_wizard_page(rid):
     # RFC-0117 Stufe 2: aus „Aus Datei“ kommen die Werte als Formular (lange Anweisungen
     # gehören in keine Adresse), sonst wie bisher die Instanz von ihrer Seite (?<bedarf>=)
     prefill = request.form if request.method == "POST" else request.args
-    needs, asked, shaped = recipe_view.wizard_parts(recipe, preview, prefill=prefill)
+    needs, asked, shaped = recipe_view.wizard_parts(recipe, preview, prefill=prefill,
+                                                    instances=_recipe_tenant_instances(tid))
     return page(ASSISTANT_WIZARD_BODY, "Neuer Assistent", "assistants", recipe=recipe,
                 card=recipe.get("card") or {"title": recipe.get("title") or rid, "summary": ""},
                 label=label, needs=needs, asked=asked, shaped=shaped, job=job, preview=preview,
@@ -21725,6 +21794,9 @@ ASSET_KIND_TEXT = {
 ASSET_STATE_TEXT = {"ok": "erreichbar", "down": "nicht erreichbar", "idle": "ruhig",
                     "unknown": "unbekannt", "present": "vorhanden", "removed": "entfernt",
                     "paused": "angehalten"}
+# V7 (Vorprüfung 15.12.): a container or stack is not "reachable", it runs
+ASSET_RUN_TEXT = {"ok": "läuft", "down": "läuft nicht"}
+ASSET_RUN_KINDS = ("container", "stack")
 ASSET_REL_TEXT = {"uses": "nutzt", "mayUse": "darf nutzen", "toolOf": "Werkzeug von",
                   "opens": "öffnet", "agentUses": "arbeitet mit",
                   "inStack": "gehört zum Stack", "runs": "führt aus", "mounts": "bindet ein"}
@@ -21777,8 +21849,11 @@ ASSETS_BODY = """
   <tr>
     <td><a href="/zwilling/object/urn:oaap:obj:{{ r.id }}">{{ r.name }}</a></td>
     <td>{{ r.instance }}</td>
-    <td>{{ state_text.get(v.state, v.state) }}{% if v.light %} <span class="muted">({{ v.light }})</span>{% endif %}</td>
+    <td>{% if kind in run_kinds and v.state in run_text %}<span class="badge {{ '' if v.state == 'ok' else 'err' }}">{{ run_text[v.state] }}</span>{% else %}{{ state_text.get(v.state, v.state) }}{% endif %}{% if v.light %} <span class="muted">({{ v.light }})</span>{% endif %}</td>
     <td>
+      {% if v.inBackup is defined %}<span class="muted">In der Sicherung:</span> {{ "ja" if v.inBackup else "nein" }}<br>{% endif %}
+      {% if v.service %}<span class="muted">Dienst</span> {{ v.service }}<br>{% endif %}
+      {% if v.newer %}<span class="badge todo">neuer Stand verfügbar</span><br>{% endif %}
       {% for rk, k, n in r.rel %}<span class="muted">{{ rel_text.get(rk, rk) }}</span> {{ n }}{% if not loop.last %}, {% endif %}{% endfor %}
       {% if v.destination %}<br><span class="muted">über</span> {{ v.destination }}{% endif %}
       {% if v.upstream %}<br><span class="muted">bei der Quelle:</span> {{ v.upstream }}{% endif %}
@@ -21855,6 +21930,7 @@ def assets_page():
                 tid=tid, tlabel=tenant_label(tid), tenants=tenants,
                 is_server_admin=role == "server_admin",
                 kind_text=ASSET_KIND_TEXT, state_text=ASSET_STATE_TEXT,
+                run_text=ASSET_RUN_TEXT, run_kinds=ASSET_RUN_KINDS,
                 rel_text=ASSET_REL_TEXT, app_state=ASSET_STATE_TEXT,
                 job=_build_job_note(caller_scope()[1], role, request.args.get("job", "")),
                 error=error or request.args.get("err"))

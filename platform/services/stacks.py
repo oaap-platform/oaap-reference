@@ -552,8 +552,12 @@ def stack_assets(project, rec, found_stack, image_info=None, troubles=None):
         c = s.get("container") or ""
         if not c:
             continue
+        # V7 (Vorprüfung 15.12.): the alarm waits its grace (`troubles` are
+        # the held ones), the list does not -- a container Docker reports
+        # stopped right now is "down" now, not three minutes later.
         out.append({"kind": "container", "name": c, "service": svc,
-                    "state": "down" if troubles.get(svc) else "ok",
+                    "state": "down" if troubles.get(svc) or service_trouble(s) == "down"
+                    else "ok",
                     "stack": project, "image": asset_name(s.get("image")),
                     "volumes": list(s.get("mounts") or [])})
         if s.get("image"):

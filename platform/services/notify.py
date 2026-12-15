@@ -49,9 +49,11 @@ CATALOGUE = {
                       "title": "Sicherheitsupdates für den Server offen",
                       "subject": "[{knoten}] Sicherheitsupdates offen"},
     # RFC-0139 D1/D2: a reminder, not an alarm -- daily while packages wait,
-    # the node's administrators only.
+    # the node's administrators only. `live_kurz` (V2, Vorprüfung 15.12.):
+    # the count is a reading that only ever matters as it is NOW -- the
+    # Lagebild showed 111 waiting from the opening while 71 were left.
     "host.updates": {"category": "operations", "scope": "node", "matter": True,
-                     "remind": 24,
+                     "remind": 24, "live_kurz": True,
                      "title": "Updates für den Server warten",
                      "subject": "[{knoten}] {kurz} Updates für den Server warten"},
     # RFC-0139 §4 step 6: once, after a run on the administrator's word
@@ -450,8 +452,12 @@ def matter_ops(current, stored, now):
             new[key] = rec
             continue
         # The short word stays the opening one: "Behoben: Platte zu 96 %
-        # voll" names the matter that ended, not the last minute's reading.
-        rec = dict(old, **{k: v for k, v in c.items() if k != "kurz"})
+        # voll" names the matter that ended, not the last minute's reading --
+        # unless the type says its short word is a live count (`live_kurz`,
+        # host.updates): then the open matter carries the current one, so
+        # the Lagebild and the next reminder say how many wait NOW (V2).
+        live = CATALOGUE.get(c.get("type") or "", {}).get("live_kurz")
+        rec = dict(old, **{k: v for k, v in c.items() if live or k != "kurz"})
         # `began` (0.1.287): when the fault itself began, as the condition
         # knows it -- the earliest one stays (a tunnel whose broken side
         # changes starts a new `since`, but it is the same matter)

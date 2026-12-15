@@ -461,7 +461,7 @@ portal.host_tenant_scope = lambda host: (WHO["host"], True)
 c = portal.app.test_client()
 H = {"X-OAAP-User": "betreiber", "X-OAAP-Roles": "server_admin"}
 body = portal.HEALTH_BODY
-card = body[body.index("{% if upg %}"):body.index('<div class="card">\n  <h2>Kernservices')]
+card = body[body.index("{% if upg %}"):body.index('<div class="card" id="kernservices">')]
 tpl = portal.app.jinja_env.from_string(card)
 with portal.app.test_request_context("/health", headers=H):
     sec = portal._upgrade_section()

@@ -110,6 +110,20 @@ cur = {"disk.full/x": {"type": "disk.full", "text": "t"}}
 _o, st = notify.matter_ops(cur, {}, t0)
 o, _ = notify.matter_ops(cur, st, t0 + datetime.timedelta(hours=30))
 ok("andere Gesundheits-Lagen bleiben wie entschieden (RFC-0080 D6)", o == [])
+cur = {"disk.full/x": {"type": "disk.full", "kurz": "96 %", "text": "t"}}
+_o, st = notify.matter_ops(cur, {}, t0)
+_o, st = notify.matter_ops({"disk.full/x": dict(cur["disk.full/x"], kurz="97 %")}, st,
+                           t0 + datetime.timedelta(hours=1))
+ok("die Platte behält das Kurzwort vom Öffnen", st["disk.full/x"]["kurz"] == "96 %", st)
+cur = {"host.updates": {"type": "host.updates", "kurz": "111", "text": "111 Paket(e)"}}
+_o, st = notify.matter_ops(cur, {}, t0)
+opened = st["host.updates"]["opened"]
+o, st = notify.matter_ops({"host.updates": {"type": "host.updates", "kurz": "71",
+                                            "text": "71 Paket(e)"}}, st,
+                          t0 + datetime.timedelta(hours=2))
+ok("V2: wartende Updates zeigen die aktuelle Zahl, nicht die vom Öffnen",
+   st["host.updates"]["kurz"] == "71" and st["host.updates"]["text"] == "71 Paket(e)"
+   and st["host.updates"]["opened"] == opened and o == [], st)
 ok("kritische weiter täglich", notify.remind_hours("hub.unreachable") == 24
    and notify.remind_hours("backup.failed") == 24 and notify.remind_hours("disk.full") is None)
 b = notify.body("bridge.down", "remind", {"knoten": "oaap-demo", "kurz": "oaapx01"}, "x")

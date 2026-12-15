@@ -113,6 +113,21 @@ def person_refusal(who):
 
 # ------------------------------------------------------------- shaping
 
+ROLE_WORDS = {"root": "Plattform (Kommandozeile oder Automatik)",
+              "server_admin": "server_admin", "tenant_admin": "tenant_admin",
+              "user": "Benutzer", "-": "unbekannte Rolle"}
+
+
+def role_word(role, who=""):
+    """The role in place of the person: never the name (B37)."""
+    role = str(role or "").strip()
+    if not role:
+        w = str(who or "")
+        role = "root" if w == "root" else ("Gerät oder Dienst" if w.startswith(
+            ("instance:", "remote:", "client:", "device:")) else "")
+    return ROLE_WORDS.get(role, role) or "unbekannte Rolle"
+
+
 def _where(base, link):
     """An entry's link as an address the person can open, '' without one."""
     link = str(link or "")
@@ -136,11 +151,12 @@ def _entries(view, part, base, keep=None):
             row["seit"] = e["since"]
         if e.get("when"):
             row["wann"] = e["when"]
-        if e.get("who"):
-            row["wer"] = e["who"]
+        # RFC-0142 B37 (changed 15.12.): the chat names roles, never persons --
+        # what reaches a model is who in which role, not the name
+        if e.get("who") or e.get("role"):
+            row["wer_rolle"] = role_word(e.get("role"), e.get("who"))
         if e.get("seen"):
-            row["gesehen_von"] = [str(x.get("person") or "") for x in e["seen"]
-                                  if isinstance(x, dict)][:5]
+            row["gesehen"] = len([x for x in e["seen"] if isinstance(x, dict)])
         w = _where(base, e.get("link"))
         if w:
             row["wo"] = w

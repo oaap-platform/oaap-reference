@@ -428,7 +428,8 @@ def resolve_needs(doc, instances, given, planned_key, versions=None):
         elif mine:
             problems.append(f"der Mandant hat mehrere Instanzen der App {app} "
                             f"({', '.join(loc for _k, loc in mine)}) -- wähle eine "
-                            f"mit --param {n}=<name>")
+                            f"(im Portal in der Liste, auf der Kommandozeile mit "
+                            f"--param {n}=<name>)")
             continue
         elif spec.get("install") is True:
             loc = spec.get("name") or n.replace("_", "-")
@@ -442,9 +443,11 @@ def resolve_needs(doc, instances, given, planned_key, versions=None):
                          "install": True}
             continue
         else:
+            # V28 (Vorprüfung 15.12.): the refusal says what to do
             problems.append(f"dieser Mandant hat keine App {app} "
                             f"({spec.get('label') or n}); das Rezept installiert "
-                            "sie nicht")
+                            f"sie nicht -- erst die App {app} im Store für diesen "
+                            "Mandanten installieren, dann noch einmal starten")
             continue
         need_v = str(spec.get("min_version") or "")
         have_v = str((versions or {}).get(hit[0]) or "")

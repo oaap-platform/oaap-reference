@@ -208,5 +208,63 @@ ok("Anlegen: ein Auftrag run, danach die Seite Assistenten mit dem Auftrag",
    r.status_code == 302 and "/assistenten?job=" in r.headers["Location"]
    and q.get("op") == "run" and q["args"]["params"]["aid"] == "hilfe-vertrieb"
    and q["args"]["params"]["help"] == "hilfe", q)
+print("=== Vorprüfung 15.12.: V28, V29, V30 ===")
+WB = {"id": "webbau-termine", "title": "Webseiten-Termine", "version": "1.1.0",
+      "needs": {"source": {"app": "webbau", "label": "Webbaukasten"},
+                "models": {"app": "ai-gateway", "label": "Modelle (KI-Gateway)"},
+                "chat": {"app": "chat", "label": "Chat"}}, "params": {}}
+CFG = [{"key": "WEBBAU_MODE", "label": "Betriebsart: single (…), office (Redaktion), outlet"},
+       {"key": "WEBBAU_TOKEN", "label": "Geheim", "secret": True}]
+ok("Zweck einer Instanz: Beschreibung, Betriebsart, Test -- nie ein Geheimnis",
+   rv.instance_purpose({"description": "Vereinsseite", "config": CFG, "channel": "test"},
+                       {"WEBBAU_MODE": "office", "WEBBAU_TOKEN": "s3cr3t"})
+   == "Vereinsseite · Betriebsart: office · Test-Instanz")
+INST = [{"key": f"vuebung-{n}", "name": n, "app": "webbau", "purpose": p}
+        for n, p in (("www", "Betriebsart: outlet"), ("redaktion", "Betriebsart: office"),
+                     ("test", "Betriebsart: single"), ("webbau", "Betriebsart: single"))]
+INST += [{"key": "vuebung-chat", "name": "chat", "app": "chat", "purpose": "",
+          "destinations": {"ki": "ki"}}]
+st = rv.need_state(WB, INST)
+ok("V29: vier Webbaukästen stehen zur Wahl, mit Name und Zweck",
+   [o["name"] for o in st["source"]["options"]] == ["redaktion", "test", "webbau", "www"]
+   and st["source"]["options"][0]["purpose"] == "Betriebsart: office"
+   and not st["source"]["missing"], st)
+ok("V28: kein KI-Gateway, der Chat über die Destination ki -- ein Satz, was zu tun ist",
+   "Destination „ki“" in st["models"]["missing"] and "installiere" in st["models"]["missing"]
+   and st["models"]["missing"].count(". ") == 0 and st["chat"] == {"options": [], "missing": ""},
+   st["models"])
+st = rv.need_state(WB, [i for i in INST if i["app"] != "chat"])
+ok("ohne Chat-Destination: der allgemeine Satz mit dem Store",
+   st["models"]["missing"].startswith("Im Mandanten gibt es noch keine App „Modelle (KI-Gateway)“")
+   and "Store" in st["models"]["missing"], st["models"])
+nd, _a, _s = rv.wizard_parts(WB, instances=INST)
+ok("die Felder tragen Auswahl und Satz", nd[0]["options"] and nd[1]["missing"], nd)
+ok("ohne Instanzliste bleibt alles wie bisher",
+   all(not f["options"] and not f["missing"] for f in rv.wizard_parts(WB)[0]))
+ok("V30: Suche über Titel und Beschreibung, mehrere Wörter, Groß/klein egal",
+   [x["id"] for x in rv.filter_templates(cards, "HILFE")] == ["hilfe-assistent"]
+   and len(rv.filter_templates(cards, "")) == len(cards)
+   and rv.filter_templates(cards, "hilfe gibtsnicht") == [])
+
+portal.load_instances = lambda: {
+    "kunde-hilfe": {"tenant": "t-kunde", "app_id": "help", "name": "hilfe", "description": "Vereinshilfe"},
+    "kunde-hilfe2": {"tenant": "t-kunde", "app_id": "help", "name": "hilfe2"},
+    "kunde-probe": {"tenant": "t-kunde", "app_id": "help", "name": "probe", "rehearsal": {"until": "x"}},
+    "pxx-hilfe": {"tenant": "t-pxx", "app_id": "help", "name": "hilfe"}}
+portal._config_view = lambda key: None
+t = c.get("/assistenten/neu/hilfe-assistent", headers=H).get_data(as_text=True)
+ok("V29 im Portal: zwei Hilfen des Mandanten als Auswahl, keine Generalprobe, nichts Fremdes",
+   '<select id="f-help" name="help" required>' in t and "hilfe – Vereinshilfe</option>" in t
+   and '<option value="hilfe2"' in t and 'value="probe"' not in t
+   and "im Mandanten 2-mal" in t, t[t.find("Was gebraucht"):][:1800])
+ok("V28 im Portal: das fehlende KI-Gateway mit einem Satz", "installiere" in t)
+t = c.get("/assistenten?q=hilfe", headers=H).get_data(as_text=True)
+ok("V30 im Portal: Suchfeld, Treffer und Zählzeile, Zurücksetzen",
+   'type="search" name="q" id="tpl-q" value="hilfe"' in t and "1</span> von 3" in t
+   and 'href="/assistenten/neu/hilfe-assistent"' in t and "Freigabe anfragen" not in t
+   and "Zurücksetzen" in t, t[t.find("Vorlage wählen"):][:1500])
+t = c.get("/assistenten?q=gibtsnicht", headers=H).get_data(as_text=True)
+ok("…ohne Treffer sagt sie es", "Keine Vorlage passt zu „gibtsnicht“" in t)
+
 print(f"\nFAIL: {fails}" if fails else "\nalle grün")
 sys.exit(1 if fails else 0)

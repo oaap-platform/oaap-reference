@@ -96,11 +96,79 @@ def light_options(chosen, suggested="", proposal=""):
              "selected": v == chosen} for v, t in LIGHT_WORDS]
 
 
-def fields(recipe, preview=None, prefill=None):
+# V28 (Vorprüfung 15.12.): das KI-Gateway, das eine Vorlage als Bedarf nennt,
+# und die Destination, über die der Chat sein Modell sonst erreicht
+AI_GATEWAY_APP = "ai-gateway"
+CHAT_APP = "chat"
+CHAT_AI_DESTINATION = "ki"
+
+
+def instance_purpose(inst, values=None):
+    """Wozu eine Instanz da ist, in einer Zeile (V29): ihre Beschreibung,
+    eine Betriebsart (ein Konfigurationswert `*_MODE`, mit dem Wort vor dem
+    Doppelpunkt seiner Beschriftung) und ob sie eine Test-Instanz ist.
+    `values`: die nicht geheimen Konfigurationswerte, wie der Host sie
+    meldete -- ein geheimer Wert steht dort nie."""
+    inst = inst or {}
+    parts = []
+    desc = str(inst.get("description") or "").strip()
+    if desc:
+        parts.append(desc[:120])
+    labels = {str(c.get("key")): str(c.get("label") or "") for c in inst.get("config") or []
+              if isinstance(c, dict) and not c.get("secret")}
+    for key in sorted(labels):
+        v = str((values or {}).get(key) or "").strip()
+        if key.endswith("_MODE") and v:
+            word = labels[key].split(":", 1)[0].strip() if ":" in labels[key] else "Betriebsart"
+            parts.append(f"{word or 'Betriebsart'}: {v[:40]}")
+    if inst.get("channel") == "test":
+        parts.append("Test-Instanz")
+    return " · ".join(parts)
+
+
+def need_state(recipe, instances):
+    """{Bedarf: {"options": [...], "missing": Satz}} aus den Instanzen des
+    Mandanten. `instances`: [{"key", "name", "app", "purpose",
+    "destinations"}] -- nur die dieses Mandanten, ohne Generalproben (wie
+    der Host sie zählt).
+
+    V29: gibt es die App mehrfach, steht jede zur Wahl (Name und Zweck),
+    statt dass erst der Host ablehnt. V28: fehlt sie und die Vorlage
+    installiert sie nicht, sagt ein Satz, was zu tun ist."""
+    out = {}
+    for n, spec in ((recipe or {}).get("needs") or {}).items():
+        app = (spec or {}).get("app") or ""
+        mine = [i for i in instances or [] if i.get("app") == app]
+        st = {"options": [], "missing": ""}
+        if len(mine) > 1:
+            st["options"] = [{"name": i["name"], "purpose": i.get("purpose") or ""}
+                             for i in sorted(mine, key=lambda x: x["name"])]
+        elif not mine and not (spec or {}).get("install"):
+            label = (spec or {}).get("label") or app
+            via = [i["name"] for i in instances or [] if i.get("app") == CHAT_APP
+                   and (i.get("destinations") or {}).get(CHAT_AI_DESTINATION)]
+            if app == AI_GATEWAY_APP and via:
+                st["missing"] = (
+                    f"Der Chat ({', '.join(via)}) erreicht seine Modelle über die Destination "
+                    f"„{CHAT_AI_DESTINATION}“, diese Vorlage wählt den Modellnamen aber aus einem "
+                    "KI-Gateway des Mandanten – installiere im Store ein KI-Gateway für diesen "
+                    "Mandanten oder lege den Assistenten im Chat selbst an, dort gilt die "
+                    "Destination.")
+            else:
+                st["missing"] = (f"Im Mandanten gibt es noch keine App „{label}“ – installiere "
+                                 f"sie im Store (App {app}) und starte die Vorlage danach "
+                                 "noch einmal.")
+        out[n] = st
+    return out
+
+
+def fields(recipe, preview=None, prefill=None, instances=None):
     """Das Formular: erst die Apps (leer = die einzige Instanz der App), dann
     die Werte. Mit einer Vorschau stehen die Listen der Apps zur Wahl und
     die Werte, die die Vorschau benutzt hat. `prefill` (Stufe 3): die
-    Instanz, von deren Seite man kam (?<bedarf>=<name>), ohne Vorschau."""
+    Instanz, von deren Seite man kam (?<bedarf>=<name>), ohne Vorschau.
+    `instances` (V28, V29): die Instanzen des Mandanten, siehe need_state;
+    ohne sie bleibt der Bedarf ein Textfeld wie bisher."""
     choices = (preview or {}).get("choices") or {}
     used = dict((preview or {}).get("params") or {})
     needs_used = {n: c.get("name", "") for n, c in ((preview or {}).get("needs") or {}).items()}
@@ -115,10 +183,13 @@ def fields(recipe, preview=None, prefill=None):
                 used[n] = v.replace(chr(13) + chr(10), chr(10)).strip()[:cap]
     out = []
     writes = _write_params(recipe)
+    states = need_state(recipe, instances) if instances is not None else {}
     for n, spec in (recipe.get("needs") or {}).items():
+        st = states.get(n) or {}
         out.append({"name": n, "kind": "need", "label": spec.get("label") or n,
                     "app": spec.get("app", ""), "value": needs_used.get(n, ""),
-                    "install": bool(spec.get("install"))})
+                    "install": bool(spec.get("install")),
+                    "options": st.get("options") or [], "missing": st.get("missing") or ""})
     for n, spec in (recipe.get("params") or {}).items():
         kind = spec.get("kind", "text")
         f = {"name": n, "kind": kind, "label": spec.get("label") or n,
@@ -281,14 +352,14 @@ def find_template(view, rid, label, role):
     return r if r and r.get("offers") == "assistant" else None
 
 
-def wizard_parts(recipe, preview=None, prefill=None):
+def wizard_parts(recipe, preview=None, prefill=None, instances=None):
     """Die Schritte 2 und 3 des Assistenten: (needs, asked, shaped).
 
-    needs: die Apps (vorhanden / wird installiert); asked: Werte ohne
-    Vorgabe, die nicht zum Anpassen gehören (z. B. die Adresse des
-    Suchdienstes); shaped: was die Person formen darf (`shape: true`).
-    Alles andere setzt die Vorlage selbst."""
-    fs = fields(recipe, preview, prefill)
+    needs: die Apps (vorhanden / wird installiert / zur Wahl / fehlt);
+    asked: Werte ohne Vorgabe, die nicht zum Anpassen gehören (z. B. die
+    Adresse des Suchdienstes); shaped: was die Person formen darf
+    (`shape: true`). Alles andere setzt die Vorlage selbst."""
+    fs = fields(recipe, preview, prefill, instances)
     return ([f for f in fs if f["kind"] == "need"],
             [f for f in fs if f["kind"] != "need" and f.get("asked")],
             [f for f in fs if f["kind"] != "need" and f.get("shape")])
@@ -448,3 +519,17 @@ def request_form(form, view):
             if v:
                 values[k[2:]] = v
     return (rid, values, text), ""
+
+
+def filter_templates(cards, q):
+    """V30: die Karten, deren Titel, Beschreibung, App oder Kennung das
+    Suchwort enthalten (ohne Groß-/Kleinschreibung; mehrere Wörter: alle)."""
+    words = [w for w in str(q or "").lower().split() if w][:8]
+    if not words:
+        return list(cards or [])
+    out = []
+    for c in cards or []:
+        hay = " ".join(str(c.get(k) or "") for k in ("title", "summary", "app", "id")).lower()
+        if all(w in hay for w in words):
+            out.append(c)
+    return out

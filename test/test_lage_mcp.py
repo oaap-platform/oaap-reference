@@ -196,7 +196,7 @@ VIEW = {
                 "tenant": "", "link": "/health", "kind": "reboot"}],
     "happened": [{"level": "info", "text": "Neu gestartet: club-web", "instance": "club-web",
                   "tenant": "t-club", "link": "", "kind": "instance.restart",
-                  "when": f"{TODAY}T08:00:00Z", "who": "vera"},
+                  "when": f"{TODAY}T08:00:00Z", "who": "vera", "role": "tenant_admin"},
                  {"level": "info", "text": "Wartung an: club-shop", "instance": "club-shop",
                   "tenant": "t-club", "link": "", "kind": "instance.maintenance",
                   "when": "2026-12-01T08:00:00Z", "who": "anna"}],
@@ -267,12 +267,18 @@ ok("kaputte Nachricht: Invalid Request", ld.answer({"method": "x"}, PERSON, R())
 res, why = call("lage_heute")
 ok("lage_heute: Auffälliges mit Stufe, Instanz, seit, gesehen von, und `wo` als Adresse",
    res and res["auffaellig"] == [{"stufe": "rot", "text": "club-web: läuft nicht", "instanz": "club-web",
-                                  "seit": "2026-12-04T09:00:00Z", "gesehen_von": ["vera"],
+                                  "seit": "2026-12-04T09:00:00Z", "gesehen": 1,
                                   "wo": "https://club.node.example/instances/club-web"}], res)
 ok("… anders als üblich: die Abweichung von heute, nicht die der Woche",
    res and [e["text"] for e in res["anders_als_ueblich"]] == ["club-shop: heute dreimal so viele Aufrufe"])
-ok("… heute passiert: nur heute, mit wer und wann",
-   res and [(e["text"], e["wer"]) for e in res["heute_passiert"]] == [("Neu gestartet: club-web", "vera")])
+ok("… heute passiert: nur heute, mit Rolle statt Name (B37) und wann",
+   res and [(e["text"], e["wer_rolle"]) for e in res["heute_passiert"]] == [("Neu gestartet: club-web", "tenant_admin")])
+ok("B37: kein Personenname in lage_heute und lage_woche",
+   res and all(n not in json.dumps(call(t)[0], ensure_ascii=False) for t in ("lage_heute", "lage_woche")
+               for n in ('"vera"', '"anna"')))
+ok("B37: ohne Rolle im Protokoll: root wird Plattform, ein Name nie",
+   ld.role_word("", "root").startswith("Plattform") and ld.role_word("", "anna") == "unbekannte Rolle"
+   and ld.role_word("server_admin", "joerg") == "server_admin")
 ok("… steht an: der Neustart des Knotens",
    res and res["steht_an"][0]["text"].startswith("Geplanter Neustart")
    and res["steht_an"][0]["wo"] == "https://club.node.example/health")

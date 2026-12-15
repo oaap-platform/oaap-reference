@@ -474,6 +474,43 @@ ok("56 write_for: Methode, Pfad der Route und Rumpf",
    (wm, wp, wb) == ("POST", f"/twin/v1/objects/urn:oaap:obj:{IDS['M1']}/status", {"to": "done"}),
    (wm, wp, wb))
 
+# V8 (15.12.): a client that only models saw no tool to make its first type
+M = "client:modeller"
+st, b = rpc("tools/list", who=M)
+mnames = [t["name"] for t in b["result"]["tools"]]
+ok("56a ein modellierender Client ohne eigenen Typ sieht twin_define_types (V8)",
+   "twin_define_types" in mnames and "twin_upsert" in mnames
+   and next(t for t in b["result"]["tools"] if t["name"] == "twin_define_types")
+   ["annotations"]["readOnlyHint"] is False, mnames)
+st, b = rpc("initialize", {}, who=M)
+ok("56b die Anweisung nennt twin_define_types, nicht „reads only“",
+   "twin_define_types" in b["result"]["instructions"]
+   and "reads only" not in b["result"]["instructions"], b["result"]["instructions"])
+for who_ in ("client:viewer", P):
+    st, b = rpc("tools/list", who=who_)
+    ok(f"56c {who_} ohne 'models' sieht twin_define_types nicht",
+       "twin_define_types" not in [t["name"] for t in b["result"]["tools"]])
+LAGER = {"object_type": {"key": "Lager", "title": "Lager"},
+         "groups": [{"key": "mod.lager", "title": "Lager",
+                     "attributes": [{"key": "modFlaeche", "value_type": "decimal",
+                                     "unit": "m2"}]}]}
+err, d, text = tool("twin_define_types", who=P, **LAGER)
+ok("56d KÖDER ein Client ohne 'models' ruft twin_define_types: Satz, nichts registriert",
+   err is True and "models" in text
+   and not q("SELECT 1 FROM oaap_model.type_definitions WHERE key LIKE '%%.Lager'"), text)
+err, d, text = tool("twin_define_types", who=M, groups=[])
+ok("56e weder object_type noch on: Satz", err is True and "object_type" in text, text)
+err, d, text = tool("twin_define_types", who=M, **LAGER)
+ok("56f der Modellierer legt seinen ersten Typ über MCP an",
+   err is False and d and any(k.endswith(".Lager") for k in d.get("created") or [])
+   and q("SELECT 1 FROM oaap_model.type_definitions WHERE key LIKE '%%.Lager'"), text)
+err, d, text = tool("twin_define_types", who=M, **LAGER)
+ok("56g derselbe Aufruf noch einmal: nichts neu", err is False and d and not d.get("created"),
+   text)
+st, b = rpc("initialize", {}, who=M)
+ok("56h danach schreibt er den Typ (Anweisung)", ".Lager" in b["result"]["instructions"]
+   and "It writes:" in b["result"]["instructions"], b["result"]["instructions"])
+
 q("INSERT INTO oaap_model.type_definitions (key, kind, origin, package, version, definition) "
   "VALUES ('t.t1.Werk', 'object_types', 'tenant:t1', 't1', '1.0.0', %s)",
   json.dumps({"key": "t.t1.Werk", "title": "Werk", "created_by": "client:modeller"}))
@@ -482,7 +519,8 @@ st, b = rpc("tools/list", who="client:modeller")
 st2, b2 = rpc("initialize", {}, who="client:modeller")
 ok("57 ein modellierender Client schreibt die Typen, die er anlegte, ohne `writes`: "
    "er bekommt die schreibenden Werkzeuge (gefunden auf oaap-test, client:sascha)",
-   len(b["result"]["tools"]) == 14 and "It writes: t.t1.Werk" in b2["result"]["instructions"],
+   len(b["result"]["tools"]) == 15 and "It writes:" in b2["result"]["instructions"]
+   and "t.t1.Werk" in b2["result"]["instructions"],
    (len(b["result"]["tools"]), b2["result"]["instructions"]))
 
 

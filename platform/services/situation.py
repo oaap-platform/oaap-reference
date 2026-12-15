@@ -318,7 +318,8 @@ def happened_of(log, now, words):
         out.append(dict(entry("yellow" if failed else "info", text,
                               subj if a.startswith("instance.") else "",
                               str(e.get("tenant") or ""), "", a),
-                        when=now_iso(t), who=who[:60]))
+                        when=now_iso(t), who=who[:60],
+                        role=str(e.get("role") or "")[:40]))
     out.sort(key=lambda x: x["when"], reverse=True)
     return out[:HAPPENED_MAX]
 

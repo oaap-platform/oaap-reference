@@ -1601,6 +1601,9 @@ def _mcp_ctx(caller):
     ctx = {"tenant": (tenant_record(tenant_id) or {}).get("label") or ""}
     if not is_client(name):
         return ctx
+    # V8: the right to define types, from the host's file -- with it the MCP
+    # face lists twin_define_types also before the client owns a type
+    ctx["models"] = (resolve_client(name[len(CLIENT_PREFIX):]) or {}).get("models") is True
     # the door's own bindings: a modelling client writes the types it created
     # without naming them in `writes` (found on oaap-test with client:sascha)
     conn = get_conn(tenant_id)

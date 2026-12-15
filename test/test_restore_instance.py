@@ -204,5 +204,67 @@ with tarfile.open(empty, "w:gz") as t:
 out, code = restore("wiki", empty, yes=True)
 ok("Archiv ohne Daten der Instanz: abgelehnt", code != 0 and "no data" in out and not docker, out)
 
+print("\n=== V3: was nicht passen kann, entscheidet das Manifest, bevor gelesen wird ===")
+
+
+def node_archive(path, manifest, reg_):
+    with tarfile.open(path, "w:gz") as t:
+        for member, obj in (("backup-manifest.json", manifest), ("apps/registry.json", reg_)):
+            raw = json.dumps(obj).encode()
+            info = tarfile.TarInfo(member)
+            info.size = len(raw)
+            t.addfile(info, io.BytesIO(raw))
+        big = b"x" * 4096                        # stands for the 3.9 GB of the finding
+        info = tarfile.TarInfo("tenants/fremd/viel.bin")
+        info.size = len(big)
+        t.addfile(info, io.BytesIO(big))
+
+
+r3 = m.load_registry()
+WIKI_INST = r3["instances"]["wiki"]
+TESTOUT = os.path.join(OUT, "oaap-backup-20991231-0300.tar.gz")
+node_archive(TESTOUT, {"instances": {"wiki": {}, "nachbar": {}},
+                       "test_instances_left_out": ["wiki"]}, {"instances": r3["instances"]})
+read_ = []
+_ab = m._archive_bytes
+m._archive_bytes = lambda arch, rel: (read_.append(arch), _ab(arch, rel))[1]
+docker.clear()
+out, code = restore("wiki", TESTOUT, yes=True)
+ok("Test-Instanz aus einem Knotenarchiv, das sie ausließ: früh abgelehnt, auf Deutsch",
+   code != 0 and "enthält 'wiki' nicht" in out and "Test-Instanz" in out and not docker, out)
+ok("... ohne die Daten des Archivs zu lesen", TESTOUT not in read_, read_)
+ok("... und nennt das Archiv, das passen könnte", ARCH in out and "Passen könnten" in out, out)
+out, code = restore("wiki")
+listed = out.split("Nicht angeboten")[0]
+ok("ohne --from: das ausgelassene Archiv wird nicht angeboten, aber gesagt",
+   code == 0 and ARCH in listed and TESTOUT not in listed and "Nicht angeboten (1)" in out, out)
+
+EXCL = os.path.join(OUT, "oaap-backup-20991230-0300.tar.gz")
+node_archive(EXCL, {"instances": {"wiki": {}}, "tenants_excluded": [
+    {"tenant": tid, "class": "own", "instances": ["wiki", "nachbar"]}]},
+    {"instances": r3["instances"]})
+out, code = restore("wiki", EXCL)
+ok("Mandant mit eigener Sicherung fehlt im Knotenarchiv: früh abgelehnt",
+   code != 0 and "eigene Sicherung" in out and EXCL not in read_, out)
+
+ALONE = tempfile.mkdtemp(prefix="oaap-restore-alone-")
+ONLY = os.path.join(ALONE, "oaap-backup-20991229-0300.tar.gz")
+node_archive(ONLY, {"instances": {"wiki": {}}, "test_instances_left_out": ["wiki"]},
+             {"instances": r3["instances"]})
+m.BACKUP_DIR_DEFAULT = ALONE
+out, code = restore("wiki")
+ok("keine Sicherung passt: ein Satz, keine Liste",
+   code != 0 and "Keine der 1 Sicherungen" in out and "Mandantensicherung" in out, out)
+out, code = restore("wiki", ONLY)
+ok("... und mit --from: sagt, dass keine passt",
+   code != 0 and "Keine Sicherung unter" in out and ONLY not in read_, out)
+m.BACKUP_DIR_DEFAULT = OUT
+m._archive_bytes = _ab
+ok("ein Archiv ohne Manifest wird weiter gelesen und erst dann abgelehnt (wie bisher)",
+   m.restore_left_out(empty, "wiki", WIKI_INST) == "")
+ok("_archive_json: eine Funktion, mit required=False ({} statt None)",
+   m._archive_json(empty, "backup-manifest.json", required=False) == {}
+   and m._archive_json(empty, "backup-manifest.json") is None)
+
 print(f"\n{'OK' if not fails else 'FEHLER'}: {fails} Fehler")
 sys.exit(1 if fails else 0)

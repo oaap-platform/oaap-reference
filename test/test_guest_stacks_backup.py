@@ -315,6 +315,52 @@ a.stack_archive_entry = _sae
 ok("ein Projektname mit Platzhaltern wird nicht an tar gegeben",
    "gültig" in refused(_sae, arch, "*"))
 
+print("\n=== D2. Rücksicherung: nur Archive des Mandanten (V4, 15.12.) ===")
+gnu_ = shutil.which("tar") and "GNU" in subprocess.run(["tar", "--version"], capture_output=True,
+                                                       text=True).stdout
+if os.name != "posix" or not gnu_:
+    print("SKIP  kein GNU tar unter POSIX -- läuft im Linux-Container")
+else:
+    import tarfile
+    BASE = tempfile.mkdtemp(prefix="oaap-stack-archives-")
+
+    def arch_with(path, member, manifest):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with tarfile.open(path, "w:gz") as t:
+            if manifest is not None:
+                raw = json.dumps(manifest).encode()
+                info = tarfile.TarInfo(member)
+                info.size = len(raw)
+                t.addfile(info, io.BytesIO(raw))
+            info = tarfile.TarInfo("apps/x")
+            t.addfile(info, io.BytesIO(b""))
+        return path
+
+    N1 = arch_with(os.path.join(BASE, "oaap-backup-1.tar.gz"), "backup-manifest.json",
+                   {"stacks": {"gast": {"tenant": "t-k"}}})
+    N2 = arch_with(os.path.join(BASE, "oaap-backup-2.tar.gz"), "backup-manifest.json",
+                   {"stacks": {"fremd": {"tenant": "t-b"}}})
+    N3 = arch_with(os.path.join(BASE, "oaap-backup-3.tar.gz"), "backup-manifest.json", None)
+    TK = arch_with(os.path.join(BASE, "tenants", "t-k", "oaap-tenant-1.tar.gz"),
+                   "tenant-manifest.json", {"stacks": {"gast": {"tenant": "t-k"}}})
+    TB = arch_with(os.path.join(BASE, "tenants", "t-b", "oaap-tenant-2.tar.gz"),
+                   "tenant-manifest.json", {"stacks": {"gast": {"tenant": "t-b"}}})
+    a.BACKUP_DIR_DEFAULT = BASE
+    ok("der Mandant des Stacks: aus seinem Eintrag hier", a.stack_restore_tenant("gast") == "t-k")
+    ok("... oder mit --tenant wie bei adopt (Name)", a.stack_restore_tenant("gast", "bauer") == "t-b")
+    ok("KÖDER ein unbekannter Mandant: abgelehnt",
+       "Unbekannter Mandant" in refused(a.stack_restore_tenant, "gast", "niemand"))
+    got = {p for _m, p, _s in a.stack_restore_candidates("gast", "t-k")}
+    ok("nur Archive, die den Stack DIESES Mandanten halten (und solche ohne Manifest)",
+       got == {N1, N3, TK}, sorted(got))
+    got = {p for _m, p, _s in a.stack_restore_candidates("gast", "t-b")}
+    ok("für den anderen Mandanten: nur sein Archiv (und das ohne Manifest)",
+       got == {N3, TB}, sorted(got))
+    got = {p for _m, p, _s in a.stack_restore_candidates("gast", "")}
+    ok("Mandant unbekannt (frischer Knoten): alle, die den Stack halten -- nie eins ohne ihn",
+       got == {N1, N3, TK, TB}, sorted(got))
+    ok("ohne Projekt wie bisher: alle", len(a.stack_restore_candidates()) == 5)
+
 print("\n=== E. Wirt, Portal, Auspacken ===")
 ok("Wirt: tenant_admin wird für 'backup' abgewiesen",
    a.stacks_job({"op": "backup", "args": {"project": "gast", "volumes": ["gast_db"]}},

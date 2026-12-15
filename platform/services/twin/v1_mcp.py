@@ -191,6 +191,30 @@ WRITE_TOOLS = [
           required=("id", "operations"), writes=True),
 ]
 WRITE_NAMES = {t["name"] for t in WRITE_TOOLS}
+
+# V8 (15.12.): a client that MODELS (`models`, RFC-0120 D8) saw the writing
+# tools only once it had its first own type -- and had no tool to make that
+# first type. The type is now a tool of its own, listed whenever the client
+# holds `models`, whether or not it owns a type yet; the route POST
+# /twin/v1/types keeps every check (it refuses a client without `models`).
+MODEL_TOOLS = [
+    _tool("twin_define_types", "Define types",
+          "Registers types of this tenant -- only for a client with the right 'models'. "
+          "'object_type' {key, title, semantic_id?, status?} makes a new object type "
+          "t.<tenant>.<key>; without it, 'on' names a type this client writes, to add groups "
+          "to. 'groups' is a list of {key, title, semantic_id?, attributes: [{key, title, "
+          "value_type, values?, unit?, periodic?, personal?, semantic_id?}], relations: [{key, "
+          "title, to, title_inverse?, semantic_id?}]}. Additive only: the same call again "
+          "changes nothing. Afterwards twin_types shows the type and twin_upsert writes "
+          "objects of it.",
+          {"object_type": {"type": "object",
+                           "description": "{key, title, semantic_id?, status?} of a new type"},
+           "on": {"type": "string", "description": "an existing type key this client writes"},
+           "groups": {"type": "array", "items": {"type": "object"},
+                      "description": "the group types, at most 50"}},
+          required=("groups",), writes=True, idempotent=True),
+]
+MODEL_NAMES = {t["name"] for t in MODEL_TOOLS}
 GROUP_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,119}$")
 
 
@@ -366,6 +390,22 @@ def write_for(name, args, oid):
                 raise Wrong("'groups' is an object {group key: {attributes, relations}}")
             body["groups"] = groups
         return "PUT", by_key(key), body
+    if name == "twin_define_types":
+        groups = args.get("groups")
+        if not isinstance(groups, list):
+            raise Wrong("'groups' is a list of group types")
+        body = {"groups": groups}
+        ot = args.get("object_type")
+        if ot is not None:
+            if not isinstance(ot, dict):
+                raise Wrong("'object_type' is an object {key, title, ...}")
+            body["object_type"] = ot
+        on = _s(args, "on")
+        if on is not None:
+            body["on"] = on
+        if ot is None and on is None:
+            raise Wrong("give 'object_type' for a new type or 'on' for an existing one")
+        return "POST", "/twin/v1/types", body
     if name == "twin_batch":
         bid = _s(args, "id", True)
         ops = args.get("operations")
@@ -423,8 +463,11 @@ def instructions(ctx):
                 "key), twin_set_group, twin_add_period, twin_set_status and twin_batch; it "
                 "writes only its own groups, never what a person, an app or the platform "
                 "keeps. Retiring an object is REST only.")
-    else:
+    elif not ctx.get("models"):
         out += " This client reads only."
+    if ctx.get("models"):
+        out += (" It may define types of its tenant with twin_define_types; a type it "
+                "defines it writes, with the tools above.")
     return out
 
 
@@ -457,8 +500,9 @@ def answer(msg, run, ctx=None):
 
     `run(path, query)` runs one GET of the door as the caller and returns
     (status, body text) -- app.py's job; `run(path, [], method, body)` one
-    write (stage 2). `ctx` says who calls: tenant, reads, writes -- with
-    `writes` the writing tools are listed and callable. Returns (answer, operation, result)
+    write (stage 2). `ctx` says who calls: tenant, reads, writes, models -- with
+    `writes` the writing tools are listed and callable, with `models` also
+    twin_define_types (V8). Returns (answer, operation, result)
     where operation names what is counted (the method, or the tool) and
     result its class -- 2xx, 4xx or 5xx, a tool call the class of the route's
     answer (RFC-0147 §5)."""
@@ -484,9 +528,13 @@ def answer(msg, run, ctx=None):
                    "instructions": instructions(ctx)}), method, "2xx"
     if method == "ping":
         return ok({}), method, "2xx"
-    writer = bool((ctx or {}).get("writes"))
+    modeller = (ctx or {}).get("models") is True
+    # a modeller writes the types it defines (_mcp_ctx), so it sees the writing
+    # tools before its first type too; each write is the route's to allow
+    writer = bool((ctx or {}).get("writes")) or modeller
     if method == "tools/list":
-        return ok({"tools": TOOLS + (WRITE_TOOLS if writer else [])}), method, "2xx"
+        return ok({"tools": TOOLS + (WRITE_TOOLS if writer else [])
+                   + (MODEL_TOOLS if modeller else [])}), method, "2xx"
     if method == "prompts/list":
         return ok({"prompts": []}), method, "2xx"
     if method == "resources/list":
@@ -494,9 +542,14 @@ def answer(msg, run, ctx=None):
     if method != "tools/call":
         return err(-32601, "Method not found"), method, "4xx"
     name = params.get("name")
-    if name not in NAMES and name not in WRITE_NAMES:
+    if name not in NAMES and name not in WRITE_NAMES and name not in MODEL_NAMES:
         return err(-32602, "Unknown tool"), "tools/call", "4xx"
     args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+    if name in MODEL_NAMES:
+        if not modeller:
+            return ok(said("this client may not define types -- the tenant admin gives a "
+                           "client 'models' (RFC-0120 D8)")), name, "4xx"
+        return write_call(name, args, run, ok)
     if name in WRITE_NAMES:
         if not writer:
             return ok(said("this client reads only -- the tenant admin gives a client types "
@@ -516,7 +569,7 @@ def write_call(name, args, run, ok):
     then the write -- each a request of the door as the caller."""
     try:
         oid = None
-        if name not in ("twin_upsert", "twin_batch"):
+        if name not in ("twin_upsert", "twin_batch", "twin_define_types"):
             oid, key = target_of(args)
             if key:
                 status, body = run(by_key(key), [])

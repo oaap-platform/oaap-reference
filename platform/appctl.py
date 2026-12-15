@@ -10303,21 +10303,25 @@ def _print_idp(label, t):
 
 
 def _archive_json(path, member, required=True):
-    """One JSON member out of a tenant archive, or {} / die.
+    """One JSON member out of an archive: the object, or None when it is
+    missing or unreadable ({} instead when not `required`).
 
     Read out of the file rather than unpacked, because everything the
     refusals are made of has to be knowable BEFORE anything lands on
-    this node.
+    this node. `--occurrence=1` lets tar stop at the member instead of
+    reading a 4 GB node archive to its end (V3, 15.12.).
+
+    There were two functions of this name until 15.12. -- the later
+    one (restore-instance) silently replaced this one, and the call
+    with `required=False` in `tenant adopt` raised a TypeError.
     """
-    got = subprocess.run(["tar", "-xzOf", path, member],
-                         capture_output=True, text=True)
-    if got.returncode != 0 or not (got.stdout or "").strip():
-        if required:
-            return None
-        return {}
+    got = subprocess.run(["tar", "--occurrence=1", "-xzOf", path, member],
+                         capture_output=True)
+    if got.returncode != 0 or not (got.stdout or b"").strip():
+        return None if required else {}
     try:
-        return json.loads(got.stdout)
-    except ValueError:
+        return json.loads(got.stdout.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
         return None
 
 
@@ -30247,21 +30251,56 @@ def stack_restore(plan, who="root"):
                         f"{len(plan['paths'])} path(s); deploying is the operator's act")
 
 
-def stack_restore_candidates():
+def stack_restore_tenant(project, tenant=""):
+    """The one tenant a guest stack belongs to (D4): named with --tenant,
+    resolved as `adopt` resolves it, else its record on this node; ''
+    when neither says (a fresh node)."""
+    if tenant:
+        tid, _t = tenant_by_label(tenant)
+        tid = tid or (tenant if tenant in load_tenants() else "")
+        if not tid:
+            raise stacks.StackRefused(f"Unbekannter Mandant '{tenant}' -- ein Stack gehört "
+                                      "genau einem Mandanten (D4)")
+        return tid
+    return (load_stacks().get(project) or {}).get("tenant") or ""
+
+
+def stack_restore_candidates(project="", tid=""):
+    """Archives that may hold the guest stack `project` of tenant `tid`,
+    newest first: (mtime, path, bytes).
+
+    V4 (15.12.): this listed every archive of the node, other tenants'
+    included. Now a tenant archive counts only in its own tenant's
+    directory, and an archive whose manifest records its stacks counts
+    only when it records THIS project for THIS tenant. A manifest that
+    cannot be read says nothing, and the archive stays (the plan decides)."""
     base = _backup_base()
+    tdir = os.path.join(base, "tenants")
+    dirs = [(base, "")] + [(os.path.join(tdir, t), t) for t in
+                           (sorted(os.listdir(tdir)) if os.path.isdir(tdir) else [])]
     out = []
-    for d in [base] + [os.path.join(base, "tenants", t) for t in
-                       (os.listdir(os.path.join(base, "tenants"))
-                        if os.path.isdir(os.path.join(base, "tenants")) else [])]:
+    for d, owner in dirs:
+        if tid and owner and owner != tid:
+            continue
         try:
             names = os.listdir(d)
         except OSError:
             continue
         for f in names:
-            if f.endswith(".tar.gz") and (f.startswith("oaap-backup-")
-                                          or f.startswith("oaap-tenant-")):
-                p = os.path.join(d, f)
-                out.append((os.stat(p).st_mtime, p, os.path.getsize(p)))
+            if not (f.endswith(".tar.gz") and (f.startswith("oaap-backup-")
+                                               or f.startswith("oaap-tenant-"))):
+                continue
+            p = os.path.join(d, f)
+            if project:
+                man = _archive_json(p, "tenant-manifest.json" if f.startswith("oaap-tenant-")
+                                    else "backup-manifest.json", required=False)
+                if man:
+                    rec = (man.get("stacks") or {}).get(project)
+                    if not isinstance(rec, dict):
+                        continue
+                    if tid and rec.get("tenant") and rec.get("tenant") != tid:
+                        continue
+            out.append((os.stat(p).st_mtime, p, os.path.getsize(p)))
     return sorted(out, reverse=True)
 
 
@@ -30541,14 +30580,28 @@ def cmd_stacks(args):
         if args.action == "restore":
             if os.geteuid() != 0:
                 raise stacks.StackRefused("nur als root (sudo)")
+            if not stacks.PROJECT_RE.match(args.project or ""):
+                raise stacks.StackRefused("kein gültiger Projektname")
+            tid = stack_restore_tenant(args.project, args.tenant)
             if not args.from_:
-                print(f"Archives that may hold '{args.project}' (newest first):")
-                for mt, path, size in stack_restore_candidates()[:10]:
+                label = (load_tenants().get(tid) or {}).get("label", tid) if tid else ""
+                cands = stack_restore_candidates(args.project, tid)
+                if not cands:
+                    raise stacks.StackRefused(
+                        f"Keine Sicherung unter {_backup_base()} enthält den Gast-Stack "
+                        f"'{args.project}'" + (f" des Mandanten {label}" if label else ""))
+                print(f"Archives that may hold '{args.project}'"
+                      + (f" of tenant {label}" if label else "") + " (newest first):")
+                for mt, path, size in cands[:10]:
                     print(f"  {time.strftime('%Y-%m-%d %H:%M', time.localtime(mt))}  "
                           f"{size / 1e9:6.1f} GB  {path}")
                 print(f"Then: sudo oaap stacks restore {args.project} --from <archive>")
                 return
             plan = stack_restore_plan(args.project, args.from_)
+            if tid and plan["entry"].get("tenant") not in ("", None, tid):
+                raise stacks.StackRefused(
+                    f"Im Archiv gehört '{args.project}' einem anderen Mandanten "
+                    f"({plan['entry'].get('tenant')}) -- nichts geschieht")
             ent = plan["entry"]
             print(f"Restore guest stack '{args.project}' ({ent.get('title') or ''}) from "
                   f"{os.path.basename(args.from_)}:")
@@ -51879,15 +51932,85 @@ def restore_candidates(inst):
     return sorted(out, reverse=True)
 
 
-def _archive_json(archive, member):
-    r = subprocess.run(["tar", "--occurrence=1", "-xzOf", archive, member],
-                       capture_output=True)
-    if r.returncode != 0 or not r.stdout:
-        return None
+def _restore_kind_by_name(archive):
+    """The archive's kind from its file name alone ('' = unknown). Asked
+    FIRST, because probing a node archive for `tenant-registry.json` makes
+    tar read all of it before it can say "not there" (V3, 15.12.: 100 s
+    for 3.9 GB)."""
+    b = os.path.basename(archive)
+    if b.startswith("oaap-tenant-"):
+        return "tenant"
+    if b.startswith("oaap-backup-"):
+        return "node"
+    return ""
+
+
+_NODE_MANIFESTS = {}
+
+
+def _manifest_of_node_archive(archive):
+    """`backup-manifest.json` of a node archive, read once per file and
+    process ({} when it has none -- an old or a foreign archive)."""
     try:
-        return json.loads(r.stdout.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return None
+        key = (archive, os.path.getmtime(archive))
+    except OSError:
+        return {}
+    if key not in _NODE_MANIFESTS:
+        _NODE_MANIFESTS[key] = _archive_json(archive, "backup-manifest.json",
+                                             required=False) or {}
+    return _NODE_MANIFESTS[key]
+
+
+def restore_left_out(archive, name, inst):
+    """Why the node archive CANNOT hold `name`, decided from its manifest
+    alone -- before anything reads the archive's data (V3). '' when it
+    may hold it, or when the manifest does not say (then the plan reads
+    the archive as before)."""
+    man = _manifest_of_node_archive(archive)
+    if not man:
+        return ""
+    if name in (man.get("test_instances_left_out") or []):
+        return "Test-Instanzen lässt das Knotenarchiv aus (oaap backup test-instances)"
+    tid = resolve_tenant(inst.get("tenant")) or ""
+    for e in man.get("tenants_excluded") or []:
+        if (tid and e.get("tenant") == tid) or name in (e.get("instances") or []):
+            if e.get("class") == "own":
+                return "ihr Mandant hat eine eigene Sicherung und fehlt im Knotenarchiv"
+            return "ihr Mandant ist von der Knotensicherung ausgenommen"
+    known = man.get("instances")
+    if isinstance(known, dict) and known and name not in known:
+        return "die Instanz gab es bei dieser Sicherung noch nicht"
+    return ""
+
+
+def restore_sorted(name, inst):
+    """The candidates split in (fit, unfit): fit = (mtime, path, bytes) that
+    may hold the instance; unfit = (mtime, path, bytes, why) that cannot,
+    known from file names and manifests only."""
+    fit, unfit = [], []
+    for mt, path, size in restore_candidates(inst):
+        why = restore_left_out(path, name, inst) \
+            if _restore_kind_by_name(path) == "node" else ""
+        if why:
+            unfit.append((mt, path, size, why))
+        else:
+            fit.append((mt, path, size))
+    return fit, unfit
+
+
+def _restore_none_fits(name, inst, archive, why):
+    """The German refusal of V3: this archive cannot hold the instance --
+    and which would, or that none does."""
+    fit = [p for _mt, p, _s in restore_sorted(name, inst)[0]
+           if os.path.abspath(p) != os.path.abspath(archive)]
+    msg = (f"Das Archiv {os.path.basename(archive)} enthält '{name}' nicht: {why}. "
+           "Nichts wurde gelesen oder angehalten.")
+    if fit:
+        msg += " Passen könnten: " + ", ".join(fit[:5]) + "."
+    else:
+        msg += (f" Keine Sicherung unter {_backup_base()} kann '{name}' enthalten. "
+                "Eine Mandantensicherung (oaap backup tenant) hätte sie.")
+    die(msg)
 
 
 def _archive_bytes(archive, rel):
@@ -51924,9 +52047,19 @@ def restore_plan(name, archive):
             "instance back; a removed one comes back with 'oaap tenant adopt' or a node restore")
     if not os.path.isfile(archive):
         die(f"no such archive: {archive}")
-    kind, areg = "tenant", _archive_json(archive, "tenant-registry.json")
+    kind = _restore_kind_by_name(archive)
+    if kind == "node":
+        why = restore_left_out(archive, name, inst)
+        if why:
+            _restore_none_fits(name, inst, archive, why)
+    areg = None
+    if kind != "node":
+        kind, areg = "tenant", _archive_json(archive, "tenant-registry.json")
     if areg is None:
         kind, areg = "node", _archive_json(archive, "apps/registry.json")
+        why = restore_left_out(archive, name, inst)
+        if why:
+            _restore_none_fits(name, inst, archive, why)
     if areg is None:
         die(f"{os.path.basename(archive)} is neither a tenant nor a node archive of OAAP")
     old = (areg.get("instances") or {}).get(name)
@@ -52013,13 +52146,20 @@ def cmd_backup_restore_instance(args):
     if not args.from_:
         if not inst:
             die(f"no instance '{name}' on this node")
-        cands = restore_candidates(inst)
-        if not cands:
+        cands, unfit = restore_sorted(name, inst)
+        if not cands and not unfit:
             die(f"no archive found under {_backup_base()} -- name one with --from")
+        if not cands:
+            die(f"Keine der {len(unfit)} Sicherungen unter {_backup_base()} kann "
+                f"'{name}' enthalten: {unfit[0][3]}. Eine Mandantensicherung "
+                "(oaap backup tenant) hätte sie.")
         print(f"Archives that may hold '{name}' (newest first):")
         for mt, path, size in cands[:10]:
             print(f"  {time.strftime('%Y-%m-%d %H:%M', time.localtime(mt))}  "
                   f"{size / 1e9:6.1f} GB  {path}")
+        if unfit:
+            print(f"Nicht angeboten ({len(unfit)}), weil sie '{name}' nicht enthalten können: "
+                  f"{unfit[0][3]}.")
         print(f"Then: sudo oaap backup restore-instance {name} --from <archive>   (shows the plan)")
         return
     plan = restore_plan(name, args.from_)
@@ -55132,7 +55272,9 @@ def build_parser():
                           "(repeat) -- the names Nginx Proxy Manager served")
     pgs.add_argument("--leave", default="",
                      help="for 'npm switch': NPM hosts left behind on purpose, e.g. 3,7")
-    pgs.add_argument("--tenant", default="", help="for 'adopt': the one tenant (label)")
+    pgs.add_argument("--tenant", default="",
+                     help="for 'adopt': the one tenant (label); for 'restore': only "
+                          "that tenant's archives (default: the stack's record here)")
     pgs.add_argument("--title", default="", help="for 'adopt': a title for people")
     pgs.add_argument("--description", default="", help="for 'adopt': one sentence")
     pgs.add_argument("--name", dest="expose_name", default="",
