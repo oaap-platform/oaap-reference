@@ -16812,8 +16812,14 @@ def _care_announce(events, who="root", role="root", only_tenant=None, plan=None,
         return
     tenants = [only_tenant] if only_tenant else list(load_tenants().keys())
     for action, subject, detail in events:
+        # oaap.core.tenant 1.36 (V12): one event filed in every tenant's log
+        # carries ONE id there, so the readers show it once -- the node log
+        # on the health page, one row "alle Mandanten (n)" in the overview.
+        extra = None if only_tenant else {"scope": "node",
+                                          "event": "n-" + secrets.token_hex(6)}
         for tid in tenants:
-            audit_tenant(action, tid, subject, "ok", who=who, role=role, detail=detail)
+            audit_tenant(action, tid, subject, "ok", who=who, role=role,
+                         detail=detail, extra=extra)
     if plan is not None or stored is not None:
         _care_cases(events, plan, stored)
         _care_broker(events, plan, stored)

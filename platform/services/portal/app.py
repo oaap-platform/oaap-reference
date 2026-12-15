@@ -57,6 +57,7 @@ import qr  # noqa: E402  (RFC-0136 F6: the browser link as a QR code)
 import base64
 from werkzeug.security import generate_password_hash
 import tenant_health_view as thv
+import node_log_view  # oaap.core.tenant 1.36 (V12): node-wide events once
 import traffic  # noqa: E402  (the hour per host, for the tenant health page)
 import instance_metrics  # noqa: E402  (RFC-0108: the history per instance)
 import site_stats  # noqa: E402  (I-81: page statistics per instance)
@@ -1437,6 +1438,7 @@ HEALTH_BODY = """
    metric buttons (tabs) keep the automatic jump marks away. #}
 <p class="jumprow">Springen zu:
   <a href="#pflegestand">Pflegestand{% if care_warn %} ⚠{% endif %}</a> ·
+  {% if nodelog %}<a href="#knotenprotokoll">Knotenprotokoll</a> · {% endif %}
   <a href="#updates">Updates</a> · <a href="#kernservices">Kernservices</a> ·
   <a href="#apps">Apps</a> · <a href="#namen">Veröffentlichte Namen</a></p>
 {% if error %}<p class="err">{{ error }}</p>{% endif %}
@@ -1505,6 +1507,24 @@ HEALTH_BODY = """
      <code>sudo oaap node care protect &lt;instanz&gt; --reason …</code>,
      <code>sudo oaap node care reboot at 'YYYY-MM-DD HH:MM' --reason …</code>.</p>
 </div>
+{% if nodelog %}
+{# oaap.core.tenant 1.36 (V12): what concerns the whole node, each event once.
+   Every tenant's log keeps its own line; this is the same record, read once. #}
+<div class="card" id="knotenprotokoll" style="overflow-x:auto">
+  <h2>Knotenprotokoll</h2>
+  <p class="muted">Ereignisse, die den ganzen Knoten betreffen (Neustartplanung), jedes
+     einmal, neueste zuerst. Jeder Mandant sieht denselben Eintrag in seinem eigenen
+     Protokoll.</p>
+  <table>
+    <tr><th>Wann</th><th>Wer</th><th>Was</th><th>Betrifft</th><th>Ergebnis</th></tr>
+    {% for e in nodelog %}
+    <tr><td class="muted">{{ e.when }}</td><td>{{ e.who }}</td>
+        <td><code>{{ e.action }}</code></td><td>{{ e.subject }}</td>
+        <td>{{ e.result }}{% if e.detail %} <span class="muted">— {{ e.detail }}</span>{% endif %}</td></tr>
+    {% endfor %}
+  </table>
+</div>
+{% endif %}
 {% if upg %}
 {# RFC-0139 stage 3 (D8): server_admin at the node's own address only. #}
 <div class="card" id="updates">
@@ -2750,7 +2770,7 @@ TENANT_BODY = """
   {% for e in entries %}
   <tr>
     <td class="muted">{{ e.when }}</td>
-    {% if is_server_admin %}<td>{{ e.tenant_label or "–" }}</td>{% endif %}
+    {% if is_server_admin %}<td>{% if e.collapsed %}<em>{{ e.tenant_label }}</em>{% else %}{{ e.tenant_label or "–" }}{% endif %}</td>{% endif %}
     <td>{{ e.who }}</td><td class="muted">{{ e.role }}</td>
     <td><code>{{ e.action }}</code></td>
     <td>{{ e.subject }}</td>
@@ -8768,7 +8788,9 @@ def tenant_page():
                          "users": n_users, "instances": n_inst})
         return page(TENANT_BODY, "Mandanten", "tenant", tenants=rows, me=None,
                     is_server_admin=True, host=external_host(),
-                    entries=read_audit(),
+                    # V12: one row per node-wide event, "alle Mandanten (n)";
+                    # read wider first, so 200 ROWS stay 200 rows.
+                    entries=node_log_view.collapse(read_audit(limit=5000))[:200],
                     msg=request.args.get("msg"),
                     msg_ok=request.args.get("err") is None)
     t = tenants.get(mine) or {}
@@ -10359,6 +10381,7 @@ def health():
                 is_server_admin="server_admin" in caller_roles(),
                 care=care, care_when=care_when,
                 care_warn=host_care.worst(care) in ("warn", "err"),
+                nodelog=node_log_view.node_log(read_audit(limit=5000), limit=30),
                 mx=Markup(metrics_view.block(METRICS_DIR,
                                              request.args.get("w", ""))),
                 mx_style=Markup(metrics_view.STYLE),
