@@ -199,6 +199,13 @@ fi
 # one-time migration -- it must run on every update, because the compose
 # `up -d` a few steps earlier RECREATED the gateway, which drops its
 # manual network links. Without this, all apps would 502 after an update.
+# --- addresses that moved with our repositories (RFC-0148 stage 3) ---
+# Before migrate-networks: it rewrites the destination listener, so a
+# moved target is carried by that same write.
+_mo="$(OAAP_DATA_DIR="$OAAP_DATA_DIR" python3 "$APP_DIR/appctl.py" migrate-origin 2>&1)" \
+  || { say "WARNING: recorded addresses not checked for the move: $_mo"; _mo=""; }
+if [ -n "$_mo" ]; then say ""; say "Following our repositories to their new home ..."; printf '%s\n' "$_mo" | sed 's/^/  /'; fi
+
 say ""
 say "Checking app network isolation (RFC-0016) ..."
 OAAP_DATA_DIR="$OAAP_DATA_DIR" python3 "$APP_DIR/appctl.py" migrate-networks \

@@ -34,11 +34,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_FILE = os.path.join(os.path.dirname(HERE), "origin.json")
 
 # What a node falls back to if origin.json is missing (an older layout,
-# a damaged copy): the address that was in the code before RFC-0148.
+# a damaged copy): the home since the move (RFC-0148 stage 3), and the
+# one before it, so a node still pointing there is recognised as ours.
 BUILTIN = {
     "format": "oaap.origin/0.1",
-    "forges": [{"id": "gh-mdjoerg", "kind": "github",
-                "base": "https://github.com/MDJoerg", "role": "primary"}],
+    "forges": [{"id": "gh-oaap-platform", "kind": "github",
+                "base": "https://github.com/oaap-platform", "role": "primary"},
+               {"id": "gh-mdjoerg", "kind": "github",
+                "base": "https://github.com/MDJoerg", "role": "previous"}],
 }
 
 ROLES = ("primary", "mirror", "next", "previous")
@@ -140,6 +143,52 @@ def urls(form, repo, ref="main", path="", forges=None):
         if u not in out:
             out.append(u)
     return out
+
+
+def _prefixes(forge):
+    """The address beginnings a forge hands out, each with the repo next."""
+    if forge["kind"] == "github":
+        own = _owner(forge)
+        return [f"https://codeload.github.com/{own}/",
+                f"https://raw.githubusercontent.com/{own}/",
+                forge["base"] + "/"]
+    return [forge["base"] + "/"]
+
+
+def _answers(url, timeout=10):
+    import urllib.request
+    try:
+        req = urllib.request.Request(url, method="HEAD")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return 200 <= r.status < 400
+    except Exception:
+        return False
+
+
+def follow(address, forges=None, exists=_answers):
+    """An address at a `previous` forge, written for the primary -- or None.
+
+    Only between forges of the same kind (the address forms differ
+    otherwise), and only when the repository answers at the primary: a
+    repository that stayed behind (oaap-root, a private one) keeps its
+    old address.
+    """
+    forges = forges or load()
+    prim = primary(forges)
+    for f in forges:
+        if f["role"] != "previous" or f["kind"] != prim["kind"]:
+            continue
+        for old, new in zip(_prefixes(f), _prefixes(prim)):
+            if not address.startswith(old):
+                continue
+            rest = address[len(old):]
+            repo = rest.split("/", 1)[0]
+            if repo.endswith(".git"):
+                repo = repo[:-4]
+            if not repo or not exists(url(prim, "repo", repo)):
+                return None
+            return new + rest
+    return None
 
 
 def same_repo(a, b):

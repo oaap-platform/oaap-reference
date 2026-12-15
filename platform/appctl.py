@@ -7186,6 +7186,7 @@ def cmd_migrate_networks(_args):
     health_changed = _read_file(os.path.join(CADDY_APPS_DIR, "_internal-health.caddy")) != health_before
     # the destination listener (oaap.net.destinations 0.1) is written
     # from the networks as they are NOW -- after the isolation above
+    # (and after migrate-origin, which may have moved a target, RFC-0148)
     dest_changed = write_destinations_caddy()
     health_changed = health_changed or dest_changed
     if isolated or reconnected or health_changed:
@@ -47008,6 +47009,50 @@ def save_sources(sources, removed):
     os.replace(tmp, STORE_SOURCES)
 
 
+def follow_origin_targets(exists=None):
+    """RFC-0148 stage 3: what a node recorded at a `previous` forge for one
+    of our repositories follows to the primary -- a destination target
+    (the help recipe's docs-origin, 0.1.330 onwards) and the package
+    source of an installed instance (`source.url`, read by the next
+    `oaap app update`). Nothing is rebuilt: apps reach a destination
+    through the gateway listener, which `migrate-networks` rewrites right
+    after. Returns transcript lines."""
+    kw = {"exists": exists} if exists else {}
+    seen = {}
+
+    def moved(addr):
+        if addr not in seen:
+            seen[addr] = _origin.follow(addr, **kw)
+        return seen[addr]
+
+    reg, lines, n = load_registry(), [], 0
+    for key, inst in sorted((reg.get("instances") or {}).items()):
+        src = inst.get("source") or {}
+        new = moved(src["url"]) if src.get("kind") == "git" and src.get("url") else None
+        if new and new != src["url"]:
+            lines.append(f"package source of {key}: {src['url']} -> {new}")
+            src["url"], n = new, n + 1
+    if n:
+        save_registry(reg)
+    if n > 3:  # one line each would drown the transcript
+        lines = [f"package source of {n} instances moved to "
+                 f"{_origin.primary()['base']} (RFC-0148)"]
+    dests, changed = load_destinations(), False
+    for tid, own in sorted(dests.items()):
+        for name, d in sorted((own or {}).items()):
+            tgt = (d.get("target") or {}).get("direct") or ""
+            if d.get("kind") != "http" or not tgt:
+                continue
+            new = moved(tgt)
+            if new and new != tgt:
+                d["target"]["direct"] = new
+                changed = True
+                lines.append(f"destination {tid}/{name}: {tgt} -> {new} (RFC-0148)")
+    if changed:
+        save_destinations(dests)
+    return lines
+
+
 def reconcile_shipped_sources():
     """Bring shipped sources in line with what this version ships (§4).
 
@@ -54061,6 +54106,9 @@ def build_parser():
     pmn = sub.add_parser("migrate-networks",
                          help="internal: isolate app networks + reconnect the gateway (RFC-0016)")
     pmn.set_defaults(fn=cmd_migrate_networks)
+    pmo = sub.add_parser("migrate-origin",
+                         help="internal: recorded addresses follow our repositories (RFC-0148)")
+    pmo.set_defaults(fn=lambda _a: [print(ln) for ln in follow_origin_targets()])
     pmi = sub.add_parser("migrate-instance-dirs",
                          help="internal: move instance data under its tenant (RFC-0026)")
     pmi.set_defaults(fn=cmd_migrate_instance_dirs)

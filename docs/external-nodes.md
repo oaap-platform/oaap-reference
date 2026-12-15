@@ -61,7 +61,7 @@ reachable by key (`PermitRootLogin without-password`), Jörg's decision.
 ## Install OAAP headless (no browser needed)
 
 ```sh
-bash test/node.sh oaapx01 run 'git clone https://github.com/MDJoerg/oaap-reference && cd oaap-reference && \
+bash test/node.sh oaapx01 run 'git clone https://github.com/oaap-platform/oaap-reference && cd oaap-reference && \
   sudo env OAAP_INSTALL_RUNTIME=1 OAAP_HOST=oaap.joomp.de OAAP_SERVER_MODE=1 \
            OAAP_STATIC_IP=skip OAAP_ADMIN_SUDO=0 OAAP_WLAN_WATCHDOG=0 bash install.sh'
 # first admin via the setup endpoint from localhost (token never leaves the box)

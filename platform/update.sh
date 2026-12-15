@@ -70,7 +70,7 @@ set_env() {
   fi
 }
 
-REPO="$(get_env OAAP_PLATFORM_REPO)"; REPO="${REPO:-https://github.com/MDJoerg/oaap-reference}"
+REPO="$(get_env OAAP_PLATFORM_REPO)"; REPO="${REPO:-https://github.com/oaap-platform/oaap-reference}"
 REF="$(get_env OAAP_PLATFORM_REF)";   REF="${REF:-main}"
 SRC="$(get_env OAAP_PLATFORM_SOURCE)"
 

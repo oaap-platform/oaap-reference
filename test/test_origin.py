@@ -48,10 +48,10 @@ def write_origin(forges):
 print("=== the shipped origin.json ===")
 shipped = origin.load()
 ok("loads, primary first", shipped[0]["role"] == "primary", str(shipped))
-ok("today's primary is MDJoerg",
-   shipped[0]["base"] == "https://github.com/MDJoerg")
-ok("oaap-platform is announced as the next home",
-   any(f["base"] == "https://github.com/oaap-platform" and f["role"] == "next"
+ok("since the move the primary is oaap-platform",
+   shipped[0]["base"] == "https://github.com/oaap-platform")
+ok("MDJoerg stays known as the previous home",
+   any(f["base"] == "https://github.com/MDJoerg" and f["role"] == "previous"
        for f in shipped), str(shipped))
 
 print("\n=== address forms (§4.1) ===")
@@ -85,21 +85,42 @@ except origin.OriginError:
     ok("a set without primary is refused", True)
 os.remove(bad)
 missing = os.path.join(DATA, "nope.json")
-ok("a missing file falls back to the address that was in the code",
-   origin.load(missing)[0]["base"] == "https://github.com/MDJoerg")
+ok("a missing file falls back to the built-in pair, new home first",
+   [f["base"] for f in origin.load(missing)]
+   == ["https://github.com/oaap-platform", "https://github.com/MDJoerg"])
+
+print("\n=== an address at the previous home follows (stage 3) ===")
+moved = write_origin([
+    {"id": "new", "kind": "github", "base": "https://github.com/new", "role": "primary"},
+    {"id": "old", "kind": "github", "base": "https://github.com/old", "role": "previous"},
+])
+fs = origin.load(moved)
+there = lambda u: u in ("https://github.com/new/oaap-docs", "https://github.com/new/oaap-store")
+ok("codeload follows",
+   origin.follow("https://codeload.github.com/old/oaap-docs", fs, there)
+   == "https://codeload.github.com/new/oaap-docs")
+ok("raw follows with its path",
+   origin.follow("https://raw.githubusercontent.com/old/oaap-store/main/x.json", fs, there)
+   == "https://raw.githubusercontent.com/new/oaap-store/main/x.json")
+ok("a repository that stayed behind keeps its address",
+   origin.follow("https://codeload.github.com/old/oaap-root", fs, there) is None)
+ok("a foreign address is left alone",
+   origin.follow("https://codeload.github.com/acme/oaap-docs", fs, there) is None)
+ok("an address already at the primary is left alone",
+   origin.follow("https://codeload.github.com/new/oaap-docs", fs, there) is None)
 
 print("\n=== shipped store sources come from origin.json ===")
 import appctl  # noqa: E402
 plat = next(s for s in appctl.SHIPPED_SOURCES if s["id"] == "oaap.platform")
 ok("url is the list at the primary",
-   plat["url"] == "https://raw.githubusercontent.com/MDJoerg/oaap-apps/main/oaap-store.json",
+   plat["url"] == "https://raw.githubusercontent.com/oaap-platform/oaap-apps/main/oaap-store.json",
    plat["url"])
-ok("urls name the next home too",
-   "https://raw.githubusercontent.com/oaap-platform/oaap-apps/main/oaap-store.json"
+ok("urls name the previous home too",
+   "https://raw.githubusercontent.com/MDJoerg/oaap-apps/main/oaap-store.json"
    in plat["urls"], str(plat["urls"]))
 src, _ = appctl.migrate_source(
-    {"url": "https://raw.githubusercontent.com/oaap-platform/oaap-store/main/oaap-store.json"})
-ok("a pre-RFC-0012 entry at the new home is still recognised",
+    {"url": "https://raw.githubusercontent.com/MDJoerg/oaap-store/main/oaap-store.json"})
+ok("a pre-RFC-0012 entry at the old home is still recognised",
    src["id"] == "oaap.community", src["id"])
 
 print("\n=== a store list read from another forge (§4.3) ===")
@@ -147,16 +168,56 @@ ok("a new node records every shipped address",
    cur["oaap.platform"].get("shipped_urls") == plat["urls"],
    str(cur["oaap.platform"].get("shipped_urls")))
 ok("reconcile is idempotent", appctl.reconcile_shipped_sources() == [])
-# the move: the list now lives at the next home, the node still has the old
-saved = [dict(s) for s in appctl.SHIPPED_SOURCES]
-for s in appctl.SHIPPED_SOURCES:
-    s["url"] = s["urls"][1]
+# the move: a node that recorded the list at the old home (0.1.509/510)
+old = "https://raw.githubusercontent.com/MDJoerg/oaap-apps/main/oaap-store.json"
+srcs = appctl.load_sources()[0]
+for s in srcs:
+    if s["id"] == "oaap.platform":
+        s.update(url=old, shipped_url=old, shipped_urls=[old])
+appctl.save_sources(srcs, [])
 lines = appctl.reconcile_shipped_sources()
 cur = {s["id"]: s for s in appctl.load_sources()[0]}
-ok("after a move the stored URL follows to the new primary",
+ok("after the move the stored URL follows to the new primary",
    cur["oaap.platform"]["url"].startswith(
        "https://raw.githubusercontent.com/oaap-platform/"), str(lines))
-appctl.SHIPPED_SOURCES[:] = saved
+ok("and the old address stays in the history",
+   old in cur["oaap.platform"].get("shipped_urls", []))
+
+print("\n=== a destination at the previous home follows (stage 3) ===")
+appctl.save_destinations({"t1": {
+    "docs-origin": {"kind": "http", "target": {"direct": "https://codeload.github.com/MDJoerg/oaap-docs"},
+                    "auth": {"type": "none"}},
+    "own": {"kind": "http", "target": {"direct": "https://codeload.github.com/MDJoerg/oaap-root"},
+            "auth": {"type": "none"}}}})
+yes = lambda u: u == "https://github.com/oaap-platform/oaap-docs"
+lines = appctl.follow_origin_targets(exists=yes)
+d = appctl.load_destinations()["t1"]
+ok("the help archive follows to oaap-platform",
+   d["docs-origin"]["target"]["direct"] == "https://codeload.github.com/oaap-platform/oaap-docs",
+   str(lines))
+ok("a repository that stayed at MDJoerg keeps its target",
+   d["own"]["target"]["direct"] == "https://codeload.github.com/MDJoerg/oaap-root")
+ok("the transcript names the change", len(lines) == 1 and "docs-origin" in lines[0], str(lines))
+ok("following is idempotent", appctl.follow_origin_targets(exists=yes) == [])
+
+print("\n=== a package source at the previous home follows (stage 3) ===")
+appctl.save_registry({"instances": {
+    "studio": {"source": {"kind": "git", "url": "https://github.com/MDJoerg/oaap-apps",
+                          "path": "apps/studio"}},
+    "lokal": {"source": {"kind": "git", "url": "/home/oaap-admin/paket"}},
+    "root": {"source": {"kind": "git", "url": "https://github.com/MDJoerg/oaap-root"}}},
+    "retained": {}})
+yes = lambda u: u == "https://github.com/oaap-platform/oaap-apps"
+lines = appctl.follow_origin_targets(exists=yes)
+inst = appctl.load_registry()["instances"]
+ok("the instance's package source follows",
+   inst["studio"]["source"]["url"] == "https://github.com/oaap-platform/oaap-apps", str(lines))
+ok("its path stays", inst["studio"]["source"]["path"] == "apps/studio")
+ok("a local package and a repository that stayed are left alone",
+   inst["lokal"]["source"]["url"] == "/home/oaap-admin/paket"
+   and inst["root"]["source"]["url"] == "https://github.com/MDJoerg/oaap-root")
+ok("following package sources is idempotent",
+   appctl.follow_origin_targets(exists=yes) == [])
 
 print("\n=== re-pointing the platform source (§4.2) ===")
 W = os.path.join(DATA, "git")

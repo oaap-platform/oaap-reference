@@ -67,7 +67,7 @@ CTX = {"started": "2000-01-01T00:00:00+00:00"}
 
 print("Eine Destination ohne Geheimnis, angelegt und zugeordnet")
 docs = {"name": "docs-origin", "instance": "hilfe",
-        "target": "https://codeload.github.com/MDJoerg/oaap-docs", "auth": "none"}
+        "target": "https://codeload.github.com/oaap-platform/oaap-docs", "auth": "none"}
 v, note = d.check("destination.ensure", docs, CTX)
 ok("vorher: fehlt", v == tb.ABSENT, (v, note))
 okd, note, made = d.do("destination.ensure", docs, CTX)

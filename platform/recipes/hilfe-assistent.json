@@ -32,7 +32,7 @@
   },
   "steps": [
     {"id": "docs-origin", "type": "destination.ensure", "name": "docs-origin",
-     "instance": "{help}", "target": "https://codeload.github.com/MDJoerg/oaap-docs",
+     "instance": "{help}", "target": "https://codeload.github.com/oaap-platform/oaap-docs",
      "auth": "none"},
     {"id": "hilfe-holen", "type": "app.setup", "name": "{help}",
      "items": [{"kind": "fetch", "id": "docs"}]},
