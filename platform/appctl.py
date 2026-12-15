@@ -31479,6 +31479,14 @@ def recreate_instance_containers(name, services, storage, endpoints=None,
     # limit must not depend on WHICH door recreated the container, or
     # the first configuration save would quietly lift it.
     stored = (load_registry().get("instances") or {}).get(name) or {}
+    # RFC-0015/0017: the granted endpoints, asked of the registry for the
+    # same reason when the caller passes none. A config save, a restart, a
+    # wake and a login switch passed none, so the published port vanished
+    # (measured 2026-12-15 on oaapx03: bdt-media lost 8280 after a key
+    # change in the portal, ICE failed). An explicit [] still closes it
+    # (deny, restore onto another machine).
+    if endpoints is None:
+        endpoints = stored.get("endpoints") or []
     # RFC-0068: asked of both for the same reason a tunnel is below, and
     # before anything is removed. A new instance has only `inst`.
     egress_record = {**(inst or {}), **stored}
@@ -52750,7 +52758,8 @@ def _deploy_from_registry(name, inst):
     # forward exists) — bring the instance back with the port CLOSED, drop
     # the stale grant, and report so the operator re-grants deliberately.
     had_endpoints = inst.get("endpoints") or []
-    recreate_instance_containers(name, services, inst.get("storage") or [], cause="restore", detail="aus der Sicherung")
+    recreate_instance_containers(name, services, inst.get("storage") or [], [],
+                                 cause="restore", detail="aus der Sicherung")
     if had_endpoints:
         r = load_registry()
         if name in r["instances"]:
