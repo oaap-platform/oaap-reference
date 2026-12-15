@@ -225,6 +225,26 @@ if [ -f "$EXTC" ] && ! grep -q 'handle /fleet/\*' "$EXTC"; then
   fi
 fi
 
+# --- platform source address (RFC-0148 §4.2) ---
+# update.sh only ever fetches from the `origin` of the working copy, so
+# a new address in the code never reached a node by itself. Here, in
+# the NEW code: when origin is an address this version marks `previous`
+# and the primary answers with the installed revision, origin and
+# OAAP_PLATFORM_REPO move to the primary. Quiet when nothing to do.
+if [ -f "$APP_DIR/services/origin.py" ]; then
+  _envf="$APP_DIR/.env"
+  _src="$(grep '^OAAP_PLATFORM_SOURCE=' "$_envf" 2>/dev/null | head -1 | cut -d= -f2- || true)"
+  [ -n "$_src" ] && [ -d "$_src/.git" ] || _src="$OAAP_DATA_DIR/platform-src"
+  _ref="$(grep '^OAAP_PLATFORM_REF=' "$_envf" 2>/dev/null | head -1 | cut -d= -f2- || true)"
+  _out="$(python3 "$APP_DIR/services/origin.py" repoint "$_src" "$_envf" "${_ref:-main}" \
+           "$(cat "$APP_DIR/REVISION" 2>/dev/null || true)" 2>&1 || true)"
+  if [ -n "$_out" ]; then
+    say ""
+    say "Checking the platform source address ..."
+    printf '%s\n' "$_out" | sed 's/^/  /'
+  fi
+fi
+
 # --- shipped store sources (RFC-0012 §4) ---
 # Sources used to be written once, at installation, and never touched
 # again — so the day one of our lists moves, every node in the field

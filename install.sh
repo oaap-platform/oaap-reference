@@ -658,7 +658,9 @@ umask 077
 # Recorded platform source (oaap.core.updates 2.2): `oaap update`
 # always pulls from here; a non-git source (install medium payload)
 # makes the update engine clone the repository on first use.
-PLATFORM_REPO="${OAAP_PLATFORM_REPO:-https://github.com/MDJoerg/oaap-reference}"
+# RFC-0148: the default comes from platform/origin.json (primary forge).
+PLATFORM_REPO_DEFAULT="$(python3 "$SCRIPT_DIR/platform/services/origin.py" url repo oaap-reference 2>/dev/null || true)"
+PLATFORM_REPO="${OAAP_PLATFORM_REPO:-${PLATFORM_REPO_DEFAULT:-https://github.com/MDJoerg/oaap-reference}}"
 PLATFORM_REF="${OAAP_PLATFORM_REF:-main}"
 cat > "$APP_DIR/.env" <<EOF
 OAAP_VERSION=$VERSION

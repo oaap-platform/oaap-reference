@@ -1,0 +1,8 @@
+{
+  "format": "oaap.origin/0.1",
+  "comment": "RFC-0148: where our repositories live. One place for the address; update.sh, install.sh, migrate.sh and the store sources read it through services/origin.py. Roles: primary (where we push), mirror (carries the same repositories now), next (announced target, may not answer yet), previous (carried them before; nodes are re-pointed away from it).",
+  "forges": [
+    {"id": "gh-mdjoerg",       "kind": "github", "base": "https://github.com/MDJoerg",       "role": "primary"},
+    {"id": "gh-oaap-platform", "kind": "github", "base": "https://github.com/oaap-platform", "role": "next"}
+  ]
+}

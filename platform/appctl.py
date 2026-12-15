@@ -12728,7 +12728,7 @@ def _catalogue_app_ids():
         # 2026-11-06 only Git counted, so an uploaded profile naming an app
         # of the node's own catalog was refused as "not in any source".
         is_cat = catalog_source.is_catalog_url(src.get("url"))
-        data = _catalog_read(src) if is_cat else fetch_store_list(src["url"])
+        data = _catalog_read(src) if is_cat else read_source_list(src)
         if not data:
             continue
         seen_any = True
@@ -46847,28 +46847,46 @@ TRUST_LABEL = {
 # What this version of the platform ships. Adding an entry here adds the
 # source on every node at the next 'oaap update' — unless the operator
 # removed it, which is remembered by id (RFC-0012 §4).
-SHIPPED_SOURCES = [
-    {
-        "id": "oaap.platform",
-        "name": "OAAP Plattform-Apps",
-        "url": "https://raw.githubusercontent.com/MDJoerg/oaap-apps/main/oaap-store.json",
-        "url_prefix": "https://raw.githubusercontent.com/MDJoerg/oaap-apps/",
-        "trust": "platform",
-        "origin": "MDJoerg / oaap-apps",
-    },
-    {
-        "id": "oaap.community",
-        "name": "OAAP Community-Liste",
-        "url": "https://raw.githubusercontent.com/MDJoerg/oaap-store/main/oaap-store.json",
-        "url_prefix": "https://raw.githubusercontent.com/MDJoerg/oaap-store/",
+#
+# RFC-0148: the addresses come from platform/origin.json. `url` is the
+# list at the primary forge, `urls` the same list at every forge in
+# fallback order (a node reads the next one when its own does not
+# answer), `url_prefixes` what an entry from before RFC-0012 may start
+# with to be recognised as ours.
+import origin as _origin  # noqa: E402  (services/ is on the path above)
+
+
+def _shipped_source(sid, name, repo, trust, forges):
+    urls = _origin.urls("raw", repo, "main", "oaap-store.json", forges)
+    return {
+        "id": sid,
+        "name": name,
+        "url": urls[0],
+        "urls": urls,
+        "url_prefixes": [_origin.raw_prefix(f, repo) for f in forges],
+        "trust": trust,
+        "origin": f"{_origin.primary(forges)['base'].rsplit('/', 1)[-1]} / {repo}",
+    }
+
+
+def _shipped_sources():
+    try:
+        forges = _origin.load()
+    except _origin.OriginError:
+        forges = _origin._check(_origin.BUILTIN)
+    return [
+        _shipped_source("oaap.platform", "OAAP Plattform-Apps", "oaap-apps",
+                        "platform", forges),
         # Curated by us, but the software in it is not ours. Keeping it
         # one class below 'platform' is what gives the resolution rule
         # teeth: when both lists carry the same app id, ours wins — no
         # matter which order the two happen to sit in on this node.
-        "trust": "verified",
-        "origin": "MDJoerg / oaap-store",
-    },
-]
+        _shipped_source("oaap.community", "OAAP Community-Liste", "oaap-store",
+                        "verified", forges),
+    ]
+
+
+SHIPPED_SOURCES = _shipped_sources()
 
 
 def derived_source_id(url):
@@ -46910,7 +46928,8 @@ def migrate_source(entry):
     legacy = (not str(out.get("id") or "").strip()
               or out.get("trust") not in TRUST_CLASSES)
     known = next((k for k in SHIPPED_SOURCES
-                  if url.startswith(k["url_prefix"])), None) if legacy else None
+                  if any(url.startswith(p) for p in k["url_prefixes"])),
+                 None) if legacy else None
     before = dict(out)
     if not str(out.get("id") or "").strip():
         out["id"] = known["id"] if known else derived_source_id(url)
@@ -47016,6 +47035,7 @@ def reconcile_shipped_sources():
                 "trust": shipped["trust"], "enabled": True,
                 "origin": shipped["origin"], "shipped": True,
                 "shipped_url": shipped["url"],
+                "shipped_urls": list(shipped.get("urls") or [shipped["url"]]),
             })
             changed = True
             lines.append(f"Store source added: {shipped['name']} "
@@ -47023,11 +47043,21 @@ def reconcile_shipped_sources():
             continue
         cur["shipped"] = True
         url, was = str(cur.get("url") or ""), str(cur.get("shipped_url") or "")
+        # RFC-0148 §4.3: every address we ever shipped for this source,
+        # on this node -- so a node that skipped a release still knows
+        # its stored URL was ours, and the reader has the fallbacks.
+        seen = [str(u) for u in (cur.get("shipped_urls") or []) if u]
+        for u in [was] + list(shipped.get("urls") or [shipped["url"]]):
+            if u and u not in seen:
+                seen.append(u)
+        if seen != (cur.get("shipped_urls") or []):
+            cur["shipped_urls"] = seen
+            changed = True
         if url == shipped["url"]:
             if was != shipped["url"]:
                 cur["shipped_url"] = shipped["url"]
                 changed = True
-        elif was and url == was:
+        elif (was and url == was) or url in seen:
             cur["url"], cur["shipped_url"] = shipped["url"], shipped["url"]
             changed = True
             lines.append(f"Store source '{sid}' moved to {shipped['url']} "
@@ -47054,6 +47084,29 @@ def fetch_store_list(url, timeout=5):
             return json.load(r)
     except Exception:
         return None
+
+
+def read_source_list(src, timeout=5):
+    """The list of one network source, with the fallback of RFC-0148 §4.3.
+
+    A shipped source whose URL does not answer is read from the other
+    addresses we shipped for it (another forge during a move). Trust is
+    bound to the id, not the URL (RFC-0012 §2), so a list read from a
+    mirror is still the platform list. A source the operator edited to
+    an address of their own gets no fallback: theirs is the only one.
+    """
+    url = src.get("url")
+    data = fetch_store_list(url, timeout)
+    if data is not None or not src.get("shipped"):
+        return data
+    alts = [u for u in (src.get("shipped_urls") or []) if u and u != url]
+    if url not in (src.get("shipped_urls") or []) and url != src.get("shipped_url"):
+        return None
+    for alt in alts:
+        data = fetch_store_list(alt, timeout)
+        if data is not None:
+            return data
+    return None
 
 
 # --- a package catalog as a store source (RFC-0050 stage 2) -------------
@@ -47184,8 +47237,8 @@ def _catalog_put_target(reg, catalog):
     if not cats:
         raise CatalogPutRefused(
             "no package catalog is a store source on this node -- install "
-            "one and add it: 'oaap app install https://github.com/MDJoerg/"
-            "oaap-apps --path apps/package-catalog --name katalog', then "
+            "one and add it: 'oaap app install "
+            f"{_origin.url(_origin.primary(), 'repo', 'oaap-apps')} --path apps/package-catalog --name katalog', then "
             "'oaap store add-catalog katalog'")
     if len(cats) > 1:
         raise CatalogPutRefused(
@@ -47426,7 +47479,7 @@ def _store_lookup(app_id, source_id="", prefer="", tenant=None, label=None):
     hidden = []
     for pos, src in enumerate(sources):
         is_cat = catalog_source.is_catalog_url(src.get("url"))
-        data = _catalog_read(src) if is_cat else fetch_store_list(src["url"])
+        data = _catalog_read(src) if is_cat else read_source_list(src)
         if not data:
             continue
         for a in data.get("apps", []):
@@ -47631,7 +47684,7 @@ def _bulk_store_lists():
     for pos, src in enumerate(s for s in load_sources()[0] if s.get("enabled", True)):
         is_cat = catalog_source.is_catalog_url(src.get("url"))
         try:
-            data = _catalog_read(src) if is_cat else fetch_store_list(src["url"])
+            data = _catalog_read(src) if is_cat else read_source_list(src)
         except Exception:  # an unreadable list plans nothing from it
             data = None
         apps = {}

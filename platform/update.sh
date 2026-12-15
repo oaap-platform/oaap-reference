@@ -79,6 +79,18 @@ g() { git -c safe.directory="$SRC" -C "$SRC" "$@"; }
 
 usable() { [ -n "$1" ] && [ -d "$1/.git" ]; }
 
+# RFC-0148: the other addresses of the platform repository, from the
+# INSTALLED origin.json (this script is the old one; the file beside
+# the installed code is what this node knows). Empty on a node whose
+# code predates origin.json.
+alt_repos() {
+  [ -f "$APP_DIR/services/origin.py" ] || return 0
+  python3 "$APP_DIR/services/origin.py" urls repo oaap-reference 2>/dev/null \
+    | while IFS= read -r u; do
+        [ -n "$u" ] && [ "${u%/}" != "${REPO%/}" ] && [ "${u%/}.git" != "${REPO%/}" ] && printf '%s\n' "$u"
+      done
+}
+
 if ! usable "$SRC"; then
   SRC="$SRC_DEFAULT"
   if ! usable "$SRC"; then
@@ -86,7 +98,17 @@ if ! usable "$SRC"; then
     # copy from the recorded repository (spec 2.2, conformance test 7).
     say "No git working copy recorded — cloning $REPO ($REF) to $SRC ..."
     rm -rf "$SRC"
-    git clone --branch "$REF" "$REPO" "$SRC" 2>&1 | tail -1
+    if ! GIT_TERMINAL_PROMPT=0 git clone --quiet --branch "$REF" "$REPO" "$SRC"; then
+      # RFC-0148: the recorded address may have moved -- try the other
+      # addresses this version knows, in order.
+      for alt in $(alt_repos); do
+        rm -rf "$SRC"
+        if GIT_TERMINAL_PROMPT=0 git clone --quiet --branch "$REF" "$alt" "$SRC"; then
+          say "  cloned from $alt instead"; break
+        fi
+      done
+      [ -d "$SRC/.git" ] || fail "clone failed from every known address."
+    fi
   fi
   set_env OAAP_PLATFORM_SOURCE "$SRC"
 fi
@@ -95,9 +117,23 @@ cur_ver="$(cat "$APP_DIR/VERSION" 2>/dev/null || echo '?')"
 cur_rev="$(cat "$APP_DIR/REVISION" 2>/dev/null || echo '')"
 
 say "Recorded source: $SRC ($REPO @ $REF)"
-g fetch --quiet origin "$REF" || fail "fetch failed — is the network up and the recorded repository reachable?"
-new_rev="$(g rev-parse --short "origin/$REF")"
-new_ver="$(g show "origin/$REF:VERSION" 2>/dev/null | tr -d '[:space:]' || echo '?')"
+# UP is what this run updates to: origin's branch, or -- RFC-0148 --
+# the same branch fetched from another address of the platform when
+# origin does not answer. Same rule either way: fast-forward only.
+UP="origin/$REF"
+if ! GIT_TERMINAL_PROMPT=0 g fetch --quiet origin "$REF"; then
+  say "fetch from the recorded repository failed — trying the other addresses of the platform ..."
+  delivered=""
+  for alt in $(alt_repos); do
+    if GIT_TERMINAL_PROMPT=0 g fetch --quiet "$alt" "+$REF:refs/remotes/oaap-fallback/$REF" 2>/dev/null; then
+      delivered="$alt"; UP="oaap-fallback/$REF"; break
+    fi
+  done
+  [ -n "$delivered" ] || fail "fetch failed — is the network up and the recorded repository reachable?"
+  say "  delivered by $delivered (the recorded source stays $(g remote get-url origin))"
+fi
+new_rev="$(g rev-parse --short "$UP")"
+new_ver="$(g show "$UP:VERSION" 2>/dev/null | tr -d '[:space:]' || echo '?')"
 
 say ""
 say "  Installed:  $cur_ver (${cur_rev:-unknown revision})"
@@ -128,13 +164,13 @@ fi
 
 say ""
 say "Changes:"
-range="origin/$REF"
+range="$UP"
 if [ -n "$cur_rev" ] && g rev-parse -q --verify "$cur_rev^{commit}" >/dev/null 2>&1; then
-  range="$cur_rev..origin/$REF"
+  range="$cur_rev..$UP"
   g log --oneline --no-decorate "$range" | sed 's/^/  /'
 else
   say "  (no installed revision recorded — showing the latest commits)"
-  g log --oneline --no-decorate -5 "origin/$REF" | sed 's/^/  /'
+  g log --oneline --no-decorate -5 "$UP" | sed 's/^/  /'
 fi
 
 if [ "$CHECK" -eq 1 ]; then
@@ -145,7 +181,7 @@ fi
 
 # ------------------------------------------------------------ apply (2.3)
 say ""
-g merge --ff-only "origin/$REF" >/dev/null 2>&1 \
+g merge --ff-only "$UP" >/dev/null 2>&1 \
   || fail "The working copy $SRC has local changes/commits and cannot fast-forward. Resolve there (git status) or remove OAAP_PLATFORM_SOURCE from $ENVF to use a platform-owned clone."
 
 caddy_before="$(md5sum "$APP_DIR/Caddyfile" 2>/dev/null | cut -d' ' -f1)"
