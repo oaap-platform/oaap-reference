@@ -90,7 +90,7 @@ _ANSWER_TEXT = {
     "name": "answer", "in": "query", "required": False,
     "schema": {"type": "string", "enum": ["text"]},
     "description": "answer=text (oder Accept: text/plain): Zeilen name=wert statt JSON, "
-                   "die ein ABAP-Programm ohne Parser liest; Zeilenumbrueche im Wert als \\n"}
+                   "die ein ABAP-Programm ohne Parser liest; Zeilenumbrüche im Wert als \\n"}
 
 _CASE = {"type": "object", "properties": {
     "ok": {"type": "boolean"}, "number": {"type": "string", "description": "Nummer des Vorgangs"},
@@ -115,8 +115,8 @@ def openapi(gate, server=""):
     body = delivery_schema(fields)
     sample = {f["name"]: sample_of(f) for f in fields}
     req = [f["name"] for f in fields if f.get("required")]
-    unauth = {"description": "Anmeldung fehlt oder Schluessel ungueltig -- dieselbe Antwort "
-                             "fuer jeden Grund, auch fuer ein unbekanntes Tor"}
+    unauth = {"description": "Anmeldung fehlt oder Schlüssel ungültig -- dieselbe Antwort "
+                             "für jeden Grund, auch für ein unbekanntes Tor"}
     doc = {
         "openapi": OPENAPI,
         "info": {
@@ -124,31 +124,31 @@ def openapi(gate, server=""):
             "version": fields_version(fields),
             "description": (
                 f"Ein Tor nimmt Lieferungen eines anderen Systems an und startet daraus einen "
-                f"Vorgang. Anmeldung: Basic mit Benutzer {user} und einem Schluessel dieses Tors "
-                f"als Passwort, oder Bearer mit dem Schluessel. Lieferung als JSON oder als "
-                f"Formularfelder, UTF-8 (oder charset=iso-8859-1), hoechstens "
+                f"Vorgang. Anmeldung: Basic mit Benutzer {user} und einem Schlüssel dieses Tors "
+                f"als Passwort, oder Bearer mit dem Schlüssel. Lieferung als JSON oder als "
+                f"Formularfelder, UTF-8 (oder charset=iso-8859-1), höchstens "
                 f"{gates.BODY_MAX_KB} KB. Unbekannte Felder werden mit ihrem Namen abgelehnt. "
                 f"Dieselbe ref zweimal ist eine Lieferung. Die Beschreibung entsteht aus der "
-                f"Feldliste des Tors; aendert sich die Liste, aendert sich info.version."),
+                f"Feldliste des Tors; ändert sich die Liste, ändert sich info.version."),
         },
         "servers": [{"url": server}] if server else [],
         "security": [{"basic": []}, {"bearer": []}],
         "components": {"securitySchemes": {
             "basic": {"type": "http", "scheme": "basic",
-                      "description": f"Benutzer {user}, Passwort = ein Schluessel dieses Tors"},
+                      "description": f"Benutzer {user}, Passwort = ein Schlüssel dieses Tors"},
             "bearer": {"type": "http", "scheme": "bearer",
-                       "description": "ein Schluessel dieses Tors"}},
+                       "description": "ein Schlüssel dieses Tors"}},
             "schemas": {"Lieferung": body}},
         "paths": {
             base: {
                 "get": {
                     "operationId": "ping",
                     "summary": "Verbindungstest (Ping)",
-                    "description": "Zeigt Tor, Zugang, Ablauf des Schluessels, Prozess, Zahl der "
+                    "description": "Zeigt Tor, Zugang, Ablauf des Schlüssels, Prozess, Zahl der "
                                    "Felder und die letzte angenommene Lieferung. Nichts Geheimes. "
                                    "Mit Accept: application/json als JSON.",
                     "responses": {"200": {"description": "Das Tor ist erreichbar und der "
-                                                         "Schluessel gilt."},
+                                                         "Schlüssel gilt."},
                                   "401": unauth}},
                 "post": {
                     "operationId": "deliver",

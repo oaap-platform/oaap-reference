@@ -7220,7 +7220,7 @@ def _read_file(path):
 # node already in the field, or every extension to the format becomes a
 # flag day for the whole fleet.
 MANIFEST_MAJOR = 0
-MANIFEST_MINOR = 31     # 0.31 adds services.<s>.calls (calls without a person through a destination app:<instance>, RFC-0146 §15, runtime 2.52); 0.30 adds 'apis' (an app's own API as an offering, RFC-0147 §11, runtime 2.51); 0.29 adds routes[].may_be_public (RFC-0146 §14, runtime 2.50); 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
+MANIFEST_MINOR = 32     # 0.32 adds apis[].when (an API only where the instance configuration matches, V5 15.12.); 0.31 adds services.<s>.calls (calls without a person through a destination app:<instance>, RFC-0146 §15, runtime 2.52); 0.30 adds 'apis' (an app's own API as an offering, RFC-0147 §11, runtime 2.51); 0.29 adds routes[].may_be_public (RFC-0146 §14, runtime 2.50); 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
                         # 0.3 adds data_model/contributes/consumes
                         # (RFC-0031 Schritt 2, oaap.data.model 0.1);
                         # 0.4 adds launchpad.group/embeddable
@@ -37144,7 +37144,7 @@ def _install_from_dir(pkg, args, source):
         "assistant_templates": app_templates.folder_of(m),
         # Manifest 0.30 (RFC-0147 §11): the app's own API -- prefixes a
         # subscription key may reach, and the OpenAPI the portal shows.
-        "apis": app_apis.apis_of(m),
+        "apis": app_apis.apis_of(m, env),
         # Manifest 0.12 (RFC-0074): this app acts at its tenant's MCP
         # gateways as the person speaking to it.
         "mcp_client": mcp_client_wanted(m),
@@ -43033,7 +43033,19 @@ def fleet_cmd_actions():
             "follow": _fleet_cmd_follow, "scope": _fleet_cmd_scope}
     for v in FLEET_CMD_INSTANCE_VERBS:
         acts[v] = _fleet_cmd_instance
+    acts["tenant_instances"] = _fleet_cmd_tenant_instances
     return acts
+
+
+def _fleet_cmd_tenant_instances(labels):
+    """V37: {label: sorted instance names} of the given tenant labels."""
+    want = {str(x) for x in labels or []}
+    out = {}
+    for name, inst in (load_registry().get("instances") or {}).items():
+        lab = tenant_label((inst or {}).get("tenant"))
+        if lab in want:
+            out.setdefault(lab, []).append(name)
+    return {k: sorted(v) for k, v in out.items()}
 
 
 # Stage 4 (RFC-0089 §2.7, D7): who may issue a tenant command on the hub.
@@ -43187,13 +43199,16 @@ def fleet_command_view_write(now=None):
                 seen[n["name"]] = {"rx": int(n.get("rx") or 0), "via": n.get("via") or "",
                                    "accepts": (n.get("alive") or {}).get("commands"),
                                    "tenants": (n.get("alive") or {}).get("command_tenants")
+                                   or {},
+                                   "instances": (n.get("alive") or {}).get("command_instances")
                                    or {}}
         hub = {"nodes": [{"name": name, "added": (k or {}).get("added", ""),
                           "via": (seen.get(name) or {}).get("via", ""),
                           "seen": fleet_cmd.iso(seen[name]["rx"]) if seen.get(name, {}).get("rx")
                           else "",
                           "accepts": (seen.get(name) or {}).get("accepts"),
-                          "tenants": (seen.get(name) or {}).get("tenants") or {}}
+                          "tenants": (seen.get(name) or {}).get("tenants") or {},
+                          "instances": (seen.get(name) or {}).get("instances") or {}}
                          for name, k in sorted(keys.items())],
                "links": [{**x, "for_label": tenant_label(x.get("for"))}
                          for x in fleet_command_links()],
@@ -43240,6 +43255,17 @@ def fleet_command_job(req, role, actor, tenant=""):
     owner. A tenant_admin only sends from the card "Service" (stage 4).
     Enabling and carrying the key stay at the command line: the key text
     holds the secret and is never on a page."""
+    global ACTING_FOR
+    # V9 (15.12.): the person who pressed the button signs the command, not
+    # the host's root that runs the job
+    ACTING_FOR = actor or None
+    try:
+        return _fleet_command_job(req, role, actor, tenant)
+    finally:
+        ACTING_FOR = None
+
+
+def _fleet_command_job(req, role, actor, tenant=""):
     import fleet_cmd
     op = str(req.get("op") or "")
     a = req.get("args") if isinstance(req.get("args"), dict) else {}
@@ -43633,9 +43659,13 @@ def _pair_view_write(d=None):
         "entries": [{"name": n, "https": e.get("https"), "since": e.get("since"),
                      "direct": bool(e.get("direct"))}
                     for n, e in sorted((hub.get("entries") or {}).items())],
+        # V34: a code this node redeemed itself as the entry is spent, not open
         "codes": [{"node": c.get("node"), "entry": c.get("entry"),
                    "expires": _pair_iso(c.get("expires", 0)), "replace": bool(c.get("replace"))}
-                  for c in hub.get("codes") or [] if c.get("expires", 0) > now],
+                  for c in hub.get("codes") or [] if c.get("expires", 0) > now
+                  and not (c.get("entry") == me and c.get("nonce") in
+                           {u.get("nonce") for u in entry.get("used") or []
+                            if isinstance(u, dict)})],
         "removed": {n: _pair_iso(t) for n, t in _pair_removed(d).items()},
         "nodes": nodes,
         "hubs": [{"name": n, "since": h.get("since"), "direct": bool(h.get("direct"))}

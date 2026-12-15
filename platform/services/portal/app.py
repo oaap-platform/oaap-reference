@@ -353,7 +353,31 @@ STYLE = """
   .dot{display:inline-block;width:.65rem;height:.65rem;border-radius:50%;margin-right:.45rem}
   ul.care{list-style:none;padding:0;margin:.4rem 0} ul.care li{margin:.3rem 0}
   .dot.ok{background:var(--ok)} .dot.err{background:var(--err)}
-  .dot.warn{background:var(--warn)} .dot.unknown{background:#9ca3af}
+  .dot.warn{background:#facc15;box-shadow:inset 0 0 0 1px #a16207}
+  /* V21 row actions (oaap-design): one ⋯ menu per table row; each action
+     that needs input is a small form inside it. Opening one closes others. */
+  th.actcol,td.actcol{width:1%;text-align:right;white-space:nowrap}
+  details.rowmenu{position:relative;display:inline-block}
+  details.rowmenu>summary{list-style:none;cursor:pointer;padding:.15rem .6rem;border:1px solid #d1d5db;
+       border-radius:.4rem;font-weight:700;line-height:1.3;background:#fff}
+  details.rowmenu>summary::-webkit-details-marker{display:none}
+  details.rowmenu[open]>summary{background:#eef2ff;border-color:var(--oaap-blue-600)}
+  details.rowmenu .menu{position:absolute;right:0;top:calc(100% + .25rem);z-index:30;min-width:19rem;
+       background:#fff;border:1px solid #d1d5db;border-radius:.5rem;box-shadow:0 8px 24px rgba(0,0,0,.15);
+       padding:.3rem 0;text-align:left;white-space:normal}
+  details.rowmenu .menu form{display:flex;flex-direction:column;gap:.35rem;padding:.6rem .8rem;margin:0;
+       border-top:1px solid #f1f5f9}
+  details.rowmenu .menu form:first-child{border-top:0}
+  details.rowmenu .menu input:not([type=hidden]),details.rowmenu .menu select{max-width:100%}
+  details.rowmenu .menu button.danger{color:var(--err)}
+  h1.withhelp,h2.withhelp,h3.withhelp,h4.withhelp{display:flex;align-items:center;gap:.5rem}
+  p.jumprow{margin:.2rem 0 1rem} p.jumprow a{white-space:nowrap}
+  [id]{scroll-margin-top:calc(var(--hdr-h) + .8rem)}
+  p.inlineform label{margin-right:.4rem;white-space:nowrap}
+  .helpbtn{margin-left:auto;width:1.6rem;height:1.6rem;min-height:0;padding:0;border-radius:50%;
+       border:1px solid #9ca3af;background:#fff;color:#374151;font-weight:600;font-size:.9rem;cursor:pointer}
+  .helpbtn[aria-expanded="true"]{background:var(--oaap-blue-600);color:#fff;border-color:var(--oaap-blue-600)}
+  p.help,div.help{background:#f8fafc;border-left:3px solid #93c5fd;padding:.5rem .75rem;margin:.2rem 0 .8rem} .dot.unknown{background:#9ca3af}
   a.btn{display:inline-block;padding:.6rem 1.3rem;border-radius:.4rem;
        background:var(--oaap-blue-600);color:var(--oaap-accent-text);
        text-decoration:none;min-height:44px}
@@ -529,6 +553,33 @@ LAYOUT = STYLE + """
     </footer>
   </div>
 </div>
+{# Two page-wide patterns (oaap-design, Jörg 15.12.):
+   V20 every traffic-light dot says what it means; its reason is the text
+       of the cell or line it stands in, unless the dot carries a title.
+   V16 a paragraph `p.help` right after a heading folds into a help
+       button at the right end of that heading. Without script the text
+       simply stays visible. #}
+<script>
+(function(){
+  var W={ok:'Grün: in Ordnung',warn:'Gelb: bitte ansehen',err:'Rot: gestört oder gesperrt',unknown:'Grau: unbekannt'};
+  document.querySelectorAll('span.dot').forEach(function(d){
+    if(d.title)return;var k=['ok','warn','err','unknown'].filter(function(c){return d.classList.contains(c)})[0];
+    var host=d.closest('td,li,h2,h3,p,span.badge,div')||d.parentNode;
+    var why=(host&&host.textContent||'').replace(/\\s+/g,' ').trim();
+    d.title=(k?W[k]:'Zustand')+(why?' — '+why.slice(0,160):'');d.setAttribute('role','img');d.setAttribute('aria-label',d.title);});
+  document.addEventListener('toggle',function(e){var d=e.target;if(!d.matches||!d.matches('details.rowmenu')||!d.open)return;
+    document.querySelectorAll('details.rowmenu[open]').forEach(function(o){if(o!==d)o.open=false;});},true);
+  document.addEventListener('click',function(e){if(e.target.closest('details.rowmenu'))return;
+    document.querySelectorAll('details.rowmenu[open]').forEach(function(o){o.open=false;});});
+  document.querySelectorAll('p.help,div.help').forEach(function(p,i){
+    var h=p.previousElementSibling;if(!h||!/^H[1-4]$/.test(h.tagName))return;
+    var b=document.createElement('button');b.type='button';b.className='helpbtn';b.textContent='?';
+    b.title='Erklärung ein- und ausblenden';b.setAttribute('aria-expanded','false');
+    p.id=p.id||('help-'+i);b.setAttribute('aria-controls',p.id);p.hidden=true;
+    b.addEventListener('click',function(){p.hidden=!p.hidden;b.setAttribute('aria-expanded',String(!p.hidden));});
+    h.classList.add('withhelp');h.appendChild(b);});
+})();
+</script>
 {% if jumps %}
 {# The marks work as plain anchors; this only lights the one whose
    section is on screen. Without it the page loses nothing. #}
@@ -1381,6 +1432,13 @@ TENANT_HEALTH_BODY = """
 
 HEALTH_BODY = """
 <h1>Gesundheit</h1>
+{# V11 (Jörg 15.12.): the node's care state is the reason most people come
+   here; a fixed row of marks reaches it without scrolling, also when the
+   metric buttons (tabs) keep the automatic jump marks away. #}
+<p class="jumprow">Springen zu:
+  <a href="#pflegestand">Pflegestand{% if care_warn %} ⚠{% endif %}</a> ·
+  <a href="#updates">Updates</a> · <a href="#kernservices">Kernservices</a> ·
+  <a href="#apps">Apps</a> · <a href="#namen">Veröffentlichte Namen</a></p>
 {% if error %}<p class="err">{{ error }}</p>{% endif %}
 {% if msg %}<p class="ok">{{ msg }}</p>{% endif %}
 {{ mx_style }}{{ mx }}
@@ -1435,7 +1493,7 @@ HEALTH_BODY = """
 </div>
 {# oaap.core.updates 2.6.2: the same three lines the CLI prints, with
    the recommendation on every line that is not fine. #}
-<div class="card{% if care_warn %} warn{% endif %}">
+<div class="card{% if care_warn %} warn{% endif %}" id="pflegestand">
   <h2>Pflegestand</h2>
   <ul class="care">
   {% for s, t in care %}<li><span class="dot {{ s }}"></span>{{ t }}</li>{% endfor %}
@@ -1488,7 +1546,7 @@ HEALTH_BODY = """
   {% if upg.running or (job and not job.done) %}<script>setTimeout(function(){location.reload();}, 5000);</script>{% endif %}
 </div>
 {% endif %}
-<div class="card">
+<div class="card" id="kernservices">
   <h2>Kernservices</h2>
   <table>
     <tr><th>Service</th><th>Status</th><th>Details</th></tr>
@@ -1499,7 +1557,7 @@ HEALTH_BODY = """
     {% endfor %}
   </table>
 </div>
-<div class="card">
+<div class="card" id="apps">
   <h2>Apps</h2>
   {% if apps %}
   <table>
@@ -1515,7 +1573,7 @@ HEALTH_BODY = """
   {% else %}<p class="muted">Keine Apps installiert.</p>{% endif %}
 </div>
 {% if dns and dns.rows %}
-<div class="card">
+<div class="card" id="namen">
   <h2>Veröffentlichte Namen</h2>
   <table>
     <tr><th>Name</th><th>Gehört zu</th><th>Löst auf nach</th><th>Status</th></tr>
@@ -6921,32 +6979,40 @@ App oder die Plattform pflegt, überschreibt er nie. „Modelliert“ heißt: er
 Mandanten anlegen (RFC-0120). Die Beschreibung der Tür liefert <code>/twin/v1/openapi.json</code>.</p>
 {% if job %}<div class="card {{ 'warn' if job.state == 'failed' else '' }}"><p>
 {% if job.state == 'done' %}{{ job.message }}{% elif job.state == 'failed' %}Nicht ausgeführt: {{ job.message }}
-{% else %}Der Auftrag läuft … <a href="?job={{ job.id }}">neu laden</a>{% endif %}</p></div>{% endif %}
+{% else %}Der Auftrag läuft … die Seite lädt sich selbst neu, sobald er fertig ist.{% endif %}</p></div>
+{% if job.state not in ('done', 'failed') %}<script>setTimeout(function(){location.reload();}, 3000);</script>{% endif %}{% endif %}
 {% if error %}<div class="card warn"><p>{{ error }}</p></div>{% endif %}
 {% if msg %}<div class="card"><p>{{ msg }}</p></div>{% endif %}
 <div class="card">
 <h2>Clients</h2>
 {% if clients %}
-<table><tr><th>Client</th><th>liest</th><th>schreibt</th><th>Schlüssel</th><th>Nutzung (30 Tage)</th><th>Grenze</th><th></th></tr>
+<table><tr><th>Client</th><th>liest</th><th>schreibt</th><th>Schlüssel</th><th>Nutzung (30 Tage)</th><th>Grenze</th><th class="actcol">Aktionen</th></tr>
 {% for c in clients %}<tr><td><code>client:{{ c.label }}</code></td><td>{{ c.reads|join(', ') or '–' }}</td>
 <td>{{ c.writes|join(', ') or '–' }}{% if c.models %}<br><span class="muted">modelliert</span>{% endif %}{% if c.events %}<br><span class="muted">nur Ereignisse</span>{% endif %}</td>
 <td>{% if c.client_keys %}{% for k in c.client_keys %}{{ k.id }} bis {{ k.expires[:10] }}<br>{% endfor %}{% else %}<span class="muted">keiner</span>{% endif %}</td>
 <td>{% if c.usage and c.usage.total %}{{ c.usage.total }} Aufrufe<br><span class="muted">REST {{ c.usage.faces.rest.calls }} · MCP {{ c.usage.faces.mcp.calls }}{% set refused = c.usage.faces.rest.refused + c.usage.faces.mcp.refused %}{% if refused %} · abgewiesen {{ refused }}{% endif %}</span>{% else %}<span class="muted">keine</span>{% endif %}
 {% if c.usage and c.usage.last_refusal %}<br><span class="muted" title="{{ c.usage.last_refusal.operation }}">zuletzt abgewiesen {{ c.usage.last_refusal.at[:16]|replace('T', ' ') }}: {{ c.usage.last_refusal.sentence }}</span>{% endif %}</td>
-<td><form method="post" action="/zugaenge/integration/{{ c.label }}/grenze" style="display:inline;white-space:nowrap">
-<input name="rate" value="{{ c.rate }}" size="4" aria-label="Aufrufe pro Minute"> / Min.
-<button class="rowaction">Setzen</button></form>{% if c.usage and c.usage.limited %}<br><span class="muted">{{ c.usage.limited }} × an der Grenze</span>{% endif %}
-<form method="post" action="/zugaenge/integration/{{ c.label }}/herkunft" style="margin-top:.4em;white-space:nowrap"
-title="Webseiten, von denen ein Browser diesen Client aufrufen darf (CORS). Leer: keine.">
-<input name="origins" value="{{ c.origins|join(' ') }}" size="22" placeholder="Browser: https://…" aria-label="Herkünfte für Aufrufe aus dem Browser">
-<button class="rowaction">Setzen</button></form></td>
-<td><form method="post" action="/zugaenge/integration/{{ c.label }}/schluessel" style="display:inline">
-<input name="days" value="90" size="3"> Tage, einlösbar
-<select name="window">{% for m, t in windows %}<option value="{{ m }}"{% if m == 1440 %} selected{% endif %}>{{ t }}</option>{% endfor %}</select>
-<button class="btn" name="how" value="couple">Koppeln</button>
-<button class="rowaction" name="how" value="show" title="Der Schlüssel erscheint einmal auf dieser Seite">Schlüssel sofort zeigen</button></form>
-<form method="post" action="/zugaenge/integration/{{ c.label }}/entfernen" style="display:inline"
-onsubmit="return confirm('Client und alle seine Schlüssel entfernen?')"><button class="rowaction">Entfernen</button></form></td></tr>
+<td>{{ c.rate }} / Min.{% if c.usage and c.usage.limited %}<br><span class="muted">{{ c.usage.limited }} × an der Grenze</span>{% endif %}{% if c.origins %}<br><span class="muted">Browser: {{ c.origins|join(' ') }}</span>{% endif %}</td>
+<td class="actcol"><details class="rowmenu"><summary title="Aktionen für client:{{ c.label }}" aria-label="Aktionen für client:{{ c.label }}">⋯</summary>
+<div class="menu">
+<form method="post" action="/zugaenge/integration/{{ c.label }}/schluessel">
+<strong>Schlüssel übergeben</strong>
+<label>gilt <input name="days" value="90" size="3"> Tage</label>
+<label>einlösbar <select name="window">{% for m, t in windows %}<option value="{{ m }}"{% if m == 1440 %} selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>
+<span><button class="btn" name="how" value="couple">Koppeln</button>
+<button name="how" value="show" title="Der Schlüssel erscheint einmal auf dieser Seite">Sofort zeigen</button></span></form>
+<form method="post" action="/zugaenge/integration/{{ c.label }}/grenze">
+<strong>Grenze</strong>
+<label><input name="rate" value="{{ c.rate }}" size="4" aria-label="Aufrufe pro Minute"> Aufrufe pro Minute</label>
+<span><button>Setzen</button></span></form>
+<form method="post" action="/zugaenge/integration/{{ c.label }}/herkunft" title="Webseiten, von denen ein Browser diesen Client aufrufen darf (CORS). Leer: keine.">
+<strong>Aufrufe aus dem Browser</strong>
+<label><input name="origins" value="{{ c.origins|join(' ') }}" placeholder="https://…" aria-label="Herkünfte für Aufrufe aus dem Browser"></label>
+<span class="muted">Webseiten, von denen ein Browser diesen Client aufrufen darf. Leer: keine.</span>
+<span><button>Setzen</button></span></form>
+<form method="post" action="/zugaenge/integration/{{ c.label }}/entfernen" onsubmit="return confirm('Client und alle seine Schlüssel entfernen?')">
+<span><button class="danger">Client entfernen</button></span></form>
+</div></details></td></tr>
 {% endfor %}</table>
 {% else %}<p class="muted">Noch kein Client.</p>{% endif %}
 {% if connect %}<details><summary><strong>So verbindet sich ein Client</strong> -- über REST oder MCP, mit demselben Schlüssel</summary>
@@ -7455,13 +7521,13 @@ und seiner <strong>Nutzung</strong>. Ohne Abo erreicht ein Angebot niemanden; nu
 unten sind ohne Anmeldung offen. Verwaltet wird jedes Angebot auf seiner eigenen Seite (RFC-0147).</p>
 {% if job %}<div class="card {{ 'warn' if job.state == 'failed' else '' }}"><p>
 {% if job.state == 'done' %}{{ job.message }}{% elif job.state == 'failed' %}Nicht ausgeführt: {{ job.message }}
-{% else %}Der Auftrag läuft … <a href="?job={{ job.id }}">neu laden</a>{% endif %}</p></div>{% endif %}
+{% else %}Der Auftrag läuft … die Seite lädt sich selbst neu, sobald er fertig ist.{% endif %}</p></div>
+{% if job.state not in ('done', 'failed') %}<script>setTimeout(function(){location.reload();}, 3000);</script>{% endif %}{% endif %}
 
 <div class="card">
 <h2><span class="dot {{ 'ok' if twin.state == 'ok' else '' }}"></span>Zwilling</h2>
 <table>
-<tr><th>Eingänge</th><td><strong>REST</strong> {% if twin.connect %}<code>{{ twin.connect.base }}</code>{% else %}<code>/twin/v1</code>{% endif %}
- · <a href="/interfaces/twin/openapi">Beschreibung lesen</a><br>
+<tr><th>Eingänge</th><td><strong><a href="/interfaces/twin/openapi" title="Beschreibung (OpenAPI) lesen">REST</a></strong> {% if twin.connect %}<code>{{ twin.connect.base }}</code>{% else %}<code>/twin/v1</code>{% endif %}<br>
 <strong>MCP</strong> {% if twin.connect %}<code>{{ twin.connect.mcp }}</code>{% else %}<code>/twin/v1/mcp</code>{% endif %} -- dieselben Rechte, derselbe Schlüssel<br>
 <strong>Ereignisse</strong> {{ twin.hooks }} Webhook(s){% if twin.hooks_stopped %}, <strong>{{ twin.hooks_stopped }} angehalten</strong>{% endif %}{% if twin.receivers %} · {{ twin.receivers }} eingehende{% endif %}</td></tr>
 <tr><th>Abos</th><td>{{ twin.clients }} Client(s){% if twin.writing %}, {{ twin.writing }} davon schreiben{% endif %}{% if twin.events_only %}, {{ twin.events_only }} nur Ereignisse{% endif %}
@@ -7475,8 +7541,8 @@ unten sind ohne Anmeldung offen. Verwaltet wird jedes Angebot auf seiner eigenen
 <h2>Tore</h2>
 {% if gates %}
 <table><tr><th>Tor</th><th>Adresse</th><th>Abos (Zugänge)</th><th>zuletzt genutzt</th><th>Zustand</th></tr>
-{% for g in gates %}<tr><td><span class="dot {{ {'green':'ok','yellow':'warn','red':'err'}[g.light] }}"></span><strong>{{ g.name }}</strong></td>
-<td><code>{{ g.url or "/gate/" ~ g.name }}</code><br><a href="/interfaces/gate/{{ g.name }}/openapi">Beschreibung lesen</a></td>
+{% for g in gates %}<tr><td><span class="dot {{ {'green':'ok','yellow':'warn','red':'err'}[g.light] }}" title="{{ {'green':'Grün','yellow':'Gelb','red':'Rot'}[g.light] }}: {{ g.why }}"></span><strong><a href="/interfaces/gate/{{ g.name }}/openapi" title="Beschreibung (OpenAPI) lesen">{{ g.name }}</a></strong></td>
+<td><code>{{ g.url or "/gate/" ~ g.name }}</code></td>
 <td>{{ g.valid }} gültig{% if g.accesses != g.valid %} von {{ g.accesses }}{% endif %}{% if g.pending %} · {{ g.pending }} Kopplung wartet{% endif %}</td>
 <td>{{ g.last_use or '–' }}</td><td>{{ g.why }}{% if g.counts %}<br><span class="muted">heute {{ g.counts.today }}</span>{% endif %}</td></tr>
 {% endfor %}</table>
@@ -7486,7 +7552,7 @@ unten sind ohne Anmeldung offen. Verwaltet wird jedes Angebot auf seiner eigenen
 
 <div class="card">
 <h2>Apps</h2>
-<p class="muted">Apps, die ihre eigene Schnittstelle anbieten. Ein Abo erreicht nur deren Pfade, nie
+<p class="help">Apps, die ihre eigene Schnittstelle anbieten. Ein Abo erreicht nur deren Pfade, nie
 die Seiten der App (RFC-0147 §11).</p>
 {% if apps %}
 <table><tr><th>Instanz</th><th>Eingänge</th><th>Abos</th><th>Nutzung (30 Tage)</th></tr>
@@ -7500,7 +7566,7 @@ die Seiten der App (RFC-0147 §11).</p>
 
 <div class="card">
 <h2>MCP-Gateway</h2>
-<p class="muted">Ein MCP-Gateway bündelt Werkzeuge mehrerer Server zu <strong>Sichten</strong>; ein
+<p class="help">Ein MCP-Gateway bündelt Werkzeuge mehrerer Server zu <strong>Sichten</strong>; ein
 Agent draußen öffnet eine Sicht mit einem Schlüssel des Gateways. Diese Liste liest die Plattform
 auf Knopfdruck aus jedem Gateway: Kennung und Besitzer der Schlüssel, nie ein Schlüssel selbst.</p>
 {% if gateways %}
@@ -7513,14 +7579,14 @@ auf Knopfdruck aus jedem Gateway: Kennung und Besitzer der Schlüssel, nie ein S
 <td>{% if v.subs is none %}<span class="muted">nennt dieses Gateway erst ab 0.55.0</span>{% elif v.subs %}{% for k in v.subs %}<code>{{ k.label }}</code>{% if k.owner %} ({{ k.owner }}){% endif %} -- {{ k.calls }}<br>{% endfor %}{% else %}<span class="muted">kein Schlüssel</span>{% endif %}</td>
 <td>{{ v.calls if v.subs is not none else '–' }}</td></tr>{% endfor %}</table>{% endif %}
 {% endfor %}
-<form method="post" action="/interfaces/gateways"><button class="btn">Gateways jetzt lesen</button>
+<form method="post" action="/interfaces/gateways">{% if job and job.state not in ('done', 'failed') %}<button class="btn" disabled>Wird gelesen …</button>{% else %}<button class="btn">Gateways jetzt lesen</button>{% endif %}
 <span class="muted">{% if gw_read_at %}Stand {{ gw_read_at[:16]|replace('T', ' ') }} UTC{% else %}noch nie gelesen{% endif %}</span></form>
 {% else %}<p class="muted">Dieser Mandant hat kein MCP-Gateway.</p>{% endif %}
 </div>
 
 <div class="card">
 <h2>Ohne Anmeldung</h2>
-<p class="muted">Diese Routen lässt die Plattform ohne ihre Anmeldung durch. „Vom Paket“: die App
+<p class="help">Diese Routen lässt die Plattform ohne ihre Anmeldung durch. „Vom Paket“: die App
 ist so gebaut -- sie prüft dort selbst, wer kommt (ein MCP-Gateway seine Schlüssel, Forgejo seine
 Anmeldung), oder sie antwortet jedem (etwa Kurzlinks). „Geöffnet“: jemand hat eine Route, die das
 Paket dafür vorsieht, für diese Instanz geöffnet; sie antwortet jedem, der die Adresse kennt
@@ -7742,9 +7808,9 @@ Plattform: durchgelassen, abgewiesen, gebremst. Was die App selbst antwortet, z�
 {% if msg %}<div class="card {{ 'warn' if bad else '' }}"><p>{{ msg }}</p></div>{% endif %}
 <div class="card"><h2>Eingänge</h2>
 <table><tr><th>API</th><th>Adresse</th><th></th></tr>
-{% for a in apis %}<tr><td><strong>{{ a.title }}</strong><br><code>{{ a.name }}</code>{% if a.writes %} · schreibt{% endif %}</td>
+{% for a in apis %}<tr><td><strong>{% if a.has_doc %}<a href="/interfaces/app/{{ name }}/{{ a.name }}/openapi" title="Beschreibung (OpenAPI) lesen">{{ a.title }}</a>{% else %}{{ a.title }}{% endif %}</strong><br><code>{{ a.name }}</code>{% if a.writes %} · schreibt{% endif %}</td>
 <td><code>{{ base }}{{ a.path }}</code></td>
-<td>{% if a.has_doc %}<a href="/interfaces/app/{{ name }}/{{ a.name }}/openapi">Beschreibung lesen</a>{% else %}<span class="muted">keine Beschreibung im Paket</span>{% endif %}</td></tr>{% endfor %}
+<td>{% if not a.has_doc %}<span class="muted">keine Beschreibung im Paket</span>{% endif %}</td></tr>{% endfor %}
 {% if mcp %}<tr><td><strong>MCP</strong><br><code>mcp</code></td><td><code>{{ base }}{{ mcp }}</code></td><td class="muted">nur für Abos, die MCP wählen</td></tr>{% endif %}
 </table></div>
 <div class="card"><h2>Abos</h2>
@@ -21980,7 +22046,7 @@ FLEET_PAIR_BODY = """
       sein alter Schlüssel wird widerrufen</label></p>
     <button>Kopplungsdatei erzeugen</button>
   </form>
-  {% if pv.codes %}<p class="muted">Offene Codes: {% for c in pv.codes %}{{ c.node }} (über {{ c.entry }}, bis {{ c.expires[11:16] }} UTC){% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
+  {% if pv.codes %}<p class="muted">Noch nicht eingelöste Codes: {% for c in pv.codes %}{{ c.node }} (über {{ c.entry }}, bis {{ c.expires[11:16] }} UTC){% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
 
   <h3>Knoten dieser Zentrale</h3>
   {% if pv.nodes %}
@@ -22279,13 +22345,26 @@ FLEET_CMD_BODY = """
     </tbody>
   </table>
   <p class="muted">„keine Antwort“ heißt: bis zum Ablauf kam nichts zurück — das ist keine Ablehnung.
-  Die Seite zeigt den Stand der letzten Minute; neu laden zeigt Neues.</p>
+  Solange eine Antwort aussteht, aktualisiert sich die Seite selbst.</p>
+  {% if cv.hub.rows | selectattr("state", "in", ["wartet", "accepted"]) | list %}{% set cmd_pending = true %}
+  <script>setTimeout(function(){location.replace(location.pathname+'#kommandos');}, 8000);</script>{% endif %}
   {% endif %}
 
   <h3>Mandanten-Besitzer auf dieser Zentrale</h3>
   <p class="muted">Der Mandanten-Admin eines Mandanten <em>dieser</em> Zentrale darf an einen
   verknüpften Mandanten eines Knotens senden: Mandant sichern und die Instanzbefehle, immer nur
   innerhalb dieses Mandanten. Was der Knoten davon annimmt, entscheidet sein Betreiber.</p>
+  <form method="post" action="/flotte/kommando">
+    <input type="hidden" name="op" value="link">
+    <p class="inlineform"><strong>Neu verknüpfen:</strong> <label>Mandant hier <select name="for">
+      {% for t in cmd_hub_tenants %}<option value="{{ t }}">{{ t }}</option>{% endfor %}
+    </select></label>
+    <label>Knoten <select name="node">
+      {% for n in cv.hub.nodes %}<option value="{{ n.name }}">{{ n.name }}</option>{% endfor %}
+    </select></label>
+    <label>Mandant dort (Kürzel) <input name="tenant" maxlength="31" required></label>
+    <button>Verknüpfen</button></p>
+  </form>
   {% if cv.hub.links %}
   <table class="list">
     <thead><tr><th>Mandant hier</th><th>Knoten</th><th>Mandant dort</th><th>dort frei</th><th></th></tr></thead>
@@ -22302,23 +22381,13 @@ FLEET_CMD_BODY = """
     </tbody>
   </table>
   {% endif %}
-  <details><summary>Verknüpfen</summary>
-  <form method="post" action="/flotte/kommando">
-    <input type="hidden" name="op" value="link">
-    <p><label>Mandant hier <select name="for">
-      {% for t in cmd_hub_tenants %}<option value="{{ t }}">{{ t }}</option>{% endfor %}
-    </select></label>
-    <label>Knoten <select name="node">
-      {% for n in cv.hub.nodes %}<option value="{{ n.name }}">{{ n.name }}</option>{% endfor %}
-    </select></label>
-    <label>Mandant dort (Kürzel) <input name="tenant" maxlength="31" required></label></p>
-    <button>Verknüpfen</button>
-  </form></details>
   {% endif %}
 
   <h3>Was dieser Knoten von seiner Zentrale annimmt</h3>
   {% if cv.node.on %}
-  <p>Kommandos an seit {{ cv.node.since }}.</p>
+  <p>Kommandos an seit {{ cv.node.since }}. <strong>Angenommen:</strong>
+  {% for v in cmd_verbs if v in cv.node.accept %}{{ cmd_text[v] }}{{ ", " if not loop.last }}{% else %}<span class="muted">nichts</span>{% endfor %}</p>
+  <details><summary>Annehmen oder ablehnen</summary>
   <table class="list"><tbody>
   {% for v in cmd_verbs %}
   <tr><td>{{ cmd_text[v] }}</td><td class="muted">{{ cmd_help[v] }}</td>
@@ -22328,10 +22397,20 @@ FLEET_CMD_BODY = """
       <input type="hidden" name="verb" value="{{ v }}">
       <button>{{ "nicht mehr annehmen" if v in cv.node.accept else "annehmen" }}</button></form></td></tr>
   {% endfor %}
-  </tbody></table>
+  </tbody></table></details>
   <h3>Für Mandanten-Besitzer freigegeben</h3>
   <p class="muted">Was der Besitzer eines Mandanten über seine Zentrale selbst auslösen darf —
   nur innerhalb seines Mandanten, und nur, was oben auch angenommen ist.</p>
+  <form method="post" action="/flotte/kommando">
+    <p class="inlineform"><strong>Freigeben oder sperren:</strong> <label>Mandant <select name="tenant">
+      {% for t in cmd_hub_tenants %}<option value="{{ t }}">{{ t }}</option>{% endfor %}
+    </select></label>
+    <label>Kommando <select name="verb">
+      {% for v in cmd_tenant_verbs %}<option value="{{ v }}">{{ cmd_text[v] }}</option>{% endfor %}
+    </select></label>
+    <button name="op" value="tenant-accept">freigeben</button>
+    <button name="op" value="tenant-refuse">sperren</button></p>
+  </form>
   {% if cv.node.tenants %}
   <table class="list"><tbody>
   {% for ten, verbs in cv.node.tenants | dictsort %}
@@ -22339,17 +22418,6 @@ FLEET_CMD_BODY = """
   {% endfor %}
   </tbody></table>
   {% endif %}
-  <details><summary>Freigeben oder sperren</summary>
-  <form method="post" action="/flotte/kommando">
-    <p><label>Mandant <select name="tenant">
-      {% for t in cmd_hub_tenants %}<option value="{{ t }}">{{ t }}</option>{% endfor %}
-    </select></label>
-    <label>Kommando <select name="verb">
-      {% for v in cmd_tenant_verbs %}<option value="{{ v }}">{{ cmd_text[v] }}</option>{% endfor %}
-    </select></label></p>
-    <button name="op" value="tenant-accept">freigeben</button>
-    <button name="op" value="tenant-refuse">sperren</button>
-  </form></details>
   {% if cv.node.log %}
   <details><summary>Zuletzt empfangen</summary>
   <table class="list"><tbody>
@@ -22377,7 +22445,9 @@ FLEET_SVC_BODY = """
   <h2>Service auf anderen Knoten</h2>
   <p class="muted">Ihr Mandant ist mit einem Mandanten auf einem anderen Knoten verknüpft. Von hier
   lösen Sie dort aus, was dessen Betreiber freigegeben hat — immer nur innerhalb dieses Mandanten.
-  Die Antwort kommt nachgereicht; neu laden zeigt sie.</p>
+  Die Antwort kommt nachgereicht; solange sie aussteht, aktualisiert sich die Seite selbst.</p>
+  {% if (svc.rows or []) | selectattr("state", "in", ["wartet", "accepted"]) | list %}
+  <script>setTimeout(function(){location.replace(location.pathname+'#service');}, 8000);</script>{% endif %}
   {% for l in svc.links %}
   <h3>{{ l.tenant }} auf {{ l.node }}</h3>
   {% if not l.verbs %}
@@ -22395,7 +22465,8 @@ FLEET_SVC_BODY = """
   <form method="post" action="/flotte/kommando" onsubmit="return confirm('Kommando an {{ l.node }} senden?');">
     <input type="hidden" name="op" value="service"><input type="hidden" name="node" value="{{ l.node }}">
     <input type="hidden" name="tenant" value="{{ l.tenant }}">
-    <p><label>Instanz <input name="instance" maxlength="100" required></label>
+    <p><label>Instanz <input name="instance" maxlength="100" required{% if l.instances %} list="inst-{{ loop.index }}" placeholder="auswählen oder suchen"{% endif %}></label>
+    {% if l.instances %}<datalist id="inst-{{ loop.index }}">{% for i in l.instances %}<option value="{{ i }}">{% endfor %}</datalist>{% endif %}
     <label>Kommando <select name="verb">
       {% for v in iv %}<option value="{{ v }}">{{ cmd_text[v] }}</option>{% endfor %}
     </select></label>
@@ -22439,7 +22510,9 @@ def _cmd_service_view(cv, mine):
         acc = n.get("accepts")
         fr = (n.get("tenants") or {}).get(x.get("tenant")) or []
         links.append({"node": x.get("node"), "tenant": x.get("tenant"), "seen": acc,
-                      "verbs": [v for v in CMD_TENANT_VERBS if v in fr and v in (acc or [])]})
+                      "verbs": [v for v in CMD_TENANT_VERBS if v in fr and v in (acc or [])],
+                      "instances": [str(i) for i in ((n.get("instances") or {})
+                                                     .get(x.get("tenant")) or [])]})
     if not links:
         return None
     rows = [r for r in hub.get("rows") or [] if isinstance(r, dict) and r.get("for") == mine]

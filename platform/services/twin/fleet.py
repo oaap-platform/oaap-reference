@@ -152,6 +152,13 @@ def _alive(key, name, via, payload, now):
         n["alive"]["command_tenants"] = {
             str(k)[:31]: [str(v)[:40] for v in vs[:10]]
             for k, vs in list(ten.items())[:200] if isinstance(vs, list)}
+        inst = payload.get("command_instances")
+        if isinstance(inst, dict):
+            # V37: the instance names of those tenants only, for the owner's pick
+            n["alive"]["command_instances"] = {
+                str(k)[:31]: [str(v)[:100] for v in vs[:200]]
+                for k, vs in list(inst.items())[:200]
+                if isinstance(vs, list) and str(k)[:31] in n["alive"]["command_tenants"]}
     cls = payload.get("classes")
     if isinstance(cls, list):
         # RFC-0085 §4.4 / A3: what the node offers -- a class it does not

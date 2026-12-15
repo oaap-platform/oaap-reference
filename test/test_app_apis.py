@@ -143,11 +143,23 @@ if hasattr(os, "symlink"):
         skip("E4 Link", "symlink hier nicht erlaubt")
 
 print("")
+print("when: nur passende Instanzen (V5)")
+W = dict(GOOD, when={"WEBBAU_MODE": "outlet"})
+mw = dict(man(W), config=[{"key": "WEBBAU_MODE", "default": "single"}])
+ok("W1 when ist gültig", aa.declaration_errors(mw) == [], aa.declaration_errors(mw))
+ok("W2 Vorgabe single: keine API", aa.apis_of(mw, {}) == [])
+ok("W3 office: keine API", aa.apis_of(mw, {"WEBBAU_MODE": "office"}) == [])
+ok("W4 outlet: die API", len(aa.apis_of(mw, {"WEBBAU_MODE": "outlet"})) == 1)
+ok("W5 Liste von Werten", len(aa.apis_of(dict(mw, apis=[dict(W, when={"WEBBAU_MODE": ["outlet", "office"]})]),
+                                          {"WEBBAU_MODE": "office"})) == 1)
+ok("W6 kaputtes when abgelehnt", aa.declaration_errors(man(dict(W, when="outlet"))) != [])
+
+print("")
 print("appctl: Manifest 0.30")
 try:
     import appctl as ac
     ok("C1 der Knoten liest Manifest 0.30", ac.MANIFEST_MINOR >= 30)
-    ok("C2 der Instanz-Eintrag kennt apis", '"apis": app_apis.apis_of(m)' in open(
+    ok("C2 der Instanz-Eintrag kennt apis", '"apis": app_apis.apis_of(m, env)' in open(
         os.path.join(PLATFORM, "appctl.py"), encoding="utf-8").read())
     # F8: the gateway names the API prefixes of the route that serves them
     ac.api_prefixes_of = lambda scope: ["/api/v1"] if scope == "bec-help" else []

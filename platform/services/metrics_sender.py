@@ -965,7 +965,22 @@ def spool_event(metrics_dir, item):
         return False
 
 
-def _publish_classes(client, cfg, metrics_dir, st, now, version, accept=None, tenants=None):
+def _tenant_instances(actions, have):
+    """{label: [instance names]} for the tenants opened to their owners,
+    from the caller's hook; {} when there is none or it fails."""
+    fn = (actions or {}).get("tenant_instances") if isinstance(actions, dict) else None
+    labels = [k for k, v in ((have or {}).get("tenants") or {}).items() if v]
+    if not fn or not labels:
+        return {}
+    try:
+        got = fn(labels)
+    except Exception:  # noqa: BLE001 -- alive goes out without it
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def _publish_classes(client, cfg, metrics_dir, st, now, version, accept=None, tenants=None,
+                     instances=None):
     """alive, then events, status and broker. Updates `st` in place;
     returns how many messages went out."""
     n = 0
@@ -982,6 +997,13 @@ def _publish_classes(client, cfg, metrics_dir, st, now, version, accept=None, te
             # stage 4: what a tenant owner may ask -- only the tenants the
             # operator opened, so the hub learns no other label
             alive["command_tenants"] = {k: list(v) for k, v in tenants.items()}
+            # V37: the instance names of exactly those tenants, so the
+            # owner picks one instead of typing it (names leave the node
+            # on every disclosure level anyway)
+            if instances:
+                alive["command_instances"] = {
+                    k: [str(n) for n in (instances.get(k) or [])][:200]
+                    for k in tenants if tenants.get(k) and k in instances}
     client.publish(class_topic(cfg, "alive"),
                    json.dumps(alive, separators=(",", ":")).encode("utf-8"))
     st["alive_seq"] = seq
@@ -1058,7 +1080,8 @@ def run(metrics_dir, cfg_dir, now=None, client_factory=Client, version="", audit
         st["class_sent_total"] = int(st.get("class_sent_total", 0)) + \
             _publish_classes(client, cfg, metrics_dir, st, now, version,
                              have["accept"] if have else None,
-                             have.get("tenants") if have else None)
+                             have.get("tenants") if have else None,
+                             _tenant_instances(actions, have))
         for e in metrics.queue_pending(metrics_dir):
             if not sends(cfg, "metrics"):
                 done = e["q"]           # not offered: taken off the queue unsent

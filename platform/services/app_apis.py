@@ -73,7 +73,7 @@ def declaration_errors(m):
         if not isinstance(a, dict):
             errs.append(f"{where} ist ein Objekt.")
             continue
-        extra = set(a) - {"name", "title", "path", "openapi", "writes"}
+        extra = set(a) - {"name", "title", "path", "openapi", "writes", "when"}
         if extra:
             errs.append(f"{where}: unbekannte Felder {', '.join(sorted(extra))}.")
         name = a.get("name")
@@ -108,16 +108,36 @@ def declaration_errors(m):
             errs.append(f"{where}.openapi: eine .json-Datei im Paket, relativ, ohne '..'.")
         if "writes" in a and not isinstance(a.get("writes"), bool):
             errs.append(f"{where}.writes ist true oder false.")
+        w = a.get("when")
+        if w is not None and not (isinstance(w, dict) and w and all(
+                isinstance(k, str) and isinstance(v, (str, list)) for k, v in w.items())):
+            errs.append(f"{where}.when: Konfigurationsschlüssel -> Wert oder Liste von Werten.")
     return errs
 
 
-def apis_of(m):
-    """The normalised declaration for the instance record ([] without one)."""
+def applies(a, env):
+    """V5 (15.12.): an API with `when: {KEY: value|[values]}` exists only
+    where the instance's configuration matches -- the webbau output API
+    only on an instance in mode `outlet`. A key missing from `env` counts
+    as the manifest's default, which the caller has already filled in."""
+    for k, want in (a.get("when") or {}).items():
+        have = str((env or {}).get(k, ""))
+        if have not in ([str(x) for x in want] if isinstance(want, list) else [str(want)]):
+            return False
+    return True
+
+
+def apis_of(m, env=None):
+    """The normalised declaration for the instance record ([] without one);
+    with `env`, only the APIs whose `when` the configuration meets."""
     if declaration_errors(m) or not m.get("apis"):
         return []
+    defaults = {c.get("key"): str(c.get("default", "")) for c in m.get("config") or []
+                if isinstance(c, dict) and c.get("key")}
+    env = {**defaults, **(env or {})}
     return [{"name": a["name"], "title": a["title"].strip(), "path": a["path"],
              "openapi": a.get("openapi") or "", "writes": bool(a.get("writes"))}
-            for a in m["apis"]]
+            for a in m["apis"] if applies(a, env)]
 
 
 def openapi_error(raw):
