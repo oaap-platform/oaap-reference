@@ -15349,7 +15349,7 @@ def domain_dns_check(name, ext, resolve=_resolve_addrs):
     return True, f"{name} and *.{name} resolve to {', '.join(sorted(apex & want))}, as {ext} does"
 
 
-def _front_apply(tenants, tid, label, change, detail):
+def _front_apply(tenants, tid, label, change, detail, who="root", role="root"):
     """Save, write the gateway, and take it back when the gateway refuses."""
     before = json.loads(json.dumps(tenants[tid]))
     change(tenants[tid])
@@ -15363,7 +15363,7 @@ def _front_apply(tenants, tid, label, change, detail):
         refresh_generated_sites()
         reload_gateway()
         die("the gateway refused the new sites (above); nothing changed for anybody")
-    audit_tenant("tenant.front", tid, label, detail=detail)
+    audit_tenant("tenant.front", tid, label, who=who, role=role, detail=detail)
 
 
 def _tenant_front_cli(args, tenants):
@@ -15394,7 +15394,8 @@ def _tenant_front_cli(args, tenants):
     if what == "off":
         if not cur:
             die(f"tenant '{label}' has no front")
-        _front_apply(tenants, tid, label, lambda x: x.pop("front", None), f"off (was {cur})")
+        _front_apply(tenants, tid, label, lambda x: x.pop("front", None), f"off (was {cur})",
+                     who=getattr(args, "who", "root"), role=getattr(args, "role", "root"))
         print(f"{base} shows the place of '{label}' again. "
               f"{place.portal_name(t)}.{base} keeps answering with it as well.")
         return
@@ -15407,7 +15408,8 @@ def _tenant_front_cli(args, tenants):
     if cur == key:
         print(f"{base} already shows '{key}'.")
         return
-    _front_apply(tenants, tid, label, lambda x: x.update(front=key), f"set {key}")
+    _front_apply(tenants, tid, label, lambda x: x.update(front=key), f"set {key}",
+                 who=getattr(args, "who", "root"), role=getattr(args, "role", "root"))
     pn = place.portal_name(t)
     print(f"{base} now shows instance '{key}'.")
     print(f"The place (portal, login) is at {pn}.{base}; mails, tiles and the health page name that.")
@@ -15461,7 +15463,8 @@ def _tenant_portal_name_cli(args, tenants):
             x.pop("portal_name", None)
         else:
             x["portal_name"] = new
-    _front_apply(tenants, tid, label, change, f"portal-name {cur} -> {new}")
+    _front_apply(tenants, tid, label, change, f"portal-name {cur} -> {new}",
+                 who=getattr(args, "who", "root"), role=getattr(args, "role", "root"))
     print(f"The place of '{label}' answers at {new}.{label}.{ext}; {cur}.{label}.{ext} until {until[:10]}.")
     print("The name is not a secret: its certificate is listed publicly. The login protects the portal.")
 
@@ -49239,6 +49242,60 @@ def cmd_process_deploys(_args):
             else:
                 ok, msg = _run_captured(_tenant_domain_cli,
                                         argparse.Namespace(name=name, target=what), load_tenants())
+        elif action == "tenant-front":
+            # RFC-0115 §18 stage 2 (D17): the tenant's front and its portal
+            # name from the portal -- the tenant_admin for their OWN tenant,
+            # the server_admin for any. Whose tenant is decided here from the
+            # actor's record (place.front_target), not taken from the
+            # request: the spool is data, not trust. Run through the CLI's
+            # own functions, so both doors say and refuse the same.
+            tid_f, refusal = place.front_target(act_role, act_tenant,
+                                                str(req.get("tenant") or "").strip(),
+                                                ensure_default_tenant())
+            audit_tenant_id = tid_f or act_tenant or None
+            t_f = load_tenants().get(tid_f or "") or {}
+            name = t_f.get("label", "") or name
+            op = str(req.get("op") or "")
+            what = str(req.get("what") or "").strip().lower()[:80]
+            if refusal:
+                msg = refusal
+            elif not t_f:
+                msg = "no such tenant on this node"
+            elif op not in ("front", "portal-name") or not what:
+                msg = "what to set -- an instance, off, or a portal name?"
+            else:
+                before_front = place.tenant_front(t_f)
+                fn = _tenant_front_cli if op == "front" else _tenant_portal_name_cli
+                ok, msg = _run_captured(fn, argparse.Namespace(
+                    name=t_f["label"], target=what, grace_days=30,
+                    who=actor or "portal", role=act_role or "-"), load_tenants())
+                if ok and op == "front":
+                    # The app learns its first name (OAAP_INSTANCE_NAMES) at
+                    # its start: the portal has no shell to say `sudo oaap
+                    # app restart` to, so the restart happens here -- the
+                    # new front and the one it replaced.
+                    after_front = place.tenant_front(load_tenants().get(tid_f) or {})
+                    lines = [ln for ln in msg.splitlines()
+                             if "sudo oaap app restart" not in ln
+                             and "at its next start" not in ln]
+                    reg_f = load_registry()["instances"]
+                    for k in dict.fromkeys(x for x in (before_front, after_front) if x):
+                        if k not in reg_f:
+                            continue
+                        try:
+                            restart_instance(k, reg_f[k], own_rid=rid,
+                                             who=actor or "portal", role=act_role or "-")
+                            lines.append(f"'{k}' restarted: it knows its names now.")
+                        except (DiagnoseRefused, subprocess.CalledProcessError) as e:
+                            lines.append(f"'{k}' not restarted ({str(e).strip()[:200]}); "
+                                         "restart it from its page to give it its names.")
+                    msg = "\n".join(lines)
+            if not ok:
+                # successes are logged by _front_apply (also the CLI's);
+                # the refusal is written here, as for a face
+                audit_tenant("tenant.front", audit_tenant_id or ensure_default_tenant(),
+                             name, "denied", who=actor or "portal",
+                             role=act_role or "-", detail=msg[:300])
         elif action == "tenant-policy":
             # oaap.core.tenant 2.8 (Jörg 2026-11-23): what a first login
             # becomes, from the portal -- server_admin's alone, judged

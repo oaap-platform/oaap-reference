@@ -337,6 +337,155 @@ TT[vid].pop("domain")
 m.save_tenants(TT)
 
 # ---------------------------------------------------------------------------
+print("\nStufe 2: aus dem Portal (D17)")
+
+ok("front_target: der Mandantenverwalter für den eigenen Mandanten",
+   place.front_target("tenant_admin", "V", "", "D") == ("V", ""))
+ok("front_target: den eigenen zu nennen ist kein Fremdnennen",
+   place.front_target("tenant_admin", "V", "V", "D") == ("V", ""))
+ok("KÖDER: front_target: ein tenant_admin nennt einen fremden Mandanten",
+   place.front_target("tenant_admin", "V", "C", "D")[0] == "")
+ok("KÖDER: front_target: ohne Verwalterrolle nichts", place.front_target("", "V", "", "D")[0] == "")
+ok("KÖDER: front_target: nicht der Standard-Mandant, auch nicht für den server_admin",
+   place.front_target("server_admin", "D", "", "D")[0] == ""
+   and place.front_target("server_admin", "D", "D", "D")[0] == "")
+ok("front_target: der server_admin für jeden anderen",
+   place.front_target("server_admin", "D", "C", "D") == ("C", ""))
+
+users_dir = os.path.join(DATA, "data", "identity")
+os.makedirs(users_dir, exist_ok=True)
+with open(os.path.join(users_dir, "users.json"), "w", encoding="utf-8") as f:
+    json.dump([{"username": "root", "roles": ["server_admin"], "tenant": "", "groups": [], "active": True},
+               {"username": "vera", "roles": ["tenant_admin"], "tenant": vid, "groups": [], "active": True},
+               {"username": "ulla", "roles": ["user"], "tenant": vid, "groups": [], "active": True}], f)
+QUEUE = os.path.join(m.SPOOL_DIR, "queue")
+_rid = [0]
+RESTARTED = []
+m.restart_instance = lambda name, inst, **k: RESTARTED.append((name, k.get("who"))) or "restarted"
+
+
+def spool(by, **req):
+    _rid[0] += 1
+    rid = f"f{_rid[0]}"
+    os.makedirs(QUEUE, exist_ok=True)
+    with open(os.path.join(QUEUE, f"{rid}.json"), "w", encoding="utf-8") as f:
+        json.dump({"id": rid, "instance": "", "by": by, **req}, f)
+    with contextlib.redirect_stdout(_io.StringIO()), contextlib.redirect_stderr(_io.StringIO()):
+        m.cmd_process_deploys(None)
+    with open(os.path.join(m.SPOOL_DIR, "results", f"{rid}.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+TT = m.load_tenants()
+for k in ("front", "portal_name", "former_portal_names"):
+    TT[vid].pop(k, None)
+m.save_tenants(TT)
+reg = m.load_registry()
+for k in ("vuebung-www", "vuebung-sess"):
+    reg["instances"][k].pop("rehearsal", None)
+    reg["instances"][k]["front"] = {"session": k.endswith("sess")}
+    reg["instances"][k]["tenant"] = vid
+m.save_registry(reg)
+m.write_external_caddy()
+r = spool("vera", action="tenant-front", op="front", what="www")
+ok("Warteschlange: der Mandantenverwalter setzt die Hauptadresse seines Mandanten",
+   r.get("ok") and place.tenant_front(m.load_tenants()[vid]) == "vuebung-www", r)
+ok("... die App wird neu gestartet, im Namen des Verwalters (kein sudo-Satz)",
+   ("vuebung-www", "vera") in RESTARTED and "sudo oaap" not in r.get("message", ""), (RESTARTED, r))
+log = [e for e in m.read_tenant_log(vid) if e["action"] == "tenant.front"]
+ok("... und das Mandantenlog nennt ihn", log and log[-1].get("who") == "vera"
+   and log[-1].get("result") == "ok", log[-1:])
+RESTARTED.clear()
+r = spool("vera", action="tenant-front", op="front", what="sess")
+ok("ein Wechsel startet die neue und die alte Hauptadresse neu",
+   r.get("ok") and {k for k, _w in RESTARTED} == {"vuebung-www", "vuebung-sess"}, (RESTARTED, r))
+r = spool("vera", action="tenant-front", op="front", what="chat")
+ok("KÖDER: eine App ohne front: abgelehnt, mit dem Satz der CLI",
+   not r.get("ok") and "does not offer" in r.get("message", "")
+   and place.tenant_front(m.load_tenants()[vid]) == "vuebung-sess", r)
+log = [e for e in m.read_tenant_log(vid) if e["action"] == "tenant.front"]
+ok("... und die Ablehnung steht im Mandantenlog", log and log[-1].get("result") == "denied", log[-1:])
+r = spool("vera", action="tenant-front", op="front", what="cls-www")
+ok("KÖDER: die App eines fremden Mandanten über ihren Schlüssel: abgelehnt",
+   not r.get("ok") and place.tenant_front(m.load_tenants()[vid]) == "vuebung-sess", r)
+r = spool("vera", action="tenant-front", tenant=cid, op="front", what="www")
+ok("KÖDER: ein tenant_admin, der einen fremden Mandanten nennt: abgelehnt",
+   not r.get("ok") and not place.tenant_front(m.load_tenants()[cid]), r)
+r = spool("ulla", action="tenant-front", op="front", what="off")
+ok("KÖDER: ein Benutzer ohne Verwalterrolle: abgelehnt",
+   not r.get("ok") and place.tenant_front(m.load_tenants()[vid]) == "vuebung-sess", r)
+r = spool("root", action="tenant-front", tenant=default_id, op="front", what="www")
+ok("KÖDER: der Standard-Mandant bekommt keine Hauptadresse, auch nicht vom server_admin",
+   not r.get("ok") and not place.tenant_front(m.load_tenants()[default_id]), r)
+r = spool("vera", action="tenant-front", op="portal-name", what="partner")
+ok("Warteschlange: Portalname setzen, der alte antwortet weiter",
+   r.get("ok") and place.portal_name(m.load_tenants()[vid]) == "partner"
+   and "portal" in place.portal_names(m.load_tenants()[vid], NOW)
+   and site(caddy(), f"https://partner.vuebung.{HOST}") != "", r)
+r = spool("vera", action="tenant-front", op="portal-name", what="chat")
+ok("KÖDER: ein Portalname, den eine App trägt: abgelehnt",
+   not r.get("ok") and place.portal_name(m.load_tenants()[vid]) == "partner", r)
+RESTARTED.clear()
+r = spool("root", action="tenant-front", tenant=vid, op="front", what="off")
+ok("der server_admin nimmt sie für den Mandanten zurück; die alte App startet neu",
+   r.get("ok") and not place.tenant_front(m.load_tenants()[vid])
+   and [k for k, _w in RESTARTED] == ["vuebung-sess"], (RESTARTED, r))
+
+# die Seite im Portal
+import app as p                                                # noqa: E402
+
+TT = m.load_tenants()
+p.load_tenants = lambda: TT
+p.load_instances = lambda: m.load_registry()["instances"]
+p.external_host = lambda: HOST
+p.default_tenant_id = lambda: default_id
+p.resolve_tenant = lambda ref: (ref or default_id) if (ref or default_id) in TT else None
+p.multi_tenant = lambda: True
+p.caller_record = lambda: {"tenant": vid}
+p.setup_done = lambda: True
+p.identity_users = lambda: []
+p.caller_groups = lambda: set()
+p.require_user_admin = lambda: None
+p.app.config["TESTING"] = True
+pc = p.app.test_client()
+HDR = {"Host": HOST, "X-OAAP-Roles": "tenant_admin", "X-OAAP-User": "vera"}
+p.caller_scope = lambda: ("tenant_admin", vid)
+body = pc.get("/tenant/addresses", headers=HDR).get_data(as_text=True)
+ok("Portal: Mandant → Adressen zeigt Mandantenadresse, Portalname und die Apps, die sich anbieten",
+   f"vuebung.{HOST}" in body and "partner" in body and "Als Hauptadresse setzen" in body
+   and "(www)" in body and "(sess)" in body, body[-900:])
+ok("KÖDER: Portal: eine App ohne front steht nicht in der Auswahl", "(chat)" not in body)
+ok("KÖDER: Portal: die App eines fremden Mandanten steht nicht in der Auswahl", "cls-www" not in body)
+r = pc.get("/tenant/addresses?tenant=cls", headers=HDR)
+ok("KÖDER: Portal: ein tenant_admin kommt nicht auf die Seite eines fremden Mandanten",
+   r.status_code == 303, r.status_code)
+p.caller_scope = lambda: ("server_admin", default_id)
+r = pc.get("/tenant/addresses?tenant=default", headers={**HDR, "X-OAAP-Roles": "server_admin"})
+ok("KÖDER: Portal: der Standard-Mandant hat keine Seite Adressen", r.status_code == 303, r.status_code)
+body = pc.get("/tenant/addresses?tenant=cls", headers={**HDR, "X-OAAP-Roles": "server_admin"}).get_data(as_text=True)
+ok("Portal: der server_admin öffnet die Seite eines anderen Mandanten", "Adressen: cls" in body, body[:300])
+p.caller_scope = lambda: ("tenant_admin", vid)
+QUEUED = []
+p._queue_with_id = lambda rid, inst, payload, wait: QUEUED.append(payload) or {"ok": True, "message": "done"}
+p._same_origin = lambda: True
+r = pc.post("/tenant/addresses", data={"op": "front", "what": "www"}, headers=HDR)
+ok("Portal: Setzen geht als tenant-front in die Warteschlange, ohne Mandant (der Knoten nimmt den eigenen)",
+   r.status_code == 303 and QUEUED[-1:] == [{"action": "tenant-front", "op": "front", "what": "www"}], QUEUED[-1:])
+r = pc.post("/tenant/addresses", data={"op": "rm -rf", "what": "x"}, headers=HDR)
+ok("KÖDER: Portal: eine unbekannte Operation geht nicht in die Warteschlange",
+   r.status_code == 303 and len(QUEUED) == 1, QUEUED)
+TT[vid]["front"] = "vuebung-www"
+mine = {k: i for k, i in m.load_registry()["instances"].items() if i.get("tenant") == vid}
+with p.app.test_request_context("/"):
+    ff = p._tenant_front_facts(vid, mine)
+ok("Gesundheit: die Hauptadresse steht mit Adresse und App",
+   ff.get("address") == f"vuebung.{HOST}" and ff.get("key") == "www" and not ff.get("problem"), ff)
+with p.app.test_request_context("/"):
+    ff = p._tenant_front_facts(vid, {})
+ok("KÖDER: Gesundheit: eine Hauptadresse, deren App fehlt, heißt nicht gezeigt", ff.get("problem"), ff)
+TT[vid].pop("front")
+
+# ---------------------------------------------------------------------------
 print("\nDer Anmeldedienst (F4, F5)")
 
 os.environ.setdefault("SESSION_SECRET", "test-session-secret")

@@ -418,6 +418,26 @@ def theme_refusal(title, primary, accent):
             or color_refusal(accent))
 
 
+def front_target(role, own_tenant, wanted="", default_tid=""):
+    """Whose front and portal name this caller may set: (tenant_id, refusal).
+
+    RFC-0115 §18 D17: the tenant's administrator for their own tenant, the
+    node's operator for any -- never the default tenant, whose address is
+    the node's own name. The same rule as a face (`face_target`), asked in
+    the portal for the page and on the host for the act."""
+    if role not in ("server_admin", "tenant_admin"):
+        return "", ("a tenant's front and portal name are set by tenant_admin "
+                    "or server_admin (RFC-0115 §18 D17)")
+    if wanted and role != "server_admin" and wanted != own_tenant:
+        return "", "a tenant administers only its own place"
+    tid = wanted if (role == "server_admin" and wanted) else (own_tenant or "")
+    if not tid:
+        return "", "no tenant to change"
+    if default_tid and tid == default_tid:
+        return "", "the default tenant's address is this node's own name -- it has no front"
+    return tid, ""
+
+
 def face_target(role, own_tenant, wanted=""):
     """Whose place this caller may dress: (tenant_id, refusal).
 

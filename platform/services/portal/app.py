@@ -1370,6 +1370,11 @@ TENANT_HEALTH_BODY = """
   <div><span class="k">Neustarts</span><span class="v">{{ sum.restarts }}{% if sum.oom %}
     <span class="badge todo">{{ sum.oom }} × Speicher voll</span>{% endif %}</span></div>
   {% if place_url %}<div><span class="k">Adresse</span><span class="v"><a href="{{ place_url }}/">{{ place_url[8:] }}</a></span></div>{% endif %}
+  {% if front %}<div><span class="k">Hauptadresse</span><span class="v">
+    <span class="dot {{ 'warn' if front.problem else 'ok' }}"></span><a href="https://{{ front.address }}/">{{ front.address }}</a>
+    zeigt <code>{{ front.key }}</code>{% if front.problem %} <span class="badge todo">nicht gezeigt</span>
+    <span class="muted">{{ front.problem }}</span>{% endif %}
+    · <a href="/tenant/addresses">Adressen</a></span></div>{% endif %}
   {% if dom %}<div><span class="k">Eigene Domain</span><span class="v">
     <span class="dot {{ 'ok' if dom.state == 'active' else 'warn' }}"></span>{{ dom.name }} · {{ dom.word }}
     {% if dom.checked %}<span class="muted">(geprüft {{ dom.checked }} UTC{% if dom.state != 'active' and dom.said %}: {{ dom.said }}{% endif %})</span>{% endif %}</span></div>{% endif %}
@@ -2597,9 +2602,12 @@ TENANT_BODY = """
   {% if host %}
   <p class="muted">Apps dieses Mandanten sind erreichbar unter
      <code>&lt;instanz&gt;.{{ me.label }}.{{ host }}</code>, dieser Mandant
-     selbst unter <code>{{ me.label }}.{{ host }}</code>.</p>
+     selbst unter <code>{{ me.place_host or (me.label ~ "." ~ host) }}</code>{% if me.front %}
+     (die Mandantenadresse <code>{{ me.label }}.{{ host }}</code> zeigt die App
+     <code>{{ me.front }}</code>){% endif %}.</p>
   {% endif %}
   <p><a class="btn" href="/tenant/face">Das Gesicht aendern</a>
+     <a class="btn" href="/tenant/addresses">Adressen</a>
      <a class="btn" href="/tenant/egress">Abfluss: jeder Weg hinaus</a>
      <a class="btn" href="/tenant/backup">Sicherung</a>
      <a class="btn" href="/tenant/shortlinks">Kurzlinks</a>
@@ -2710,6 +2718,7 @@ TENANT_BODY = """
           <a class="rowaction" href="/tenant/org?tenant={{ t.label }}">Organisation</a>
           {% if not t.is_default %}<a class="rowaction"
           href="/tenant/backup?tenant={{ t.label }}">Sicherung</a>
+          <a class="rowaction" href="/tenant/addresses?tenant={{ t.label }}">Adressen</a>
           <a class="rowaction" href="/tenant/domain?tenant={{ t.label }}">Domain</a>
           {% if t.idp.issuer %}<a class="rowaction"
           href="/tenant/first-login?tenant={{ t.label }}">Erster Login</a>{% endif %}{% endif %}</td></tr>
@@ -8801,7 +8810,11 @@ def tenant_page():
     me = {"label": t.get("label", "?"), "name": t.get("name") or t.get("label", "?"),
           "created": t.get("created", "?"), "users": n_users,
           "instances": n_inst, "idp": _idp_view(t),
-          "rights_url": _rights_app_url(mine)}
+          "rights_url": _rights_app_url(mine),
+          # RFC-0115 §18: where the place is printed, and what the address shows
+          "place_host": place.canonical_place_host(mine, tenants, external_host(),
+                                                   default_tenant_id()) if external_host() else "",
+          "front": place.tenant_front(t)}
     # The tenant is taken from the caller's own record, so the log they
     # get is theirs by construction — there is no parameter to tamper
     # with and therefore no other tenant's log to ask for.
@@ -9136,6 +9149,158 @@ def tenant_domain_post():
         what = (request.form.get("what") or "").strip().lower()[:200]
         payload = {"action": "tenant-domain", "tenant": tid, "what": what}
         res = _queue_with_id(_uuid.uuid4().hex, "", payload, TENANT_DOMAIN_WAIT)
+    if res is None:
+        return redirect(back + "err=1&msg=" + quote(
+            "Der Knoten hat noch nicht geantwortet — bitte gleich neu laden."), code=303)
+    return redirect(back + ("" if res.get("ok") else "err=1&") + "msg="
+                    + quote(str(res.get("message") or "")[:1500]), code=303)
+
+
+TENANT_ADDRESSES_BODY = """
+<div class="pagehead"><h1>Adressen: {{ v.label }}</h1></div>
+{% if msg %}<div class="card"><p class="{{ 'ok' if msg_ok else 'err' }}" style="margin:0;white-space:pre-line">{{ msg }}</p></div>{% endif %}
+<div class="card">
+  <h2>Hauptadresse</h2>
+  {% if v.front %}
+  <p><code>{{ v.address }}</code> zeigt die App <strong>{{ v.front_name }}</strong>
+     (<code>{{ v.front }}</code>) — Besucher sehen dort die Webseite, keinen Instanznamen.</p>
+  {% if v.front_problem %}<p class="err">Im Moment nicht gezeigt: {{ v.front_problem }}
+     Bis das behoben ist, zeigt die Adresse wieder das Portal.</p>{% endif %}
+  {% else %}
+  <p><code>{{ v.address }}</code> zeigt heute das Portal dieses Mandanten.</p>
+  {% endif %}
+  <p>Das Portal und die Anmeldung sind immer auch unter
+     <code>{{ v.portal_host }}</code> erreichbar{% if v.front %} — solange die
+     Hauptadresse gesetzt ist, ist das die Adresse des Portals: Mails, Kacheln und
+     die Anmeldeliste nennen sie{% endif %}.</p>
+  {% if v.candidates %}
+  <form method="post" action="/tenant/addresses{{ v.q }}">
+    <input type="hidden" name="op" value="front">
+    <label>Diese App an der Mandantenadresse zeigen
+      <select name="what">
+        {% for c in v.candidates %}<option value="{{ c.key }}"{% if c.key == v.front %} selected{% endif %}>{{ c.name }} ({{ c.local }})</option>{% endfor %}
+      </select></label>
+    <button class="btn">Als Hauptadresse setzen</button>
+  </form>
+  {% else %}
+  <p class="muted">Keine App dieses Mandanten bietet sich als Hauptadresse an.
+     Das tut eine App, deren Paket es erlaubt — der Webbaukasten zum Beispiel
+     als einfache Webseite oder als Ausgabe, nie als Redaktion.</p>
+  {% endif %}
+  {% if v.front %}
+  <form method="post" action="/tenant/addresses{{ v.q }}" style="margin-top:.6rem">
+    <input type="hidden" name="op" value="front"><input type="hidden" name="what" value="off">
+    <button class="btn">Hauptadresse aufheben — wieder das Portal zeigen</button>
+  </form>
+  {% endif %}
+  <p class="muted">Die App wird dabei neu gestartet, damit sie ihre neue Adresse kennt.
+     Alte Links auf Portalseiten unter <code>{{ v.address }}</code> (etwa
+     <code>/instances/…</code>) führen danach zur Webseite. Schnittstellen (Tore) und
+     die Kopplung bleiben unter der Mandantenadresse erreichbar. Die Webseite bekommt
+     kein Anmelde-Cookie des Portals.</p>
+</div>
+<div class="card">
+  <h2>Name des Portals</h2>
+  <p>Heute: <code>{{ v.portal_name }}</code>{% for f in v.former %}{% if loop.first %} · früher{% endif %}
+     <code>{{ f.name }}</code> (antwortet noch bis {{ f.until }}){% endfor %}</p>
+  <form method="post" action="/tenant/addresses{{ v.q }}">
+    <input type="hidden" name="op" value="portal-name">
+    <label>Neuer Name <input name="what" value="{{ v.portal_name }}" maxlength="63"
+      pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" style="width:12rem"></label>
+    <button class="btn">Umbenennen</button>
+  </form>
+  <p class="muted">Kleinbuchstaben, Ziffern und Bindestrich, etwa <code>partner</code>.
+     Der alte Name antwortet 30 Tage weiter. Der Name ist <strong>kein Geheimnis</strong>:
+     jedes Zertifikat wird öffentlich verzeichnet — geschützt wird das Portal durch die
+     Anmeldung, nicht durch einen schwer zu ratenden Namen.</p>
+</div>
+<p><a href="/tenant">Zurück zum Mandanten</a></p>
+"""
+TENANT_ADDRESSES_WAIT = 90   # a gateway reload plus up to two app restarts
+
+
+def _addresses_target():
+    """(tid, tenant, None) or (None, None, refusal page) -- place.front_target,
+    the same rule the host asks again (RFC-0115 §18 D17)."""
+    role, mine = caller_scope()
+    want = (request.values.get("tenant") or "").strip().lower()
+    tid, refusal = place.front_target(role, mine, tenant_id_by_label(want) if want else "",
+                                      default_tenant_id())
+    t = load_tenants().get(tid or "")
+    if refusal or not t:
+        return None, None, redirect("/tenant?err=1&msg=" + quote(
+            "Adressen setzt der Mandant für seinen eigenen Ort; der Standard-Mandant "
+            "ist der Knoten selbst."), code=303)
+    return tid, t, None
+
+
+def _addresses_view(tid, t):
+    host = external_host()
+    tenants = load_tenants()
+    dom = place.tenant_domain(t) if place.domain_canonical(t) else ""
+    address = dom or f"{t.get('label', '')}.{host}"
+    front = place.tenant_front(t)
+    insts = {k: i for k, i in load_instances().items()
+             if (resolve_tenant(i.get("tenant")) or "") == tid}
+    cands = [{"key": k, "name": i.get("app_name") or k, "local": i.get("name") or k}
+             for k, i in sorted(insts.items())
+             if i.get("front") and not i.get("rehearsal")]
+    problem = ""
+    if front:
+        fi = insts.get(front)
+        if not fi:
+            problem = "die App gibt es in diesem Mandanten nicht mehr."
+        elif not fi.get("front"):
+            problem = "die App bietet sich in ihrer jetzigen Fassung oder Einstellung nicht mehr an."
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    former = [{"name": f.get("name"), "until": str(f.get("until", ""))[:10]}
+              for f in (t.get("former_portal_names") or [])
+              if f.get("name") and str(f.get("until", "")) > now]
+    return {"label": t.get("label", "?"), "address": address, "front": front,
+            "front_name": (insts.get(front) or {}).get("app_name") or front,
+            "front_problem": problem, "candidates": cands,
+            "portal_name": place.portal_name(t), "former": former,
+            "portal_host": f"{place.portal_name(t)}.{address}",
+            "q": f"?tenant={quote(t.get('label', ''))}" if request.values.get("tenant") else ""}
+
+
+@app.get("/tenant/addresses")
+def tenant_addresses_page():
+    """RFC-0115 §18 stage 2: what the tenant's address shows, and the portal's
+    name -- the tenant_admin for their own tenant, the server_admin for any
+    (D17). The host judges every request again (the spool is data, not trust)."""
+    denied = require_user_admin()
+    if denied:
+        return denied
+    tid, t, refusal = _addresses_target()
+    if refusal:
+        return refusal
+    return page(TENANT_ADDRESSES_BODY, "Adressen", "tenant", v=_addresses_view(tid, t),
+                msg=request.args.get("msg"), msg_ok=request.args.get("err") is None)
+
+
+@app.post("/tenant/addresses")
+def tenant_addresses_post():
+    denied = require_user_admin()
+    if denied:
+        return denied
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    tid, t, refusal = _addresses_target()
+    if refusal:
+        return refusal
+    named = bool(request.values.get("tenant"))
+    back = "/tenant/addresses" + (f"?tenant={quote(t.get('label', ''))}&" if named else "?")
+    op = request.form.get("op") or ""
+    what = (request.form.get("what") or "").strip().lower()[:80]
+    if op not in ("front", "portal-name") or not what:
+        return redirect(back + "err=1&msg=" + quote("Was soll gesetzt werden?"), code=303)
+    payload = {"action": "tenant-front", "op": op, "what": what}
+    if named:
+        # only a tenant the caller NAMED travels (a server_admin); otherwise
+        # the host takes the caller's own (I-32, as for a face)
+        payload["tenant"] = tid
+    res = _queue_with_id(_uuid.uuid4().hex, "", payload, TENANT_ADDRESSES_WAIT)
     if res is None:
         return redirect(back + "err=1&msg=" + quote(
             "Der Knoten hat noch nicht geantwortet — bitte gleich neu laden."), code=303)
@@ -10325,9 +10490,26 @@ def tenant_health(tid):
                 bk=_tenant_backup_facts(tid), dom=_tenant_domain_facts(tid),
                 dom_ask=_tenant_domain_ask(tid),
                 place_url=_place_url(tenant_label(tid)),
+                front=_tenant_front_facts(tid, insts),
                 traffic_at=(datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%d %H:%M")
                             if isinstance(at, (int, float)) else ""),
                 node_url=_node_health_url())
+
+
+def _tenant_front_facts(tid, insts):
+    """RFC-0115 §18: what the tenant's address shows, for the health page --
+    {} without a front."""
+    t = load_tenants().get(tid) or {}
+    key = place.tenant_front(t)
+    host = external_host()
+    if not key or not host:
+        return {}
+    dom = place.tenant_domain(t) if place.domain_canonical(t) else ""
+    fi = insts.get(key)
+    problem = ("die App gibt es nicht mehr" if not fi else
+               "die App bietet sich nicht mehr an" if not fi.get("front") else "")
+    return {"key": (fi or {}).get("name") or key,
+            "address": dom or f"{t.get('label', '')}.{host}", "problem": problem}
 
 
 def _node_health_url():
