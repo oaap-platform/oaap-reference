@@ -7220,7 +7220,7 @@ def _read_file(path):
 # node already in the field, or every extension to the format becomes a
 # flag day for the whole fleet.
 MANIFEST_MAJOR = 0
-MANIFEST_MINOR = 32     # 0.32 adds apis[].when (an API only where the instance configuration matches, V5 15.12.); 0.31 adds services.<s>.calls (calls without a person through a destination app:<instance>, RFC-0146 §15, runtime 2.52); 0.30 adds 'apis' (an app's own API as an offering, RFC-0147 §11, runtime 2.51); 0.29 adds routes[].may_be_public (RFC-0146 §14, runtime 2.50); 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
+MANIFEST_MINOR = 33     # 0.33 adds front (the app may be its tenant's front, RFC-0115 §18); 0.32 adds apis[].when (an API only where the instance configuration matches, V5 15.12.); 0.31 adds services.<s>.calls (calls without a person through a destination app:<instance>, RFC-0146 §15, runtime 2.52); 0.30 adds 'apis' (an app's own API as an offering, RFC-0147 §11, runtime 2.51); 0.29 adds routes[].may_be_public (RFC-0146 §14, runtime 2.50); 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
                         # 0.3 adds data_model/contributes/consumes
                         # (RFC-0031 Schritt 2, oaap.data.model 0.1);
                         # 0.4 adds launchpad.group/embeddable
@@ -8032,7 +8032,21 @@ def instance_name_taken(reg, tenant, local, key=None):
     # RFC-0122 §5.2 rule 3: one namespace per tenant with guest stacks
     if stack_name_taken(tenant, local):
         return True
+    # RFC-0115 §18: the tenant's portal names (current and former) are the
+    # place's, `<portal name>.<label>.<node>` -- never an instance's
+    if portal_name_taken(tenant, local):
+        return True
     return label_taken_by_tenant(tenant, local)
+
+
+def portal_name_taken(tenant, local):
+    """True when `local` is a portal name of `tenant` (RFC-0115 §18, item 4).
+    Not for the default tenant: its place is the node's apex, it has none."""
+    tid = resolve_tenant(tenant)
+    if not tid or tid == default_tenant_id():
+        return False
+    t = load_tenants().get(tid)
+    return bool(t) and (local or "").strip().lower() in place.portal_names(t, _iso_now())
 
 
 def single_tenant():
@@ -14845,6 +14859,12 @@ def cmd_tenant(args):
     if args.action == "domains":
         return _tenant_domains_sweep(tenants)
 
+    if args.action == "front":
+        return _tenant_front_cli(args, tenants)
+
+    if args.action == "portal-name":
+        return _tenant_portal_name_cli(args, tenants)
+
     if args.action == "create":
         label = (args.name or "").strip().lower()
         _tenant_write_common(label, "create")
@@ -15327,6 +15347,123 @@ def domain_dns_check(name, ext, resolve=_resolve_addrs):
         return False, (f"{name} fits, but {probe} resolves to {', '.join(sorted(below)) or 'nothing'}: "
                        f"add the wildcard `*.{name}` for the same addresses")
     return True, f"{name} and *.{name} resolve to {', '.join(sorted(apex & want))}, as {ext} does"
+
+
+def _front_apply(tenants, tid, label, change, detail):
+    """Save, write the gateway, and take it back when the gateway refuses."""
+    before = json.loads(json.dumps(tenants[tid]))
+    change(tenants[tid])
+    save_tenants(tenants)
+    try:
+        refresh_generated_sites()
+        reload_gateway()
+    except SystemExit:
+        tenants[tid] = before
+        save_tenants(tenants)
+        refresh_generated_sites()
+        reload_gateway()
+        die("the gateway refused the new sites (above); nothing changed for anybody")
+    audit_tenant("tenant.front", tid, label, detail=detail)
+
+
+def _tenant_front_cli(args, tenants):
+    """`oaap tenant front <label> [<instance>|off]` (RFC-0115 §18).
+
+    The tenant's address shows the instance; its place moves to
+    `<portal name>.<address>`. Served, not redirected (D13)."""
+    label = (args.name or "").strip().lower()
+    tid, _t = tenant_by_label(label, include_former=False)
+    if not tid:
+        die(f"no tenant with the current label '{label}'")
+    t = tenants[tid]
+    ext = load_external()
+    what = (args.target or "").strip()
+    cur = place.tenant_front(t)
+    reg = load_registry()
+    base = place.tenant_domain(t) if place.domain_canonical(t) else f"{label}.{ext}"
+    if not what:
+        if not cur:
+            print(f"Tenant '{label}' has no front: {base} shows its place.")
+            print(f"  sudo oaap tenant front {label} <instance>")
+        else:
+            bad = front_refusal(reg, tenants, tid, cur)
+            print(f"{base} shows instance '{cur}'; the place is at {place.portal_name(t)}.{base}.")
+            if bad:
+                print(f"Not served as front right now: {bad}. The place keeps {base} until that is fixed.")
+        return
+    if what == "off":
+        if not cur:
+            die(f"tenant '{label}' has no front")
+        _front_apply(tenants, tid, label, lambda x: x.pop("front", None), f"off (was {cur})")
+        print(f"{base} shows the place of '{label}' again. "
+              f"{place.portal_name(t)}.{base} keeps answering with it as well.")
+        return
+    # the name inside the tenant first (`www`), the registry key otherwise
+    k2, _i = find_instance(reg, tid, what)
+    key = k2 or what
+    bad = front_refusal(reg, tenants, tid, key)
+    if bad:
+        die(bad)
+    if cur == key:
+        print(f"{base} already shows '{key}'.")
+        return
+    _front_apply(tenants, tid, label, lambda x: x.update(front=key), f"set {key}")
+    pn = place.portal_name(t)
+    print(f"{base} now shows instance '{key}'.")
+    print(f"The place (portal, login) is at {pn}.{base}; mails, tiles and the health page name that.")
+    print(f"Links to portal pages under {base} from before (e.g. /instances/...) now reach the website.")
+    print(f"The app learns its new first name (OAAP_INSTANCE_NAMES) at its next start:")
+    print(f"  sudo oaap app restart {key}")
+    _host, edge = load_external_conf()
+    if place.tenant_domain(t) and edge:
+        print(f"Behind the edge {edge}: route {pn}.{place.tenant_domain(t)} here as well if the edge "
+              "does not cover the domain's names already.")
+
+
+def _tenant_portal_name_cli(args, tenants):
+    """`oaap tenant portal-name <label> [<name>]` (RFC-0115 §18, D14).
+
+    The first label of the place while the tenant has a front. The old name
+    keeps answering for the rename grace. Not a secret: every name gets a
+    certificate, and certificates are public (Certificate Transparency)."""
+    label = (args.name or "").strip().lower()
+    tid, _t = tenant_by_label(label, include_former=False)
+    if not tid:
+        die(f"no tenant with the current label '{label}'")
+    if tid == default_tenant_id():
+        die("the default tenant's place is this node's own name -- it has no portal name")
+    t = tenants[tid]
+    ext = load_external()
+    cur = place.portal_name(t)
+    new = (args.target or "").strip().lower()
+    if not new:
+        print(f"Portal name of '{label}': {cur} ({cur}.{label}.{ext})")
+        return
+    bad = place.portal_name_refusal(new, label)
+    if bad:
+        die(bad)
+    if new == cur:
+        print(f"'{label}' already uses '{new}'.")
+        return
+    reg = load_registry()
+    held = sorted(k for k, i in reg["instances"].items()
+                  if resolve_tenant(i.get("tenant")) == tid and instance_name(k, i) == new)
+    if held or stack_name_taken(tid, new):
+        die(f"an instance of '{label}' is called '{new}' -- the portal name would take its address")
+    until = (datetime.datetime.now(datetime.timezone.utc)
+             + datetime.timedelta(days=args.grace_days)).isoformat(timespec="seconds")
+
+    def change(x):
+        olds = [f for f in (x.get("former_portal_names") or [])
+                if f.get("name") != new and str(f.get("until", "")) > _iso_now()]
+        x["former_portal_names"] = olds + [{"name": cur, "until": until}]
+        if new == place.PORTAL_NAME_DEFAULT:
+            x.pop("portal_name", None)
+        else:
+            x["portal_name"] = new
+    _front_apply(tenants, tid, label, change, f"portal-name {cur} -> {new}")
+    print(f"The place of '{label}' answers at {new}.{label}.{ext}; {cur}.{label}.{ext} until {until[:10]}.")
+    print("The name is not a secret: its certificate is listed publicly. The login protects the portal.")
 
 
 def _tenant_domain_cli(args, tenants):
@@ -19006,6 +19143,11 @@ def validate_manifest(m):
         # Manifest 0.20 (RFC-0119): the app's assistant templates.
         if "assistant_templates" in m:
             err = app_templates.declaration_error(m)
+            if err:
+                errs.append(err)
+        # Manifest 0.33 (RFC-0115 §18): the app may be its tenant's front.
+        if "front" in m:
+            err = front_error(m)
             if err:
                 errs.append(err)
         # Manifest 0.19 (RFC-0116 stage 2): the source delivers foreign content.
@@ -27342,7 +27484,8 @@ def _cases_sites_behind():
 
 
 def site_body(routes, container, svc_port, groups=None, scope="", throttle=None,
-              edge="", services=None, tenant="", login_only=None, opened=None):
+              edge="", services=None, tenant="", login_only=None, opened=None,
+              no_cookie=False):
     """Shared handler block for one app instance (LAN and external sites).
 
     /auth/* is reserved on every entry point, not only the portal apex
@@ -27377,6 +27520,11 @@ def site_body(routes, container, svc_port, groups=None, scope="", throttle=None,
     (container, port); each route is proxied to the container of its
     declared `service`. None (single service) proxies every route to the
     given container:svc_port, exactly as before.
+
+    no_cookie: the app does not receive the browser's Cookie header (RFC-0115
+    §18, D18: a tenant's front without `front.session`). Removed only on the
+    way to the app -- /auth/* and forward_auth still see it, so a login and
+    a gated route work as everywhere.
 
     login_only: a rehearsal serves NO public route (spec 2.15.2) — every
     route asks identity, including one the manifest declares `public`.
@@ -27479,6 +27627,10 @@ def site_body(routes, container, svc_port, groups=None, scope="", throttle=None,
             if sleeping:
                 # RFC-0059: nobody is home; an honest 503, not a dead upstream
                 lines.append("\t\trespond 503")
+            elif no_cookie:
+                lines.append(f"\t\treverse_proxy {target_c}:{target_p} {{")
+                lines.append("\t\t\theader_up -Cookie")
+                lines.append("\t\t}")
             else:
                 lines.append(f"\t\treverse_proxy {target_c}:{target_p}")
             lines.append("\t}")
@@ -27526,7 +27678,8 @@ def site_body(routes, container, svc_port, groups=None, scope="", throttle=None,
         if sleeping:
             lines += _wake_proxy(scope, gated, "\t\t")
         else:
-            lines += _proxy(f"{target_c}:{target_p}", "\t\t")
+            lines += _proxy(f"{target_c}:{target_p}", "\t\t",
+                            ("header_up -Cookie",) if no_cookie else ())
         lines.append("\t}")
     if not any(r["path"] == "/" for r in routes):
         lines.append("\thandle {")
@@ -27979,8 +28132,32 @@ def write_external_caddy():
     # re-acquire the launchpad, both filters, the tenant boundary and
     # the session, and that is precisely how this codebase produces its
     # most expensive defects.
+    # RFC-0115 §18: a tenant with a front shows that instance on its address;
+    # its place answers on <portal name>.<...> -- always, front or not (D15).
+    _tenants = load_tenants()
+    fronts = {tid: k for tid in _tenants if (k := front_instance(reg, _tenants, tid))}
+    _instance_hosts = {h for k, i in reg["instances"].items()
+                       for h in instance_names(i) + instance_auto_hosts(k, i, ext_host=host)}
+    front_hosts = {}
     for fqdn, _tid in tenant_place_hosts(host):
+        if _tid in fronts:
+            front_hosts.setdefault(_tid, []).append(fqdn)
+            continue
         lines.append(f"# {fqdn} -> the place of tenant {_tid}")
+        lines.append(f"{scheme}://{fqdn} {{")
+        if edge:
+            lines += _edge_guard(edge)
+        lines += _LOG_BLOCK
+        lines += gate_site_lines(_tid)
+        lines += _portal_site_body()
+        lines.append("}")
+    for fqdn, _tid in tenant_portal_hosts(host):
+        if fqdn in _instance_hosts:
+            # an instance from before the rule holds the name: Caddy refuses
+            # two sites for one name, so the place does without it here
+            lines.append(f"# {fqdn} -> held by an instance; no portal site (RFC-0115 §18)")
+            continue
+        lines.append(f"# {fqdn} -> the place of tenant {_tid} under its portal name (RFC-0115 §18)")
         lines.append(f"{scheme}://{fqdn} {{")
         if edge:
             lines += _edge_guard(edge)
@@ -28006,6 +28183,15 @@ def write_external_caddy():
     for _tid, dom in domains:
         if dom in own_names:
             lines.append(f"# {dom} -> held as an instance's own name; no place site")
+            continue
+        if _tid in fronts:
+            # §18 item 8: the front takes the apex too, the place moves below it
+            front_hosts.setdefault(_tid, []).append(dom)
+            if edge:
+                lines.append(f"{scheme}://*.{dom} {{")
+                lines += _edge_guard(edge)
+                lines.append("\trespond 404")
+                lines.append("}")
             continue
         lines.append(f"# {dom} -> the own domain of tenant {_tid} (RFC-0115)")
         lines.append(f"{scheme}://{dom} {{")
@@ -28036,6 +28222,26 @@ def write_external_caddy():
             redirs += [f"http://{dom}", f"http://*.{dom}"]
         lines.append(", ".join(redirs) + " {")
         lines.append("\tredir https://{host}{uri} permanent")
+        lines.append("}")
+    # RFC-0115 §18: the front's site on the tenant's own address. The same
+    # body as the instance's other names (its routes, its login rules, its
+    # tenant), and without the session cookie unless the app asks (D18).
+    for _tid, fqdns in sorted(front_hosts.items()):
+        k = fronts[_tid]
+        inst = reg["instances"][k]
+        lines.append(f"# {', '.join(fqdns)} -> the front of tenant {_tid}: instance {k} (RFC-0115 §18)")
+        lines.append(", ".join(f"{scheme}://{h}" for h in fqdns) + " {")
+        if edge:
+            lines += _edge_guard(edge)
+        lines += _LOG_BLOCK
+        # the tenant's gates and coupling door stay on its address: an SM59
+        # destination or a partner's coupling made before the front keeps working
+        lines += gate_site_lines(_tid)
+        lines += site_body(inst["routes"], inst["container"], inst["svc_port"],
+                           (inst.get("visibility") or {}).get("groups"), k,
+                           throttle_plan(inst), edge, services=route_targets(inst),
+                           tenant=instance_tenant_ref(inst), login_only=is_rehearsal(inst),
+                           no_cookie=not (inst.get("front") or {}).get("session"))
         lines.append("}")
     skipped = []
     for name, inst in sorted(reg["instances"].items()):
@@ -28135,6 +28341,105 @@ def tenant_place_hosts(ext_host=None):
     return out
 
 
+def tenant_portal_hosts(ext_host=None):
+    """Every `<portal name>.<label>.<node>` and `<portal name>.<domain>` this
+    node answers at (RFC-0115 §18): the place of a tenant under its portal
+    name, for each current and former label, each current and former portal
+    name, and the active own domain. Always -- with or without a front (D15).
+    Not for the default tenant: its place is the apex and has no portal name.
+    Composed here and nowhere else, like `tenant_place_hosts`."""
+    ext = load_external() if ext_host is None else ext_host
+    if not ext:
+        return []
+    now = _iso_now()
+    out = []
+    dflt = default_tenant_id()
+    tenants = load_tenants()
+    for tid in sorted(tenants):
+        if tid == dflt:
+            continue
+        t = tenants[tid]
+        bases = [f"{p}.{ext}" for p in tenant_host_prefixes(tid) if p]
+        if place.tenant_domain(t):
+            bases.append(place.tenant_domain(t))
+        for pn in place.portal_names(t, now):
+            for b in bases:
+                out.append((f"{pn}.{b}", tid))
+    return out
+
+
+def front_wanted(m, env=None):
+    """Manifest 0.33 (RFC-0115 §18, D16): `front: true` or `front: {session:
+    bool, when: {KEY: value|[values]}}`. {} when the app does not offer to be
+    a tenant's front, or its configuration does not match `when` (the web
+    builder: a site, never its office). {"session": bool} otherwise."""
+    f = m.get("front")
+    if front_error(m) or not f:
+        return {}
+    if f is True:
+        return {"session": False}
+    defaults = {c.get("key"): str(c.get("default", "")) for c in m.get("config") or []
+                if isinstance(c, dict) and c.get("key")}
+    if not app_apis.applies(f, {**defaults, **(env or {})}):
+        return {}
+    return {"session": f.get("session") is True}
+
+
+def front_error(m):
+    """'' when `front:` is valid, else the sentence for the author."""
+    f = m.get("front")
+    if isinstance(f, bool):
+        return ""
+    if not isinstance(f, dict):
+        return "front: true, false or {session: bool, when: {KEY: value}} expected"
+    if set(f) - {"session", "when"}:
+        return "front: only 'session' and 'when' are known (RFC-0115 §18)"
+    if "session" in f and not isinstance(f["session"], bool):
+        return "front.session: true or false"
+    w = f.get("when")
+    if w is not None and not (isinstance(w, dict) and w and all(
+            isinstance(k, str) and isinstance(v, (str, list)) for k, v in w.items())):
+        return "front.when: configuration key -> value or list of values"
+    return ""
+
+
+def front_refusal(reg, tenants, tid, key):
+    """Why instance `key` may not be tenant `tid`'s front, or '' (RFC-0115 §18).
+    Asked when it is set AND every time the gateway is written: a front that
+    stopped qualifying (removed, moved, reinstalled without `front`) leaves the
+    address to the place again, never to nothing."""
+    t = (tenants or {}).get(tid) or {}
+    if tid == default_tenant_id():
+        return "the default tenant's place is this node's own name -- it has no front"
+    inst = (reg.get("instances") or {}).get(key)
+    if not inst:
+        return f"there is no instance '{key}' on this node"
+    if resolve_tenant(inst.get("tenant")) != tid:
+        return f"'{key}' belongs to another tenant"
+    if is_rehearsal(inst):
+        return f"'{key}' is a rehearsal -- a copy of production data is never a front"
+    if not inst.get("front"):
+        return (f"'{key}' ({inst.get('app_id') or '?'}) does not offer to be a tenant's front "
+                "(manifest `front:`, or its configuration does not match it)")
+    if not inst.get("routes") or not inst.get("svc_port"):
+        return f"'{key}' predates route capture -- reinstall it once"
+    dom = place.tenant_domain(t)
+    if dom:
+        held = sorted(k for k, i in reg["instances"].items() if dom in instance_names(i))
+        if held:
+            return f"{dom} is the own name of instance '{held[0]}' -- take it off there first"
+    return ""
+
+
+def front_instance(reg, tenants, tid):
+    """The instance tenant `tid`'s address shows, or '' -- only while it
+    qualifies (front_refusal); otherwise the place keeps the address."""
+    key = place.tenant_front((tenants or {}).get(tid))
+    if not key:
+        return ""
+    return key if not front_refusal(reg, tenants, tid, key) else ""
+
+
 def portal_instance_url(name, tid, ext_host=None):
     """0.1.308 (runtime 2.38, L5): the page of this instance in the portal, as
     the tenant's administration reaches it -- `https://<label>.<node>/instances/
@@ -28149,6 +28454,10 @@ def portal_instance_url(name, tid, ext_host=None):
     if not ext or not prefixes:
         return ""
     host = f"{prefixes[0]}.{ext}" if prefixes[0] else ext
+    # RFC-0115 §18: while the tenant has a front, its place is <portal name>.<...>
+    t = load_tenants().get(tid) or {}
+    if prefixes[0] and place.tenant_front(t):
+        host = f"{place.portal_name(t)}.{host}"
     return f"https://{host}/instances/{name}"
 
 
@@ -28290,8 +28599,31 @@ def instance_names_env(name, inst, ext_conf=None):
     The list answers "under which names may I publish myself?" -- so it
     names what one publishes, like OAAP_UI_SANDBOX_ORIGINS always did."""
     host, _edge = load_external_conf() if ext_conf is None else ext_conf
-    names = instance_names(inst or {}) + instance_auto_hosts(name, inst, ext_host=host)
+    # RFC-0115 §18: a tenant's front publishes itself under the tenant's
+    # address first -- canonical link and sitemap name what visitors type
+    names = front_names(name, inst, host) + instance_names(inst or {}) \
+        + instance_auto_hosts(name, inst, ext_host=host)
     return ",".join(f"https://{h}" for h in dict.fromkeys(names))
+
+
+def front_names(name, inst, ext_host):
+    """The tenant's address while this instance is its front (RFC-0115 §18):
+    the domain's apex while canonical, then `<label>.<node>`; [] otherwise."""
+    tid = resolve_tenant((inst or {}).get("tenant"))
+    tenants = load_tenants()
+    t = tenants.get(tid or "")
+    if not t or not ext_host or place.tenant_front(t) != name:
+        return []
+    try:
+        if front_instance(load_registry(), tenants, tid) != name:
+            return []
+    except Exception:            # noqa: BLE001 -- no registry yet (an install in progress)
+        return []
+    out = [f"{t.get('label')}.{ext_host}"]
+    if place.tenant_domain(t):
+        dom = place.tenant_domain(t)
+        out = [dom] + out if place.domain_canonical(t) else out + [dom]
+    return out
 
 
 def sandbox_origins_env(name, inst, ext_conf=None, reg=None):
@@ -35844,6 +36176,14 @@ def check_instance_address(reg, name, inst, hostname):
         raise ValueError(f"{host} {'is' if host == dom else 'lies under'} {dom}, the own domain of tenant "
                          f"'{(tenants.get(dtid) or {}).get('label', dtid)}' -- only an "
                          "instance of that tenant takes a name there")
+    if dtid is not None and host == dom and place.tenant_front(tenants.get(dtid)):
+        # RFC-0115 §18 item 8: one way to put a website on the domain, not two
+        raise ValueError(f"{dom} shows the front of tenant '{(tenants.get(dtid) or {}).get('label', dtid)}' "
+                         "(`oaap tenant front`) -- the apex is not an own name while it has one")
+    if dtid is not None and host.split(".", 1)[0] in place.portal_names(tenants.get(dtid), _iso_now()) \
+            and host.split(".", 1)[1] == dom:
+        raise ValueError(f"{host} is the place of tenant '{(tenants.get(dtid) or {}).get('label', dtid)}' "
+                         "under its portal name (RFC-0115 §18)")
     for r in load_edge():
         if host == r["host"] or host.endswith(f".{r['host']}"):
             raise ValueError(f"{host} is covered by the edge route for "
@@ -37229,6 +37569,9 @@ def _install_from_dir(pkg, args, source):
         # Manifest 0.30 (RFC-0147 §11): the app's own API -- prefixes a
         # subscription key may reach, and the OpenAPI the portal shows.
         "apis": app_apis.apis_of(m, env),
+        # Manifest 0.33 (RFC-0115 §18, D16): may this instance be its tenant's
+        # front, and does it need the session there (D18)? {} when not.
+        "front": front_wanted(m, env),
         # Manifest 0.12 (RFC-0074): this app acts at its tenant's MCP
         # gateways as the person speaking to it.
         "mcp_client": mcp_client_wanted(m),
@@ -54762,7 +55105,7 @@ def build_parser():
                                "rename", "face", "idp", "policy", "adopt", "remove",
                                "build", "recipe", "egress", "allow", "disallow",
                                "domain", "domains", "templates", "people",
-                               "shortlinks", "org", "shares"])
+                               "shortlinks", "org", "shares", "front", "portal-name"])
     # RFC-0119 section 4.5: the operator withdraws an app's templates per tenant
     pten.add_argument("--block", dest="block_app", default=None,
                       help="for 'templates': the app id whose assistant templates "
@@ -54779,7 +55122,9 @@ def build_parser():
                                                   "a domain to bind (RFC-0115), or check|off|remove; "
                                                   "for 'shortlinks': an instance, or "
                                                   "show|off|pull|twin|check (RFC-0144); "
-                                                  "for 'org': show|refresh (RFC-0131)")
+                                                  "for 'org': show|refresh (RFC-0131); "
+                                                  "for 'front': an instance or off; for "
+                                                  "'portal-name': the new name (RFC-0115 §18)")
     pten.add_argument("--name", dest="title", default="",
                       help="the customer's name in plain words, e.g. 'Kunde Meier GmbH'")
     pten.add_argument("--account", default="",

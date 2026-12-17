@@ -239,8 +239,9 @@ braking = [a for a in generators if re.search(r"throttle_\w+\(", a)]
 ok("jeder Erzeuger, der eine Bremse weitergibt, gibt den Plan weiter",
    braking and all("throttle_plan(" in a for a in braking),
    [a for a in braking if "throttle_plan(" not in a])
-ok("und es sind die fuenf bekannten (LAN, Install, Migration, zwei externe)",
-   len(braking) == 5, len(braking))
+ok("und es sind die sechs bekannten (LAN, Install, Migration, zwei externe, "
+   "die Hauptadresse eines Mandanten, RFC-0115 §18)",
+   len(braking) == 6, len(braking))
 
 reg = m.load_registry()
 inst = reg["instances"]["board"]

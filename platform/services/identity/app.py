@@ -917,7 +917,7 @@ def signins_view():
     for k in order:
         u = find_user(users, acc[k].get("user", "")) or {}
         try:
-            ph = place.place_host_of(k, tenants, ext, default_tenant_id(), host)
+            ph = place.portal_host_of(k, tenants, ext, default_tenant_id(), host)
         except Exception:        # noqa: BLE001 -- a bad store costs the link, not the menu
             ph = None
         t = tenants.get(k) or {}
@@ -1155,6 +1155,27 @@ def _return_target(raw):
     if raw.split("?", 1)[0].rstrip("/") in NOT_A_RETURN:
         return ""
     return raw
+
+
+def _landing(target):
+    """Where a finished login goes: its target, or the start page -- and
+    on a host that shows the tenant's FRONT (RFC-0115 §18) the start page
+    is the place on `<portal name>.<...>`, not the website the login
+    happened to start on. Absolute only then; the cookie covers both."""
+    if target:
+        return target
+    try:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        tenants = known_tenants()
+        host = _forwarded_host()
+        tid = place.front_holds(host, tenants, _external_host(), default_tenant_id(), now)
+        if tid is not None:
+            ph = place.portal_host_of(tid, tenants, _external_host(), default_tenant_id(), host)
+            if ph and ph != host:
+                return f"{_forwarded_scheme()}://{ph}/"
+    except Exception:            # noqa: BLE001 -- a bad store costs the landing, not the login
+        pass
+    return "/"
 
 
 
@@ -3818,7 +3839,7 @@ def login():
         # §5). The instance always survived, because the browser stays
         # on the same hostname; the path and query did not, which is
         # what turned every invitation link into a landing on "/".
-        return redirect(target or "/", code=303)
+        return redirect(_landing(target), code=303)
     _login_failed(throttle_key)
     print(f"login failed: '{username}' from {_client_ip()}", flush=True)
     return render_template_string(
@@ -4039,6 +4060,33 @@ if os.environ.get("OAAP_IDENTITY_WARM_DISCOVERY") == "1":
     __import__("threading").Thread(target=_discovery_warm, daemon=True).start()
 
 
+def _portal_handoff(tid):
+    """RFC-0115 §18 (F5): a provider login started on `<portal name>.<...>`
+    is started again at `place_host_of` -- the name the realm's client knows
+    -- and comes back here (`back`). No realm learns a new address; the
+    front's site hands `/auth/*` to identity on that name. "" when this
+    host is not a portal name of `tid`."""
+    host = _forwarded_host()
+    ext = _external_host()
+    tenants = known_tenants()
+    dflt = default_tenant_id()
+    try:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        here, _resolved = place.host_place(host, ext, tenants, dflt, now)
+    except Exception:            # noqa: BLE001
+        return ""
+    if here != tid:
+        return ""
+    ph = place.place_host_of(tid, tenants, ext, dflt, host)
+    if not ph or ph == host or request.args.get("back"):
+        return ""
+    q = {"back": host}
+    for k in ("next", "login_hint"):
+        if request.args.get(k):
+            q[k] = request.args.get(k)
+    return f"{_forwarded_scheme()}://{ph}/auth/oidc/start?" + urlencode(q)
+
+
 def _oidc_redirect_uri():
     """Where the provider sends the browser back -- absolute, per host.
 
@@ -4070,6 +4118,9 @@ def oidc_start():
     if tid is None:
         return _idp_failed("Diese Adresse gehört zu keinem Mandanten "
                            "dieses Knotens.", 404)
+    handed = _portal_handoff(tid)
+    if handed:
+        return redirect(handed, code=303)
     provider, secret = tenant_provider(tid)
     if not provider or not secret:
         return _idp_failed("Für diesen Zugang ist kein Anmeldedienst "
@@ -4202,7 +4253,7 @@ def oidc_callback():
         # Started from an instance's address, finished at the tenant's
         # place: the cookie is already valid under the whole domain.
         return redirect(f"{_forwarded_scheme()}://{back}{path}", code=303)
-    return redirect(path, code=303)
+    return redirect(_landing(_return_target(started.get("next", ""))), code=303)
 
 
 def _idp_principal(tid, provider, claims):

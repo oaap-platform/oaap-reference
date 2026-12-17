@@ -5991,8 +5991,11 @@ def tenant_switch(at):
         label = t.get("label") or ""
         if not label or tid == default:
             continue
+        # RFC-0115 §18: with a front the place is <portal name>.<label>.<node>
+        at_host = (f"{place.portal_name(t)}.{label}.{ext}" if place.tenant_front(t)
+                   else f"{label}.{ext}")
         targets.append({"title": t.get("name") or label, "label": label,
-                        "url": f"https://{label}.{ext}/", "here": tid == at})
+                        "url": f"https://{at_host}/", "here": tid == at})
     here = next((x for x in targets if x["here"]), targets[0])
     return {"current": "Knoten" if here is targets[0] else here["label"], "targets": targets}
 

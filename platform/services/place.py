@@ -63,13 +63,26 @@ def host_place(host, ext_host, tenants, default_tid, now_iso):
     # label does. A name BELOW it is an instance's site (the gateway has
     # one per instance and answers everything else with 404), so it names
     # no place here -- the login there is handed to the domain's place.
+    # One exception (§18, F4): `<portal name>.<domain>` IS the place.
     dtid, apex = domain_of_host(host, tenants)
     if dtid is not None:
-        return (dtid, True) if apex else (None, True)
+        if apex:
+            return dtid, True
+        sub = host[: -len(tenant_domain(tenants[dtid])) - 1]
+        return (dtid, True) if sub in portal_names(tenants[dtid], now_iso) else (None, True)
     if not ext or host == ext or not host.endswith("." + ext):
         return None, True
     label = host[: -len(ext) - 1]
     if "." in label:
+        # RFC-0115 §18 (F4): `<portal name>.<label>.<node>` is the place of
+        # that tenant, with or without a front -- measured 2026-12-17: read
+        # as an instance name it was the node's login page and no provider.
+        first, rest = label.split(".", 1)
+        if "." not in rest:
+            tid = tenant_id_by_label(rest, tenants, now_iso)
+            if tid is not None and not (default_tid and tid == default_tid) \
+                    and first in portal_names(tenants[tid], now_iso):
+                return tid, True
         # `<instance>.<label>.<node>` has its own site pointing at the
         # app's container, so this is never reached in practice -- it
         # is answered rather than assumed away.
@@ -206,11 +219,94 @@ def canonical_place_host(tid, tenants, ext_host, default_tid):
     """The place of tenant `tid` as the platform PRINTS it (RFC-0115 §5):
     its own domain while that is canonical, else `<label>.<node>` (the
     node's own name for the default tenant), "" when there is none. Mails,
-    the face's address and links on pages read it from here."""
+    the face's address and links on pages read it from here.
+
+    §18: while the tenant has a front, its address shows the website and
+    the place is `<portal name>.<that address>` -- printed from here, so
+    no reader keeps pointing people at the website for the portal."""
     t = (tenants or {}).get(tid) or {}
-    if domain_canonical(t):
-        return tenant_domain(t)
-    return place_host_of(tid, tenants, ext_host, default_tid)
+    base = tenant_domain(t) if domain_canonical(t) else \
+        place_host_of(tid, tenants, ext_host, default_tid)
+    if base and tenant_front(t) and not (default_tid and tid == default_tid):
+        return f"{portal_name(t)}.{base}"
+    return base
+
+
+def portal_host_of(tid, tenants, ext_host, default_tid, host=""):
+    """Where tenant `tid`'s place is SERVED for a visitor coming from `host`
+    (RFC-0115 §18): `place_host_of` while the tenant has no front, else
+    `<portal name>.` in front of it. `place_host_of` itself stays the name
+    the login's callback belongs to (F5): the realm's client knows it, and
+    the front's site hands `/auth/*` to identity there."""
+    base = place_host_of(tid, tenants, ext_host, default_tid, host)
+    t = (tenants or {}).get(tid) or {}
+    if base and tenant_front(t) and not (default_tid and tid == default_tid):
+        return f"{portal_name(t)}.{base}"
+    return base
+
+
+def front_holds(host, tenants, ext_host, default_tid, now_iso):
+    """The tenant whose FRONT this host shows (§18), or None: the tenant's
+    address `<label>.<node>` (a former label too) or its domain's apex,
+    while the tenant has a front. A login that ends on such a host without
+    a target lands on the place, not on the website."""
+    tid, _resolved = host_place(host, ext_host, tenants, default_tid, now_iso)
+    if tid is None or not tenant_front((tenants or {}).get(tid)):
+        return None
+    h = (host or "").split(":")[0].lower()
+    d = tenant_domain(tenants[tid])
+    ext = (ext_host or "").lower()
+    if d and h == d:
+        return tid
+    # `<label>.<node>` -- one label more than the node's name (host_place
+    # has already said which tenant; the node's name is cut there, once)
+    if ext and h.endswith("." + ext) and h.count(".") == ext.count(".") + 1:
+        return tid
+    return None
+
+
+# ---------------------------------------------------------------------------
+# The front and the portal name (RFC-0115 §18)
+
+PORTAL_NAME_DEFAULT = "portal"
+PORTAL_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?")
+
+
+def tenant_front(t):
+    """The instance (registry key) the tenant's address shows, or ""."""
+    return str((t or {}).get("front") or "").strip()
+
+
+def portal_name(t):
+    """The first label of the tenant's place while it has a front -- the
+    tenant's choice (D14), `portal` by default. Not a secret: every name
+    gets a certificate, and certificates are public."""
+    n = str((t or {}).get("portal_name") or "").strip().lower()
+    return n or PORTAL_NAME_DEFAULT
+
+
+def portal_names(t, now_iso):
+    """Every portal name the place answers to: the current one and each
+    unexpired former one (the grace a renamed label gets, RFC-0026 3.3).
+    Always, with or without a front (D15): a bookmark of the portal must
+    survive switching the front off."""
+    out = [portal_name(t)]
+    for f in ((t or {}).get("former_portal_names") or []):
+        n = str(f.get("name") or "")
+        if n and str(f.get("until", "")) > (now_iso or "") and n not in out:
+            out.append(n)
+    return out
+
+
+def portal_name_refusal(name, label=""):
+    """Why `name` may not be a portal name, or ""."""
+    name = (name or "").strip().lower()
+    if not PORTAL_NAME_RE.fullmatch(name):
+        return (f"'{name}' is not a portal name (lowercase letters, digits, hyphens; "
+                "1-32 characters; no hyphen at either end)")
+    if label and name == label:
+        return f"'{name}' is the tenant's label itself"
+    return ""
 
 
 def tenant_id_by_label(label, tenants, now_iso):
@@ -401,6 +497,10 @@ def ink(value):
     return out
 
 
+def _front_prefix(tenant, address):
+    return f"{portal_name(tenant)}.{address}" if (address and tenant_front(tenant)) else address
+
+
 def theme_of(tenant, label="", ext_host=""):
     """The face of this tenant -- always a complete answer.
 
@@ -431,9 +531,10 @@ def theme_of(tenant, label="", ext_host=""):
         "themed": themed,
         "label": label,
         "title": (theme.get("title") or "").strip() or label,
-        # RFC-0115 §5: the own domain while it is canonical
-        "address": (tenant_domain(tenant) if domain_canonical(tenant)
-                    else f"{label}.{ext_host}" if (label and ext_host) else label),
+        # RFC-0115 §5: the own domain while it is canonical; §18: the place
+        # moves to <portal name>.<...> while the tenant has a front
+        "address": _front_prefix(tenant, tenant_domain(tenant) if domain_canonical(tenant)
+                                 else f"{label}.{ext_host}" if (label and ext_host) else label),
         "color_primary": primary,
         "color_accent": accent,
         "logo": logo,
