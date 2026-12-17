@@ -23313,12 +23313,23 @@ import mobile_actions  # noqa: E402  (RFC-0142 §6: the phone's actions, shared 
 SITUATION_DIR = "/apps-registry/situation"
 
 
+def _mobile_anonymous():
+    """The shell without a login cookie (Caddyfile @m_shell_anon): Chrome
+    fetching the manifest after the login ran out, or a paired phone that
+    only has its device token. No user means no tenant of one -- never the
+    default tenant: Android renamed the installed app to "default" (Jörg,
+    17.12.). At the node's address the shell names the node."""
+    return not request.headers.get("X-OAAP-User")
+
+
 def _mobile_node():
     """The node's alias (or its hostname) -- where the phone is (Jörg,
     29.11.: „die Aufnahme des Alias des knotens wäre schön“). For the
     node's operators only, like the portal's header: it is how WE call
-    the node, and a tenant's people do not see it."""
-    if not (caller_roles() & {"server_admin", "support"}):
+    the node, and a tenant's people do not see it. Also for the shell
+    without a login (_mobile_anonymous) at the node's address: that is
+    where only the node's operators install the app."""
+    if not (caller_roles() & {"server_admin", "support"}) and not _mobile_anonymous():
         return ""
     try:
         return node_identity_view().get("alias") or ""
@@ -23331,9 +23342,9 @@ def _mobile_names():
     names its tenant (D8: a club's people install "their" app); at the
     node's address the operator's app names the node, a tenant_admin's
     their tenant. The short name is the one under the icon."""
-    node = _mobile_node()
     tid = host_tenant_scope(request.host)[0]
-    if not tid and not node:
+    node = "" if (tid and _mobile_anonymous()) else _mobile_node()
+    if not tid and not node and not _mobile_anonymous():
         tid = caller_scope()[1] or ""
     if tid:
         t = tenant_name(tid) or tenant_label(tid) or "Lage"
@@ -23348,7 +23359,10 @@ def _mobile_names():
 def _mobile_icon_key():
     """The icon's colour: the node for its operators, else the tenant --
     two places on one phone, two colours; no name in it."""
-    return _mobile_node() or host_tenant_scope(request.host)[0] or caller_scope()[1] or ""
+    tid = host_tenant_scope(request.host)[0]
+    if _mobile_anonymous():
+        return tid or _mobile_node()
+    return _mobile_node() or tid or caller_scope()[1] or ""
 
 
 def situation_view(scope):

@@ -291,6 +291,23 @@ if portal is not None:
     ok("tenant_admin: sein Mandant im Namen, der Knotenalias nirgends",
        "oaapx07" not in html and "oaapx07" not in json.dumps(man)
        and man["name"].startswith("Lage · ") and man["name"] != "OAAP Lage", man)
+    # Jörg, 17.12.: Android renamed the app to "default" -- the shell without
+    # a login (Chrome's manifest check after the cookie ran out, a paired
+    # phone) fell back to the default tenant. It names the node instead.
+    anon = json.loads(c.get("/m/manifest.webmanifest").get_data(as_text=True))
+    ok("ohne Anmeldung am Knoten: Knotenalias, nie der Standard-Mandant",
+       anon["short_name"] == "oaapx07" and anon["name"] == "Lage · oaapx07"
+       and "default" not in json.dumps(anon), anon)
+    ok("ohne Anmeldung: dieselbe Farbe und dasselbe Symbol wie angemeldet",
+       anon["theme_color"] == mv_mod.colour_hex("oaapx07")
+       and c.get("/m/icon-192.png").get_data() == get("/m/icon-192.png", "root", "server_admin").get_data())
+    ok("ohne Anmeldung: Seite nennt den Knoten",
+       "<title>Lage · oaapx07</title>" in c.get("/m/").get_data(as_text=True))
+    PLACE["tid"] = "t-club"
+    anon = json.loads(c.get("/m/manifest.webmanifest").get_data(as_text=True))
+    ok("ohne Anmeldung an der Mandanten-Adresse: der Mandant, kein Knotenalias",
+       "oaapx07" not in json.dumps(anon) and anon["name"].startswith("Lage · "), anon)
+    PLACE["tid"] = None
     i_root = get("/m/icon-192.png", "root", "server_admin").get_data()
     i_vera = get("/m/icon-192.png", "vera", "tenant_admin").get_data()
     ok("Symbol: Farbe je Ort (Knoten des Betreibers, Mandant der Verwalterin)",
