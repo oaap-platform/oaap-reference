@@ -5847,7 +5847,7 @@ def users_delete(username):
         return _delete_user(username, users, actor_name, role, actor_tenant)
 
 
-def _delete_user(username, users, actor_name, role, actor_tenant):
+def _delete_user(username, users, actor_name, role, actor_tenant, note=""):
     """Remove a user record (RFC-0046 §6.4; identity 2.4 left this open).
 
     The record goes. The audit log keeps the name and the `id` as TEXT
@@ -5898,8 +5898,144 @@ def _delete_user(username, users, actor_name, role, actor_tenant):
           who=actor_name, role=role,
           detail=f"id {u.get('id', '')}"
                  + (f", {u['display_name']}" if u.get("display_name") else "")
-                 + ("; machine" if u.get("kind") == "machine" else ""))
+                 + ("; machine" if u.get("kind") == "machine" else "")
+                 + (f"; {note}" if note else ""))
     return {"ok": True, "id": u.get("id", "")}
+
+
+# RFC-0055 §19.6: a selection of accounts, one action for all of them.
+BULK_DO = {"lock": "gesperrt", "unlock": "entsperrt", "delete": "gelöscht"}
+BULK_MAX = 500
+
+
+def _bulk_never(u, actor_name):
+    """The two a selection never holds, whatever their state: the own
+    account and a server_admin (a tick too many must not lock out the
+    person who ticked, or the node's operator). '' = may be part of one."""
+    if u["username"] == actor_name:
+        return "Das eigene Konto gehört nicht in eine Sammelaktion."
+    if "server_admin" in u["roles"]:
+        return "Ein server_admin wird nicht gesammelt geändert."
+    return ""
+
+
+def _bulk_refusal(u, do, users, actor_name, gone):
+    """Why one account of a selection is left alone ('' = it is acted on):
+    the rules for one user. `gone` are the accounts of this selection
+    already locked or deleted, so the last tenant_admin of a tenant is
+    counted after them, not before (two tenant_admins in one selection:
+    the second one stays)."""
+    why = _bulk_never(u, actor_name)
+    if why or do == "unlock":
+        return why
+    if "tenant_admin" in u["roles"]:
+        mine = resolve_tenant(u.get("tenant"))
+        others = [x for x in users if x["username"] != u["username"]
+                  and x["username"] not in gone
+                  and "tenant_admin" in x["roles"]
+                  and (do == "delete" or x.get("active", True))
+                  and resolve_tenant(x.get("tenant")) == mine]
+        if not others:
+            return ("Das ist der letzte " + ("" if do == "delete" else "aktive ")
+                    + "tenant_admin dieses Mandanten — zuerst jemand anderem "
+                      "die Rolle geben.")
+    if do == "delete":
+        live = [k["id"] for k in load_keys()
+                if k["principal"] == u["username"] and not k["revoked"]
+                and (not k.get("expires") or k["expires"] > _now_iso())]
+        if live:
+            return ("Es gibt noch gültige API-Schlüssel dieses Benutzers ("
+                    + ", ".join(live) + ") — zuerst entziehen.")
+    return ""
+
+
+def _bulk_users(do, names, users, actor_name, role, actor_tenant, dry=False):
+    """Act on each account of a selection on its own (T6) -> one row per
+    name: {user, ok, note}. One refusal stops nobody else. Every account
+    acted on writes its own audit line (user.lock / user.unlock /
+    user.delete, "gesammelt, n von m"). A name this actor may not see is
+    answered as one that does not exist -- the same answer as for one
+    user, so a selection cannot probe another tenant. `dry` only says
+    what would happen."""
+    rows, gone, total = [], set(), len(names)
+    for n, name in enumerate(names, 1):
+        u = find_user(users, name)
+        if not u or not may_see(role, actor_tenant, u):
+            rows.append({"user": name, "ok": False,
+                         "note": "Benutzer nicht gefunden."})
+            continue
+        why = _bulk_never(u, actor_name)
+        if why:
+            rows.append({"user": name, "ok": False, "note": why})
+            continue
+        want = do == "unlock"
+        if do != "delete" and bool(u.get("active", True)) == want:
+            # nothing changes, so no rule is touched and no line written
+            rows.append({"user": name, "ok": True,
+                         "note": "war schon " + BULK_DO[do]})
+            continue
+        why = _bulk_refusal(u, do, users, actor_name, gone)
+        if why:
+            rows.append({"user": name, "ok": False, "note": why})
+            continue
+        if do != "unlock":
+            gone.add(name)
+        if dry:
+            rows.append({"user": name, "ok": True,
+                         "note": "wird " + BULK_DO[do]})
+            continue
+        note = f"gesammelt, {n} von {total}"
+        if do == "delete":
+            res = _delete_user(name, users, actor_name, role, actor_tenant,
+                               note=note)
+            body = res[0] if isinstance(res, tuple) else res
+            ok = not isinstance(res, tuple)
+            rows.append({"user": name, "ok": ok,
+                         "note": BULK_DO[do] if ok
+                         else str(body.get("error") or "abgelehnt")})
+            continue
+        u["active"] = want
+        save_users(users)
+        person_event(u, "unlocked" if want else "locked", by="admin")
+        audit("user." + do, resolve_tenant(u.get("tenant")) or "", name,
+              who=actor_name, role=role, detail=note)
+        rows.append({"user": name, "ok": True, "note": BULK_DO[do]})
+    return rows
+
+
+def bulk_names(raw):
+    """The selection as a list: strings, stripped, lower case, each once,
+    in the order given; None when it is not a list of names."""
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        return None
+    out = []
+    for x in raw:
+        x = x.strip().lower()
+        if x and x not in out:
+            out.append(x)
+    return out
+
+
+@app.post("/internal/users/bulk")
+def users_bulk():
+    body = request.get_json(force=True, silent=True) or {}
+    actor_name = _actor(body)
+    role, actor_tenant, err = authority(actor_name)
+    if not role:
+        return {"error": err or "Nicht berechtigt."}, 403
+    do = body.get("do")
+    if do not in BULK_DO:
+        return {"error": "lock, unlock oder delete."}, 400
+    names = bulk_names(body.get("usernames"))
+    if not names:
+        return {"error": "Keine Benutzer ausgewählt."}, 400
+    if len(names) > BULK_MAX:
+        return {"error": f"Höchstens {BULK_MAX} Benutzer auf einmal."}, 400
+    with users_rw() as users:
+        rows = _bulk_users(do, names, users, actor_name, role, actor_tenant,
+                           dry=bool(body.get("dry")))
+    return {"rows": rows, "done": sum(r["ok"] for r in rows),
+            "total": len(rows), "do": do}
 
 
 def _delete_tenant_accounts(tenant, users, actor_name, role, dry=False):

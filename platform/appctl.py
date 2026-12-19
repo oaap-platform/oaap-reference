@@ -41033,6 +41033,82 @@ def _when_note(u):
         + (f" -- {u['schedule_reason']}" if u.get("schedule_reason") else "") + "]"
 
 
+BULK_WORDS = {"lock": "gesperrt", "unlock": "entsperrt", "delete": "gelöscht"}
+
+
+def identity_users_bulk(do, names, dry):
+    """One action for a selection, through identity's own rules (RFC-0055
+    §19.6), as the node's operator -> [{user, ok, note}]."""
+    return _identity_user_call(
+        "with m.users_rw() as users:\n"
+        "    body = {'rows': m._bulk_users(a['do'], m.bulk_names(a['names']),\n"
+        "            users, os.environ['OAAP_U_ACTOR'], 'server_admin', '',\n"
+        "            dry=a['dry'])}\n"
+        "code = 200",
+        {"do": do, "names": list(names), "dry": bool(dry)}, _operator_name())
+
+
+def bulk_selection(users, tid, given, default):
+    """The user names a filter selects in ONE tenant (RFC-0055 §19.6):
+    the list's filter (I-55) plus a name prefix. `users` are identity's
+    public records; a selection never spans tenants."""
+    f = user_filter.normalise({"q": given.get("search"), "state": given.get("state"),
+                               "role": given.get("role"), "kind": given.get("kind")})
+    f["tenant"] = tid
+    prefix = (given.get("prefix") or "").strip().lower()
+    return [u["username"] for u in users
+            if u["username"].startswith(prefix)
+            and user_filter.matches(
+                u, f, tenant_of=lambda u: resolve_tenant(u.get("tenant")) or default)]
+
+
+def bulk_sentence(rows, do, dry=False):
+    """(all ok, text): a head line, then one line per account -- in a
+    preview every account, afterwards only those not done."""
+    good = sum(r["ok"] for r in rows)
+    word = BULK_WORDS.get(do, do)
+    if dry:
+        head = (f"Vorschau: {good} von {len(rows)} Benutzern würden {word}"
+                f"{'' if good == len(rows) else f', {len(rows) - good} abgelehnt'}"
+                " -- nichts ist geschehen; mit --yes ausführen.")
+        lines = [head] + [f"  {r['user']:<24} {'ok  ' if r['ok'] else 'NEIN'}  "
+                          f"{r['note']}" for r in rows]
+    else:
+        head = f"{good} von {len(rows)} Benutzern {word}"
+        lines = [head] + [f"  {r['user']}: {r['note']}" for r in rows if not r["ok"]]
+    return good == len(rows), "\n".join(lines)
+
+
+def _cmd_user_bulk(args):
+    """`oaap user lock|unlock|delete --tenant <t> [--prefix --search --role
+    --state --kind] [--yes]` (RFC-0055 §19.6): without --yes a preview."""
+    if not args.tenant:
+        die(f"which tenant? oaap user {args.action} --tenant <label> "
+            "[--prefix <p>] [--search <s>] [--role <r>] -- a selection never "
+            "spans tenants")
+    tid = resolve_tenant_arg(args.tenant)
+    if not tid:
+        die(f"this node has no tenant '{args.tenant}'")
+    out = _identity_exec(
+        "import json, app as m\n"
+        "print(json.dumps([m.public_user(u) for u in m.load_users()]))\n")
+    users = json.loads(out.strip().splitlines()[-1])
+    names = bulk_selection(users, tid, {
+        "prefix": args.prefix, "search": args.search, "role": args.role,
+        "state": args.state, "kind": args.kind}, ensure_default_tenant())
+    if not names:
+        print(f"No user of tenant '{tenant_label(tid) or args.tenant}' matches "
+              "-- nothing to do.")
+        return
+    code, res = identity_users_bulk(args.action, names, dry=not args.yes)
+    if code != 200:
+        die((res or {}).get("error") or f"identity answered {code}")
+    ok, text = bulk_sentence(res["rows"], args.action, dry=not args.yes)
+    print(text)
+    if args.yes and not ok:
+        sys.exit(1)
+
+
 def _cmd_user_add_batch(args):
     """`oaap user add-batch --tenant <t> --to <n> ...` (RFC-0055 §19 T7)."""
     if not args.tenant:
@@ -41063,6 +41139,15 @@ def _cmd_user_add_batch(args):
 def cmd_user(args):
     if args.action == "add-batch":
         return _cmd_user_add_batch(args)
+    # RFC-0055 §19.6: lock/unlock always act on a selection; delete does
+    # when no single user is named
+    if args.action in ("lock", "unlock") or (args.action == "delete"
+                                             and not args.username):
+        if args.username:
+            die(f"'user {args.action}' acts on a selection: --tenant <t> "
+                "[--prefix <p>] ... (one user: the portal, or "
+                "'oaap user delete <name>')")
+        return _cmd_user_bulk(args)
     if args.action == "list":
         out = _identity_exec(
             "import json, app as m\n"
@@ -56129,13 +56214,16 @@ def build_parser():
                          "'home/#:readwrite' (repeatable)")
     pk.set_defaults(fn=cmd_key)
     pu = sub.add_parser("user",
-                        help="portal accounts of this node: list, add, delete, password")
+                        help="portal accounts of this node: list, add, delete, "
+                             "password; lock/unlock/delete a selection")
     pu.add_argument("action", choices=["list", "add", "add-batch", "delete",
+                                       "lock", "unlock",
                                        "schedule", "password", "unbind"])
     # RFC-0055 §19 T7: participant accounts for a tenant that exists
     pu.add_argument("--prefix", default="",
                     help="'add-batch': name before the number (default "
-                         "<tenant>-tn, e.g. kurs1-tn01)")
+                         "<tenant>-tn, e.g. kurs1-tn01). 'lock'/'unlock'/"
+                         "'delete' a selection: user names starting so")
     pu.add_argument("--from", dest="batch_from", default="1",
                     help="'add-batch': first number (default 1)")
     pu.add_argument("--to", dest="batch_to", default="",
@@ -56160,15 +56248,17 @@ def build_parser():
                     help="'add': the name shown in the portal")
     pu.add_argument("--tenant", default="",
                     help="'add': tenant label or id; default is this node's "
-                         "default tenant. 'list': only this tenant (I-55)")
+                         "default tenant. 'list': only this tenant (I-55). "
+                         "'lock'/'unlock'/'delete' a selection: required")
     pu.add_argument("--search", default="",
-                    help="'list': part of user name, display name or e-mail")
+                    help="'list' and a selection: part of user name, display "
+                         "name or e-mail")
     pu.add_argument("--state", default="",
                     choices=[""] + list(user_filter.STATES),
                     help="'list': active, inactive, scheduled, inbox (no "
                          "role) or password (must change it)")
     pu.add_argument("--role", default="",
-                    help="'list': only users holding this role")
+                    help="'list' and a selection: only users holding this role")
     pu.add_argument("--kind", default="", choices=["", "human", "machine"],
                     help="'list': people or machines")
     pu.add_argument("--password-file", dest="password_file", default="",
@@ -56190,7 +56280,9 @@ def build_parser():
     pu.add_argument("--clear", action="store_true",
                     help="'schedule': remove both dates")
     pu.add_argument("--yes", action="store_true",
-                    help="'delete': do not ask for the username again")
+                    help="'delete': do not ask for the username again. "
+                         "'lock'/'unlock'/'delete' a selection: act -- without "
+                         "it only a preview")
     pu.add_argument("--keep-active", dest="keep_active", action="store_true",
                     help="'unbind' only: break the binding without "
                          "deactivating the account (repairing a binding "

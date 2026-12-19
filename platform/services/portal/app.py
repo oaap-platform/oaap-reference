@@ -751,11 +751,23 @@ USERS_LIST_BODY = """
   <span class="muted" style="margin-left:.8rem">{{ matched }} von {{ total }}</span>
 </form>
 {% endif %}
-<div class="card" style="overflow-x:auto;padding:.4rem 1.4rem">
+<form method="post" action="/users/bulk" class="card" style="overflow-x:auto;padding:.4rem 1.4rem">
+{% if users %}
+<p class="bulkbar" style="display:flex;gap:.6rem;align-items:center;flex-wrap:wrap;margin:.6rem 0">
+  <label class="checkline" style="margin:0"><input type="checkbox" name="all_shown" value="1">alle gezeigten ({{ users|length }})</label>
+  <span class="muted">Ausgewählte:</span>
+  <button name="do" value="lock">Sperren</button>
+  <button name="do" value="unlock">Entsperren</button>
+  <button name="do" value="delete">Löschen</button>
+  <span class="muted">— zuerst kommt eine Vorschau, nichts geschieht sofort.</span>
+</p>
+{% for u in users %}<input type="hidden" name="shown" value="{{ u.username }}">{% endfor %}
+{% endif %}
 <table>
-  <tr><th>Benutzername</th><th>Anzeigename</th>{% if show_tenant %}<th>Mandant</th>{% endif %}<th>Rollen</th><th>Gruppen</th><th>Status</th><th></th></tr>
+  <tr><th></th><th>Benutzername</th><th>Anzeigename</th>{% if show_tenant %}<th>Mandant</th>{% endif %}<th>Rollen</th><th>Gruppen</th><th>Status</th><th></th></tr>
   {% for u in users %}
   <tr class="rowlink">
+    <td><input type="checkbox" name="u" value="{{ u.username }}" aria-label="{{ u.username }} auswählen"></td>
     <td><a class="rowaction" href="/users/{{ u.username }}">{{ u.username }}</a></td>
     <td>{{ u.display_name }}{% if u.kind == 'machine' %}
         <span class="badge">Maschine</span>{% endif %}</td>
@@ -768,7 +780,7 @@ USERS_LIST_BODY = """
     <td><a class="rowaction" href="/users/{{ u.username }}">Bearbeiten</a></td>
   </tr>
   {% else %}
-  <tr><td colspan="7" class="muted">Kein Benutzer passt zu diesem Filter.</td></tr>
+  <tr><td colspan="8" class="muted">Kein Benutzer passt zu diesem Filter.</td></tr>
   {% endfor %}
 </table>
 {% if pages|default(1) > 1 %}<p>
@@ -776,9 +788,10 @@ USERS_LIST_BODY = """
   <span class="muted">Seite {{ pg }} von {{ pages }}</span>
   {% if pg < pages %}<a class="rowaction" href="/users?{{ dict(query, page=pg+1)|urlencode }}">weiter →</a>{% endif %}
 </p>{% endif %}
-</div>
-<p class="muted">Benutzer werden nicht gelöscht, sondern deaktiviert —
-Apps können sie in ihren Daten referenzieren. Eine <strong>Maschine</strong>
+</form>
+<p class="muted">Sperren statt löschen, wo es geht — Apps können Benutzer in
+ihren Daten referenzieren. Gesammelt gilt für jedes Konto dieselbe Regel wie
+einzeln; das eigene Konto und ein server_admin gehören nie dazu. Eine <strong>Maschine</strong>
 ist ein Konto ohne Passwort: ein Terminal, ein Leser, eine Automatisierung.
 Sie meldet sich nur mit einem Schlüssel an, den Du unter
 <a href="/keys">Zugänge</a> ausstellst — und deaktivieren entwertet
@@ -19263,6 +19276,46 @@ def users_batch_fetch():
     return Response(blob, mimetype="application/zip", headers=headers)
 
 
+# RFC-0055 §19.6: one action for a selection -- the preview, then the result.
+USERS_BULK_BODY = """
+<a class="back" href="/users">← Zurück zu den Benutzern</a>
+<div class="pagehead"><h1>{{ heading }}</h1></div>
+{% if error %}<p class="err">{{ error }}</p>{% endif %}
+<div class="card">
+  {% if done is none %}
+  <p><strong>{{ good }} von {{ rows|length }}</strong> ausgewählten Benutzern
+     {{ 'würden' if good != 1 else 'würde' }} <strong>{{ word }}</strong>{% if good != rows|length %},
+     {{ rows|length - good }} {{ 'bleiben' if rows|length - good != 1 else 'bleibt' }} unverändert (Grund daneben){% endif %}.
+     Noch ist nichts geschehen.</p>
+  {% else %}
+  <p class="{{ 'ok' if done == rows|length else 'err' }}"><strong>{{ done }} von {{ rows|length }}</strong>
+     Benutzern {{ word }}.</p>
+  {% endif %}
+  <table>
+    <tr><th>Benutzername</th><th></th><th>{{ 'Was geschieht' if done is none else 'Ergebnis' }}</th></tr>
+    {% for r in rows %}
+    <tr><td>{{ r.user }}</td>
+        <td><span class="badge {{ '' if r.ok else 'off' }}">{{ 'ok' if r.ok else 'nein' }}</span></td>
+        <td class="{{ '' if r.ok else 'muted' }}">{{ r.note }}</td></tr>
+    {% endfor %}
+  </table>
+  {% if done is none and good %}
+  <form method="post" action="/users/bulk/run">
+    <input type="hidden" name="do" value="{{ do }}">
+    {% for r in rows %}<input type="hidden" name="u" value="{{ r.user }}">{% endfor %}
+    {% if do == 'delete' %}
+    <p>Gelöschte Konten lassen sich nicht wiederherstellen; das Protokoll behält
+       Name und Kennung.</p>
+    <label>Zur Bestätigung die Zahl der zu löschenden Konten eintippen
+      <input name="count" inputmode="numeric" autocomplete="off" required style="max-width:8rem"></label>
+    {% endif %}
+    <button>{{ good }} Benutzer {{ verb }}</button>
+    <a class="rowaction" href="/users" style="margin-left:.8rem">Abbrechen</a>
+  </form>
+  {% endif %}
+</div>
+"""
+
 USERS_BATCH_BODY = """
 <a class="back" href="/users">← Zurück zu den Benutzern</a>
 <div class="pagehead"><h1>Teilnehmer anlegen</h1></div>
@@ -24696,3 +24749,87 @@ def devices_separate(did):
             "Das Gerät ist getrennt — seine Sitzung endet ab sofort."), code=303)
     return redirect("/geraete?err=" + quote(j.get("error") or "Trennen fehlgeschlagen."),
                     code=303)
+
+
+# --- RFC-0055 §19.6: users in bulk -------------------------------------------
+# The portal only carries the selection. Every rule -- who may see whom, the
+# own account, server_admin, the last tenant_admin, a working API key -- is
+# identity's, per account, with the actor from the request: a name of
+# another tenant in the form is answered "Benutzer nicht gefunden".
+
+BULK_WORD = {"lock": "gesperrt", "unlock": "entsperrt", "delete": "gelöscht"}
+BULK_VERB = {"lock": "sperren", "unlock": "entsperren", "delete": "löschen"}
+BULK_TITLE = {"lock": "Benutzer sperren", "unlock": "Benutzer entsperren",
+              "delete": "Benutzer löschen"}
+
+
+def _bulk_ask(do, names, dry):
+    """identity's answer for a selection: (rows, error)."""
+    try:
+        r = INTERNAL.post(f"{IDENTITY}/internal/users/bulk", json={
+            "actor": caller_name(), "do": do, "usernames": names,
+            "dry": bool(dry)}, timeout=30)
+        j = r.json() or {}
+    except Exception:  # noqa: BLE001
+        return None, "identity antwortet nicht — nichts ist geschehen."
+    if r.status_code != 200:
+        return None, j.get("error") or f"identity {r.status_code}"
+    return j.get("rows") or [], None
+
+
+def _bulk_page(do, rows, done=None, error=None, status=200):
+    good = sum(1 for r in rows if r["ok"])
+    return page(USERS_BULK_BODY, BULK_TITLE[do], "users", status=status,
+                heading=BULK_TITLE[do], do=do, rows=rows, good=good, done=done,
+                word=BULK_WORD[do], verb=BULK_VERB[do], error=error)
+
+
+@app.post("/users/bulk")
+def users_bulk_preview():
+    denied = require_user_admin()
+    if denied:
+        return denied
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    do = request.form.get("do", "")
+    if do not in BULK_WORD:
+        return redirect("/users?err=" + quote("Sperren, Entsperren oder Löschen."), code=303)
+    names = (request.form.getlist("shown") if request.form.get("all_shown")
+             else request.form.getlist("u"))
+    if not names:
+        return redirect("/users?err=" + quote(
+            "Keine Benutzer ausgewählt — Häkchen setzen oder „alle gezeigten“."), code=303)
+    rows, err = _bulk_ask(do, names, dry=True)
+    if err:
+        return redirect("/users?err=" + quote(err), code=303)
+    return _bulk_page(do, rows)
+
+
+@app.post("/users/bulk/run")
+def users_bulk_run():
+    denied = require_user_admin()
+    if denied:
+        return denied
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    do = request.form.get("do", "")
+    if do not in BULK_WORD:
+        return redirect("/users?err=" + quote("Sperren, Entsperren oder Löschen."), code=303)
+    names = request.form.getlist("u")
+    if not names:
+        return redirect("/users?err=" + quote("Keine Benutzer ausgewählt."), code=303)
+    if do == "delete":
+        # The count is the confirmation (§19.6), checked against what
+        # identity says NOW -- a list that changed since the preview is
+        # shown again, not deleted.
+        rows, err = _bulk_ask(do, names, dry=True)
+        if err:
+            return redirect("/users?err=" + quote(err), code=303)
+        good = sum(1 for r in rows if r["ok"])
+        if request.form.get("count", "").strip() != str(good):
+            return _bulk_page(do, rows, status=400, error=(
+                f"Zur Bestätigung genau {good} eintippen — nichts wurde gelöscht."))
+    rows, err = _bulk_ask(do, names, dry=False)
+    if err:
+        return redirect("/users?err=" + quote(err), code=303)
+    return _bulk_page(do, rows, done=sum(1 for r in rows if r["ok"]))
