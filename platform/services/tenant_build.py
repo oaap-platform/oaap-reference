@@ -24,7 +24,7 @@ import json
 import os
 import re
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 PROFILE_FORMAT = "oaap.tenant-profile/1"
 
@@ -39,7 +39,10 @@ COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 BUILD_ID_RE = re.compile(r"^[br]-[0-9]{8}t[0-9]{6}-[a-z0-9-]{1,63}$")
 TEMPLATE_RE = re.compile(r"\{([a-z][a-z0-9_]*)\}")
 
-PARAM_KINDS = ("label", "text", "color", "connector", "word", "bool", "apps")
+# "number" and "date" since RFC-0055 §19 (a range of participants, the end
+# of a course)
+PARAM_KINDS = ("label", "text", "color", "connector", "word", "bool", "apps",
+               "number", "date")
 # kind `apps` (RFC-0055 section 15): the apps chosen at the start, as ids of
 # the catalogue. An `app.install` whose `app` is exactly "{p}" of this kind
 # becomes one step per chosen app before anything runs; inside that step
@@ -127,6 +130,14 @@ STEP_TYPES = {
     # is NEED=INSTANCE[,...], `with` is PARAM=VALUE[,...] (values may hold
     # the profile's own placeholders).
     "recipe.apply":   (("recipe",), ("needs", "with")),
+    # RFC-0055 §19: the participants of a training tenant -- prefix + a
+    # zero-padded number from `from` to `to`, always with a password the
+    # person must change, written once into the build's handout and never
+    # into the state file. `ends` (a date) and the two offsets set the
+    # identity dates (§19.4, T4). Never an administrator (§19.2).
+    "accounts.batch": (("prefix", "from", "to"),
+                       ("roles", "groups", "display_name", "ends",
+                        "deactivate_after", "delete_after")),
 }
 # set by appctl: (profile, pins) -> (expanded profile, {recipe: digest},
 # problems); None leaves recipe.apply as it is (and nothing can drive it)
@@ -160,6 +171,22 @@ SECRET_WORDS = ("key", "token", "secret", "password", "credentials")
 # certificate is never in the profile, a human confirms it during the run
 # (RFC-0109 section 12).
 ENSURE_AUTH = ("none", "basic", "bearer", "header", "principal_propagation")
+
+# RFC-0055 §19: participant accounts
+BATCH_MAX = 200
+# a participant never administers the tenant or reads past it; identity
+# refuses server_admin at its own door too (RFC-0046 §6.1)
+BATCH_REFUSED_ROLES = ("server_admin", "tenant_admin", "support")
+BATCH_NN = "nn"                 # "{nn}" in display_name: the number as written
+BATCH_ENDS_DAYS = 7             # T4: `ends` defaults to the start + 7 days
+DURATION_RE = re.compile(r"^([0-9]{1,3})([dw])$")
+DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+NUMBER_MAX = 99999
+# identity's own rule (identity/app.py USERNAME_RE) -- repeated here only so
+# a range that cannot become names is refused before the build starts;
+# identity stays the authority when an account is made
+USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,39}$")
+GROUP_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$")
 
 STEP_STATES = ("pending", "running", "done", "failed", "waiting", "skipped")
 BUILD_STATES = ("running", "waiting", "failed", "done", "rolled-back")
@@ -458,6 +485,9 @@ def profile_problems(doc):
                 for ref in TEMPLATE_RE.findall(v):
                     if ref == SELECTION_REF and chooser and k != "app":
                         continue
+                    if ref == BATCH_NN and typ == "accounts.batch" \
+                            and k == "display_name":
+                        continue
                     if ref not in params:
                         out.append(f"{where} ('{sid}'): '{{{ref}}}' is not a "
                                    f"declared parameter")
@@ -581,7 +611,150 @@ def profile_problems(doc):
             if isinstance(prop, str) and not TEMPLATE_RE.search(prop) \
                     and prop not in ("true", "false"):
                 out.append(f"{where} ('{sid}'): propagate is \"true\" or \"false\"")
+        if typ == "accounts.batch":
+            out += _batch_profile_problems(where, sid, st, steps[:i], steps)
     return out
+
+
+def _batch_profile_problems(where, sid, st, before, steps):
+    """RFC-0055 §19.2: what a profile's accounts.batch must be, judged when
+    the profile is read. Values from parameters are judged at the start
+    (batch_spec), literals already here."""
+    out = []
+    if not any(isinstance(x, dict) and x.get("type") == "tenant.create"
+               for x in before):
+        out.append(f"{where} ('{sid}'): accounts.batch comes after the "
+                   "tenant.create step -- every participant belongs to the "
+                   "tenant this build made")
+    if any(isinstance(x, dict) and x.get("type") == "idp.provision"
+           for x in steps):
+        # T8: a realm tenant keeps its persons in the realm, and OAAP never
+        # creates a person there (connector contract, `users` in `never`)
+        out.append(f"{where} ('{sid}'): accounts.batch is refused in a profile "
+                   "that provisions a realm -- its persons live in the realm, "
+                   "and OAAP never creates one there; a training tenant signs "
+                   "in with OAAP accounts")
+    roles = st.get("roles")
+    if isinstance(roles, str) and not TEMPLATE_RE.search(roles):
+        bad = [r for r in _csv(roles) if r in BATCH_REFUSED_ROLES]
+        if bad:
+            out.append(f"{where} ('{sid}'): a participant never holds "
+                       + ", ".join(bad))
+    for k in ("from", "to"):
+        v = st.get(k)
+        if isinstance(v, str) and not TEMPLATE_RE.search(v) \
+                and not v.strip().isdigit():
+            out.append(f"{where} ('{sid}'): '{k}' is a whole number")
+    for k in ("deactivate_after", "delete_after"):
+        v = st.get(k)
+        if isinstance(v, str) and not TEMPLATE_RE.search(v) \
+                and not DURATION_RE.match(v.strip().lower()):
+            out.append(f"{where} ('{sid}'): '{k}' is a duration like 1d or 2w")
+    return out
+
+
+def _csv(text):
+    return [x.strip() for x in str(text or "").split(",") if x.strip()]
+
+
+def batch_spec(args, label=""):
+    """RFC-0055 §19.2: the rendered arguments of an accounts.batch -> the
+    accounts it means, or a Refusal naming why not. Pure.
+
+    {"names": [(username, nn, display_name)], "roles": [...],
+     "groups": [...], "ends": "YYYY-MM-DD" or "", "deactivate_days": n|None,
+     "delete_days": n|None}
+    """
+    prefix = str(args.get("prefix") or "").strip().lower()
+    try:
+        lo, hi = int(str(args.get("from")).strip()), int(str(args.get("to")).strip())
+    except (TypeError, ValueError):
+        raise Refusal("accounts.batch: 'from' and 'to' are whole numbers")
+    if lo < 0 or hi < lo:
+        raise Refusal(f"accounts.batch: the range {lo} to {hi} is empty "
+                      "('from' is at most 'to')")
+    if hi - lo + 1 > BATCH_MAX:
+        raise Refusal(f"accounts.batch: at most {BATCH_MAX} accounts in one "
+                      f"step ({lo} to {hi} would be {hi - lo + 1})")
+    width = len(str(hi))
+    if width < 2:
+        width = 2               # trainee01, not trainee1: the list sorts
+    roles = _csv(args.get("roles") or "user")
+    bad = [r for r in roles if r in BATCH_REFUSED_ROLES]
+    if bad:
+        raise Refusal("accounts.batch: a participant never holds "
+                      + ", ".join(bad) + " -- the tenant's administrator is "
+                      "made by a person, not by a list")
+    if not roles or not all(WORD_RE.match(r) for r in roles):
+        raise Refusal("accounts.batch: 'roles' is a comma list of role names")
+    groups = _csv(args.get("groups"))
+    badg = [g for g in groups if not GROUP_RE.match(g)]
+    if badg:
+        raise Refusal("accounts.batch: not a group name: " + ", ".join(badg))
+    shown = str(args.get("display_name") or "")
+    names = []
+    for n in range(lo, hi + 1):
+        nn = str(n).zfill(width)
+        user = prefix + nn
+        if not USERNAME_RE.match(user):
+            raise Refusal(f"accounts.batch: '{user}' is not a user name "
+                          "(lowercase letters, digits, . _ -, 2 to 40 "
+                          "characters) -- choose another prefix")
+        names.append((user, nn, shown.replace("{" + BATCH_NN + "}", nn).strip()))
+    ends = str(args.get("ends") or "").strip()
+    if ends and not _date_of(ends):
+        raise Refusal("accounts.batch: 'ends' is a date like 2026-12-31")
+    days = {}
+    for k in ("deactivate_after", "delete_after"):
+        v = str(args.get(k) or "").strip().lower()
+        if not v:
+            days[k] = None
+            continue
+        m = DURATION_RE.match(v)
+        if not m:
+            raise Refusal(f"accounts.batch: '{k}' is a duration like 1d or 2w")
+        days[k] = int(m.group(1)) * (7 if m.group(2) == "w" else 1)
+    return {"names": names, "roles": roles, "groups": groups, "ends": ends,
+            "deactivate_days": days["deactivate_after"],
+            "delete_days": days["delete_after"]}
+
+
+def _date_of(text):
+    if not DATE_RE.match(str(text or "")):
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def batch_dates(spec, started, today=None):
+    """T4 -> (ends, deactivate_at, delete_at) as YYYY-MM-DD ('' for none).
+
+    `ends` is the course's end (default: the build's start + 7 days); the
+    two offsets count from it. A date that is not after today, or a
+    deletion not after the deactivation, is a Refusal -- before the first
+    account exists, never a date identity would have to refuse half way."""
+    start = _date_of(str(started or "")[:10]) or (today or date.today())
+    ends = _date_of(spec.get("ends") or "") or start + timedelta(days=BATCH_ENDS_DAYS)
+    today = today or date.today()
+    out = []
+    for key, what in (("deactivate_days", "the deactivation"),
+                      ("delete_days", "the deletion")):
+        n = spec.get(key)
+        if n is None:
+            out.append("")
+            continue
+        when = ends + timedelta(days=n)
+        if when <= today:
+            raise Refusal(f"accounts.batch: {what} of the participants "
+                          f"({when.isoformat()}) is not in the future -- "
+                          "correct 'ends' or the offset")
+        out.append(when.isoformat())
+    if out[0] and out[1] and out[1] <= out[0]:
+        raise Refusal("accounts.batch: the deletion must come after the "
+                      "deactivation")
+    return ends.isoformat(), out[0], out[1]
 
 
 def _setup_items_problems(where, sid, items, params):
@@ -797,11 +970,18 @@ def param_values(profile, given, label_check=None):
     for k in given:
         if k not in params:
             problems.append(f"'{k}' is not a parameter of this profile")
+    # RFC-0055 §19 T1: a text default may name {label} (a participant
+    # prefix "{label}-tn" says which training a name belongs to); nothing
+    # else is filled into a default
+    label = str(given.get("label") or (params.get("label") or {}).get("default")
+                or "").strip().lower()
     for name, spec in params.items():
         if name in given and given[name] is not None:
             val = str(given[name])
         elif "default" in spec:
             val = spec["default"]
+            if isinstance(val, str) and "{label}" in val and name != "label":
+                val = val.replace("{label}", label)
         elif spec.get("required"):
             problems.append(f"parameter '{name}' is required")
             continue
@@ -881,6 +1061,18 @@ def _kind_problem(spec, val, label_check):
         return "" if COLOR_RE.match(val) else "is not a colour like #1a2b3c"
     if kind in ("connector", "word"):
         return "" if WORD_RE.match(val) else "is not a short lowercase word"
+    if kind == "number":
+        v = val.strip()
+        if not v.isdigit() or int(v) > NUMBER_MAX:
+            return "is not a whole number"
+        lo, hi = spec.get("min"), spec.get("max")
+        if isinstance(lo, int) and int(v) < lo:
+            return f"is less than {lo}"
+        if isinstance(hi, int) and int(v) > hi:
+            return f"is more than {hi}"
+        return ""
+    if kind == "date":
+        return "" if _date_of(val.strip()) else "is not a date like 2026-12-31"
     return "has an unknown kind"
 
 
@@ -900,6 +1092,10 @@ def render_step(step, values):
             continue
         if isinstance(v, str):
             whole = TEMPLATE_RE.fullmatch(v)
+            if whole and whole.group(1) == BATCH_NN and k == "display_name" \
+                    and step.get("type") == "accounts.batch":
+                out[k] = v
+                continue
             if whole:
                 val = values.get(whole.group(1))
                 if val is None:
@@ -908,6 +1104,9 @@ def render_step(step, values):
                 continue
 
             def sub(m):
+                if m.group(1) == BATCH_NN and k == "display_name" \
+                        and step.get("type") == "accounts.batch":
+                    return m.group(0)   # the number, filled per account
                 val = values.get(m.group(1))
                 if val is None:
                     raise Refusal(f"step '{step['id']}': '{k}' needs the "
@@ -1186,7 +1385,11 @@ def run(state, profile, drivers, root, now=iso_now):
     values = state["params"]
     steps = {s["id"]: s for s in steps_of(profile, values)}
     ctx = {"label": state["label"], "started": state["created"],
-           "state": state, "values": values}
+           "state": state, "values": values,
+           # RFC-0055 §19.2: a step that makes many things (accounts) writes
+           # each into rec["made"] AS it makes it and saves at once -- an
+           # interrupted step then knows exactly what it made
+           "save": lambda: _save(root, state, drivers)}
     state["state"] = "running"
     _save(root, state, drivers)
     for rec in state["steps"]:

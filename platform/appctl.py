@@ -11547,8 +11547,14 @@ class _BuildDrivers:
     """What each step type does, reads and undoes on THIS node."""
 
     def __init__(self, label, who="root", role="root", probe=None,
-                 sleep=None, purge=False, accounts=False):
+                 sleep=None, purge=False, accounts=False, handout=None):
         self.label = label
+        # RFC-0055 §19.3: where the participants' one-time list goes. None =
+        # this door has no handout (the portal before stage 2): an
+        # accounts.batch that would make an account refuses then. "" = the
+        # default, <build-id>-handout[-n].csv in the working directory.
+        self.handout = handout
+        self._users = None
         self.who, self.role = who, role
         # A rollback keeps an instance's data unless the operator said, in
         # words, that the data this build's instance collected may go too.
@@ -11628,6 +11634,8 @@ class _BuildDrivers:
             # human granted after the step began; nothing is claimed -- a
             # rollback then leaves it, which is the safe side for a person
             return []
+        # accounts.batch writes `made` per account itself, and its check is
+        # only PRESENT when every account is in `made` -- nothing to claim
         return []
 
     def rollback_refusal(self, state):
@@ -11657,6 +11665,10 @@ class _BuildDrivers:
             except (Exception, SystemExit):     # identity unreachable: the
                 code, body = 0, {}              # undo step says it then
             names = (body.get("would_delete") or []) if code == 200 else []
+            # RFC-0055 §19.5: the participants this build made go before the
+            # tenant, in the rollback itself -- they do not hold it
+            own = {m.split(":", 1)[1] for m in made if m.startswith("account:")}
+            names = [n for n in names if n not in own]
             if names:
                 return (f"der Mandant hat {len(names)} Konto/Konten "
                         f"({', '.join(names)}); ein Konto hält den Mandanten "
@@ -12584,6 +12596,142 @@ class _BuildDrivers:
             return True, f"{kind} {iid} bleibt: {r.get('note', '')}"
         return False, f"{kind} {iid}: {r.get('result')} ({r.get('note', '')})"
 
+    # accounts.batch (RFC-0055 §19) ---------------------------------------
+    def _users_now(self, fresh=False):
+        if self._users is None or fresh:
+            self._users = identity_users_brief()
+        return self._users
+
+    def _check_accounts_batch(self, a, ctx):
+        tid, _t = self._tenant()
+        if not tid:
+            return ABSENT_, "noch kein Mandant"
+        spec = tenant_build.batch_spec(a, self.label)
+        users = self._users_now(fresh=True)
+        made = set(ctx["step"].get("made") or [])
+        missing = []
+        for user, _nn, _shown in spec["names"]:
+            u = users.get(user)
+            if u is not None and u.get("tenant") != tid:
+                return CONFLICT_, (f"das Konto {user} besteht schon in einem "
+                                   "anderen Mandanten; es wird nicht übernommen")
+            if u is None or f"account:{user}" not in made:
+                missing.append(user)
+        n = len(spec["names"])
+        if missing:
+            return ABSENT_, (f"{len(missing)} von {n} Teilnehmerkonten fehlen "
+                             f"noch (ab {missing[0]})")
+        return PRESENT_, (f"{n} Teilnehmerkonten bestehen ({spec['names'][0][0]} "
+                          f"bis {spec['names'][-1][0]})")
+
+    def _handout_path(self, ctx):
+        if self.handout:
+            return self.handout
+        bid = ctx["state"]["id"]
+        n, path = 1, os.path.join(os.getcwd(), f"{bid}-handout.csv")
+        while os.path.exists(path):
+            n += 1
+            path = os.path.join(os.getcwd(), f"{bid}-handout-{n}.csv")
+        return path
+
+    def _do_accounts_batch(self, a, ctx):
+        tid, _t = self._tenant()
+        if not tid:
+            return False, "noch kein Mandant", []
+        spec = tenant_build.batch_spec(a, self.label)
+        _ends, deact, dele = tenant_build.batch_dates(spec, ctx["started"])
+        users = self._users_now(fresh=True)
+        rec = ctx["step"]
+        made = rec.setdefault("made", [])
+        all_made = {m for r in ctx["state"]["steps"] for m in r.get("made") or []}
+        todo = []
+        for user, nn, shown in spec["names"]:
+            u = users.get(user)
+            if u is None:
+                todo.append((user, shown, "create"))
+            elif f"account:{user}" in made:
+                continue
+            elif u.get("tenant") == tid and f"tenant:{tid}" in all_made:
+                # made by THIS build into the tenant it made, and the
+                # process ended before `made` was written: its password is
+                # nowhere -- a new one goes into this handout (§19.7: an
+                # interrupted step loses no password)
+                todo.append((user, shown, "reset"))
+            else:
+                return False, (f"das Konto {user} besteht schon und stammt nicht "
+                               "aus diesem Aufbau; es wird nicht übernommen"), []
+        if not todo:
+            return True, "alle Teilnehmerkonten bestehen", []
+        if self.handout is None:
+            return False, ("Teilnehmerkonten legt in Stufe 1 nur die "
+                           "Kommandozeile an (oaap tenant build continue "
+                           "<id> [--handout-file <datei>]); die Liste im "
+                           "Portal folgt in Stufe 2"), []
+        path = self._handout_path(ctx)
+        why = tenant_build_handout_refusal(path)
+        if why:
+            return False, "Teilnehmerliste: " + why, []
+        try:
+            # opened BEFORE the first account exists (cohort §10): a list
+            # that cannot be written stops the step while no password is
+            # held only by it
+            handout = cohort.Handout(path, head=BUILD_HANDOUT_HEAD)
+        except OSError as exc:
+            return False, f"Teilnehmerliste {path}: {exc.strerror or exc}", []
+        rec.setdefault("handouts", []).append(path)
+        ctx["save"]()
+        address = self._probe_url()
+        made_now = reset = 0
+        try:
+            for user, shown, how in todo:
+                password = generate_password()
+                if how == "create":
+                    body = {"username": user, "roles": spec["roles"],
+                            "groups": spec["groups"], "tenant": tid,
+                            "password": password, "display_name": shown,
+                            "must_change_password": True}
+                    if deact or dele:
+                        body.update({"deactivate_at": deact, "delete_at": dele,
+                                     "schedule_reason": "Aufbau " + ctx["state"]["id"]})
+                    code, res = identity_user_create(body)
+                    if code != 201:
+                        return False, (f"{user}: " + str(res.get("error")
+                                       or f"identity antwortete {code}")), []
+                    made_now += 1
+                else:
+                    code, res = identity_user_set_password(user, password, True)
+                    if code != 200:
+                        return False, (f"{user}: " + str(res.get("error")
+                                       or f"identity antwortete {code}")), []
+                    reset += 1
+                handout.add({"username": user, "display_name": shown,
+                             "password": password, "address": address})
+                made.append(f"account:{user}")
+                ctx["save"]()
+        finally:
+            handout.close()
+        note = f"{made_now} Teilnehmerkonten angelegt"
+        if reset:
+            note += f", {reset} mit neuem Passwort (Abbruch davor)"
+        return True, f"{note}; Liste: {path}", []
+
+    def _undo_accounts_batch(self, a, item, ctx):
+        user = item.split(":", 1)[1]
+        u = self._users_now().get(user)
+        if u is None:
+            return True, f"{user} war schon gelöscht"
+        held = [r for r in u.get("roles") or [] if r in ("tenant_admin", "server_admin")]
+        if held:
+            return False, (f"{user} ist inzwischen {', '.join(held)} und bleibt; "
+                           "nimm die Rolle zurück oder lösche das Konto selbst")
+        code, body = identity_user_delete(user)
+        if code == 404:
+            return True, f"{user} war schon gelöscht"
+        if code not in (200, 204):
+            return False, f"{user} bleibt: " + str(body.get("error") or f"identity {code}")
+        self._users.pop(user, None)
+        return True, f"{user} gelöscht"
+
     # backup.check ---------------------------------------------------------
     def _check_backup_check(self, a, ctx):
         tid, _t = self._tenant()
@@ -13057,12 +13205,67 @@ def tenant_build_profiles():
     return out
 
 
-def tenant_build_start(pid, given, who, role, dry_run=False, drivers=None):
+BUILD_HANDOUT_HEAD = ["username", "display_name", "password", "address"]
+
+
+def tenant_build_handout_refusal(path):
+    """Why a participant list may not go to `path` ('' when it may): never
+    over a file that is there (a second copy of passwords), never into the
+    profile or build folders (the node's own, read by the portal)."""
+    why = cohort.handout_path_refusal(path, PROFILE_DIR)
+    if why:
+        return why
+    if cohort._inside(BUILD_DIR, os.path.dirname(os.path.abspath(path))):
+        return "nicht in das Verzeichnis der Aufbauten"
+    return ""
+
+
+def tenant_build_batch_refusal(profile, steps, handout):
+    """RFC-0055 §19, judged at the start before anything runs: every
+    accounts.batch is a sound range (batch_spec), its dates are in the
+    future, its roles are roles identity knows, NO name of its range exists
+    anywhere on the node (T1: never adopted, never a second account with a
+    suffix), and this door has somewhere to put the passwords. '' = fine."""
+    batches = [(sid, a) for sid, typ, a in steps if typ == "accounts.batch"]
+    if not batches:
+        return ""
+    if handout is None:
+        return ("dieses Profil legt Teilnehmerkonten an; deren Liste gibt es "
+                "in Stufe 1 nur auf der Kommandozeile (oaap tenant build start "
+                "... --handout-file <datei>) -- im Portal folgt sie in Stufe 2")
+    if handout:
+        why = tenant_build_handout_refusal(handout)
+        if why:
+            return "Teilnehmerliste: " + why
+    users = identity_users_brief()
+    known = set(identity_assignable_roles())
+    today = datetime.date.today().isoformat()
+    seen = set()
+    for sid, a in batches:
+        spec = tenant_build.batch_spec(a)
+        tenant_build.batch_dates(spec, today)
+        unknown = [r for r in spec["roles"] if r not in known]
+        if unknown:
+            return f"{sid}: keine Rolle dieses Knotens: {', '.join(unknown)}"
+        names = [n for n, _nn, _s in spec["names"]]
+        taken = [n for n in names if n in users or n in seen]
+        if taken:
+            more = f" und {len(taken) - 5} weitere" if len(taken) > 5 else ""
+            return (f"{sid}: die Konten {', '.join(taken[:5])}{more} gibt es "
+                    "auf diesem Knoten schon -- wähle ein anderes Präfix oder "
+                    "einen anderen Bereich; es wird kein Konto übernommen")
+        seen.update(names)
+    return ""
+
+
+def tenant_build_start(pid, given, who, role, dry_run=False, drivers=None,
+                       handout=None):
     """Start a build -> the state document (or the plan for a dry run).
 
     server_admin or the machine's root only, judged HERE and not by the
     caller: this function is the one door the CLI, the portal action and
-    the API all go through.
+    the API all go through. `handout` (RFC-0055 §19.3): None at a door
+    without a participant list, "" for the default file, or a path.
     """
     if role not in ("root", "server_admin"):
         raise tenant_build.Refusal("building a tenant needs server_admin")
@@ -13089,6 +13292,9 @@ def tenant_build_start(pid, given, who, role, dry_run=False, drivers=None):
     # every step is rendered once now: a refusal in step nine is found
     # before step one creates anything
     steps = tenant_build.plan(profile, values)
+    bad = tenant_build_batch_refusal(profile, steps, handout)
+    if bad:
+        raise tenant_build.Refusal(bad)
     if dry_run:
         return {"plan": steps, "profile": profile["id"], "label": label}
     state = tenant_build.new_state(profile, digest, values, who)
@@ -13105,11 +13311,12 @@ def tenant_build_start(pid, given, who, role, dry_run=False, drivers=None):
     except OSError:
         pass
     tenant_build.save_state(BUILD_DIR, state)
-    return _build_drive(state, profile, who, role, drivers)
+    return _build_drive(state, profile, who, role, drivers, handout)
 
 
-def _build_drive(state, profile, who, role, drivers=None):
-    drivers = drivers or _BuildDrivers(state["label"], who, role)
+def _build_drive(state, profile, who, role, drivers=None, handout=None):
+    drivers = drivers or _BuildDrivers(state["label"], who, role,
+                                       handout=handout)
     with tenant_build.RunLock(BUILD_DIR, state["id"]):
         return tenant_build.run(state, profile, drivers, BUILD_DIR)
 
@@ -13128,7 +13335,7 @@ def _build_load(bid, who, role):
 
 
 def tenant_build_continue(bid, who, role, drivers=None, purge=False,
-                          accounts=False):
+                          accounts=False, handout=None):
     state, profile, digest = _build_load(bid, who, role)
     if state["state"] in ("done", "rolled-back"):
         raise tenant_build.Refusal(f"build {bid} is {state['state']}")
@@ -13139,13 +13346,18 @@ def tenant_build_continue(bid, who, role, drivers=None, purge=False,
     if state.get("rolling_back"):
         return _build_rollback_drive(state, profile, who, role, drivers, purge,
                                      accounts)
-    return _build_drive(state, profile, who, role, drivers)
+    if handout:
+        why = tenant_build_handout_refusal(handout)
+        if why:
+            raise tenant_build.Refusal("Teilnehmerliste: " + why)
+    return _build_drive(state, profile, who, role, drivers, handout)
 
 
-def tenant_build_confirm(bid, step, who, role, drivers=None, value=""):
+def tenant_build_confirm(bid, step, who, role, drivers=None, value="",
+                         handout=None):
     state, profile, digest = _build_load(bid, who, role)
     tenant_build.confirm(state, step, BUILD_DIR, value=value)
-    return _build_drive(state, profile, who, role, drivers)
+    return _build_drive(state, profile, who, role, drivers, handout)
 
 
 def _build_rollback_drive(state, profile, who, role, drivers=None,
@@ -13165,6 +13377,13 @@ def tenant_build_rollback(bid, who, role, drivers=None, purge=False,
                                  accounts)
 
 
+def _cli_handout(args):
+    """The command line always has a participant list (RFC-0055 §19.3):
+    the path given, or "" for <build-id>-handout.csv here."""
+    path = getattr(args, "handout_file", None) or ""
+    return os.path.abspath(path) if path else ""
+
+
 def _print_build(state, as_json=False):
     if as_json:
         print(json.dumps(state, indent=1, sort_keys=True))
@@ -13173,6 +13392,12 @@ def _print_build(state, as_json=False):
           f"tenant '{state['label']}'  -> {state['state'].upper()}")
     for r in state["steps"]:
         print(f"  {r['state']:<8} {r['id']:<14} {r['type']:<16} {r['note']}")
+    lists = [p for r in state["steps"] for p in r.get("handouts") or []]
+    if lists:
+        print("Participant list(s), the only copy of the initial passwords -- "
+              "hand them out, then delete:")
+        for p in lists:
+            print(f"  {p}")
     if state["state"] == "waiting":
         print(f"Waiting for a human. Do it, then: sudo oaap tenant build "
               f"continue {state['id']}  (or `confirm {state['id']} --step "
@@ -13208,7 +13433,8 @@ def _tenant_build_cli(args):
                 die("which profile? oaap tenant build start <profile> "
                     "--param label=<kürzel> --param title=\"…\"")
             got = tenant_build_start(arg, given, who, "root",
-                                     dry_run=args.dry_run)
+                                     dry_run=args.dry_run,
+                                     handout=_cli_handout(args))
             if args.dry_run:
                 if as_json:
                     print(json.dumps(got, indent=1))
@@ -13242,12 +13468,14 @@ def _tenant_build_cli(args):
             if sub == "continue":
                 got = tenant_build_continue(
                     arg, who, "root", purge=bool(args.purge_instances),
-                    accounts=bool(args.purge_accounts))
+                    accounts=bool(args.purge_accounts),
+                    handout=_cli_handout(args))
             elif sub == "confirm":
                 if not args.step:
                     die("which step? oaap tenant build confirm <id> --step <id>")
                 got = tenant_build_confirm(arg, args.step, who, "root",
-                                           value=getattr(args, "fingerprint", "") or "")
+                                           value=getattr(args, "fingerprint", "") or "",
+                                           handout=_cli_handout(args))
             else:
                 if not args.yes:
                     state = tenant_build.load_state(BUILD_DIR, arg)
@@ -13267,7 +13495,14 @@ def _tenant_build_cli(args):
                         except (Exception, SystemExit):
                             code, body = 0, {"error": "identity antwortet "
                                                       "nicht; nicht geprüft"}
-                        names = body.get("would_delete") or []
+                        own = {m.split(":", 1)[1] for _s, m in made
+                               if m.startswith("account:")}
+                        names = [n for n in body.get("would_delete") or []
+                                 if n not in own]
+                        if own:
+                            print(f"The {len(own)} participant account(s) this "
+                                  "build made are deleted first (no "
+                                  "--purge-accounts needed).")
                         if code == 200 and names:
                             print(f"The tenant holds {len(names)} local "
                                   f"account(s): {', '.join(names)} -- they "
@@ -40431,6 +40666,26 @@ def identity_user_set_password(username, password, must_change=True):
          "must_change": bool(must_change)}, _operator_name())
 
 
+def identity_users_brief():
+    """{username: {tenant, roles}} of every account on the node (RFC-0055
+    §19: a participant range must touch no existing name; a rollback keeps
+    an account somebody promoted)."""
+    out = _identity_exec(
+        "import json, app as m\n"
+        "print(json.dumps({u['username']: {\n"
+        "  'tenant': m.resolve_tenant(u.get('tenant')) or '',\n"
+        "  'roles': list(u.get('roles') or [])} for u in m.load_users()}))\n")
+    return json.loads(out.strip().splitlines()[-1])
+
+
+def identity_assignable_roles():
+    """The roles identity hands out (identity's ASSIGNABLE_ROLES)."""
+    out = _identity_exec(
+        "import json, app as m\n"
+        "print(json.dumps(list(m.ASSIGNABLE_ROLES)))\n")
+    return json.loads(out.strip().splitlines()[-1])
+
+
 def identity_users_due(now_iso):
     """People whose date has come: [{username, tenant, active, deactivate_at,
     delete_at, reason}] (RFC-0046 §6.3). A deactivation only counts for a
@@ -55259,6 +55514,11 @@ def build_parser():
                            "one with a working API key; realm persons stay)")
     pten.add_argument("--step", default=None,
                       help="for 'build confirm': the waiting step")
+    pten.add_argument("--handout-file", dest="handout_file", default=None,
+                      help="for 'build start|continue|confirm': where the "
+                           "participants' initial passwords go (default "
+                           "<build-id>-handout.csv here; never over a file "
+                           "that exists)")
     pten.add_argument("--json", dest="as_json", action="store_true",
                       help="for 'build': the state as JSON")
     # Closed egress (RFC-0068). Not in any manifest: an app can neither ask

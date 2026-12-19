@@ -39,6 +39,8 @@ STEP_TYPE = {
     # RFC-0109 Stufe 3
     "idp.claim": "Attribut und Scope im Anmeldedienst",
     "destination.bind": "Destination zuordnen (auch als die Person)",
+    # RFC-0055 §19
+    "accounts.batch": "Teilnehmerkonten anlegen",
 }
 OPEN_STATES = ("running", "waiting", "failed")
 BUILD_RE = re.compile(r"^b-[0-9]{8}t[0-9]{6}-[a-z0-9-]{1,63}$")

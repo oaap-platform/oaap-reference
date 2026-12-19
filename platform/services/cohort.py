@@ -614,13 +614,16 @@ class Handout:
     seat it finished.
     """
 
-    def __init__(self, path):
+    def __init__(self, path, head=None):
+        # `head`: other columns for another list of the same kind (RFC-0055
+        # §19.3, the participants of a build) -- same file rules
+        self._head = list(head or HANDOUT_HEAD)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         self._hand_to_caller(fd)
         self.path = path
         self._f = os.fdopen(fd, "w", encoding="utf-8", newline="")
         self._w = csv.writer(self._f)
-        self._w.writerow(HANDOUT_HEAD)
+        self._w.writerow(self._head)
         self._f.flush()
 
     @staticmethod
@@ -638,7 +641,7 @@ class Handout:
             pass
 
     def add(self, row):
-        self._w.writerow([row.get(k, "") for k in HANDOUT_HEAD])
+        self._w.writerow([row.get(k, "") for k in self._head])
         self._f.flush()
 
     def close(self):
