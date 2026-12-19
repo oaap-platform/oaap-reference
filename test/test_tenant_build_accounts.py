@@ -389,6 +389,66 @@ if os.path.exists(P):
 else:
     print("SKIP  oaap-docs nicht ausgecheckt")
 
+# ------------------------------------------------------------------ G
+# Befunde der Messung auf oaap-test (CS 1210): die Vorschau des Rueckbaus
+# folgt den Schaltern, nach dem Rueckbau heisst die Liste nicht mehr
+# "austeilen", und der Satz zu support passt zur Rolle.
+print("G. Rueckbau-Vorschau und Liste danach")
+import argparse                                                   # noqa: E402
+import contextlib                                                 # noqa: E402
+import io                                                         # noqa: E402
+ST = {"id": "b-x", "profile": "schulung", "label": "kx", "state": "done",
+      "steps": [{"id": "tenant", "type": "tenant.create", "state": "done",
+                 "note": "", "made": ["tenant:t1"]},
+                {"id": "kurs", "type": "app.install", "state": "done",
+                 "note": "", "made": ["instance:kx-w"]},
+                {"id": "teilnehmer", "type": "accounts.batch", "state": "done",
+                 "note": "", "made": ["account:kx-tn01"],
+                 "handouts": ["/tmp/b-x-handout.csv"]}]}
+_load, _tad = tb.load_state, a.tenant_accounts_delete
+tb.load_state = lambda d, i: json.loads(json.dumps(ST))
+a.tenant_accounts_delete = lambda label, who, dry=False: (
+    200, {"would_delete": ["kx-tn01", "kx-lehrer"]})
+
+
+def preview(**flags):
+    ns = argparse.Namespace(name="rollback", target="b-x", param=None,
+                            as_json=False, yes=False, purge_instances=False,
+                            purge_accounts=False)
+    for k, v in flags.items():
+        setattr(ns, k, v)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        a._tenant_build_cli(ns)
+    return buf.getvalue()
+
+
+try:
+    plain = preview()
+    ok("ohne Schalter: Daten bleiben, --purge-instances genannt",
+       "is KEPT" in plain and "--purge-instances" in plain, plain)
+    ok("ohne Schalter: fremdes Konto haelt den Mandanten, --purge-accounts genannt",
+       "kx-lehrer -- they keep it" in plain and "kx-tn01," not in plain, plain)
+    both = preview(purge_instances=True, purge_accounts=True)
+    ok("mit --purge-instances: Daten werden geloescht, kein 'KEPT'",
+       "is DELETED" in both and "KEPT" not in both, both)
+    ok("mit --purge-accounts: fremdes Konto wird mitgeloescht, kein Rat mehr",
+       "deleted with it: kx-lehrer" in both and "say so: --purge-accounts" not in both,
+       both)
+finally:
+    tb.load_state, a.tenant_accounts_delete = _load, _tad
+
+for st, want, unwanted in (("done", "hand them out", "open nothing"),
+                           ("rolled-back", "open nothing", "hand them out")):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        a._print_build(dict(ST, state=st), False)
+    out = buf.getvalue()
+    ok(f"Liste im Zustand {st}: '{want}'", want in out and unwanted not in out, out)
+ok("support: Satz spricht nicht vom Verwalter des Mandanten",
+   "sees the whole node" in refused(tb.batch_spec, {"prefix": "t", "from": "1",
+                                                    "to": "2", "roles": "support"}))
+
 print("")
 print("ALL PASS" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

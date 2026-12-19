@@ -683,8 +683,9 @@ def batch_spec(args, label=""):
     bad = [r for r in roles if r in BATCH_REFUSED_ROLES]
     if bad:
         raise Refusal("accounts.batch: a participant never holds "
-                      + ", ".join(bad) + " -- the tenant's administrator is "
-                      "made by a person, not by a list")
+                      + ", ".join(bad) + " -- a role that administers the "
+                      "tenant or sees the whole node is given by a person, "
+                      "not by a list")
     if not roles or not all(WORD_RE.match(r) for r in roles):
         raise Refusal("accounts.batch: 'roles' is a comma list of role names")
     groups = _csv(args.get("groups"))

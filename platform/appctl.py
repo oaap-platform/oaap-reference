@@ -13393,7 +13393,13 @@ def _print_build(state, as_json=False):
     for r in state["steps"]:
         print(f"  {r['state']:<8} {r['id']:<14} {r['type']:<16} {r['note']}")
     lists = [p for r in state["steps"] for p in r.get("handouts") or []]
-    if lists:
+    if lists and state["state"] == "rolled-back":
+        # the accounts are gone; the passwords in the list open nothing
+        print("Participant list(s) of accounts this rollback deleted -- the "
+              "passwords in them open nothing; delete the file(s):")
+        for p in lists:
+            print(f"  {p}")
+    elif lists:
         print("Participant list(s), the only copy of the initial passwords -- "
               "hand them out, then delete:")
         for p in lists:
@@ -13503,7 +13509,11 @@ def _tenant_build_cli(args):
                             print(f"The {len(own)} participant account(s) this "
                                   "build made are deleted first (no "
                                   "--purge-accounts needed).")
-                        if code == 200 and names:
+                        if code == 200 and names and args.purge_accounts:
+                            print(f"The tenant's {len(names)} other local "
+                                  f"account(s) are deleted with it: "
+                                  f"{', '.join(names)}")
+                        elif code == 200 and names:
                             print(f"The tenant holds {len(names)} local "
                                   f"account(s): {', '.join(names)} -- they "
                                   "keep it from being removed. To delete them "
@@ -13511,7 +13521,11 @@ def _tenant_build_cli(args):
                         elif code not in (200, 404):
                             print("Accounts: " + str(body.get("error") or code),
                                   flush=True)
-                    if any(m.startswith("instance:") for _s, m in made):
+                    if (any(m.startswith("instance:") for _s, m in made)
+                            and args.purge_instances):
+                        print("The data of the instance(s) above is DELETED "
+                              "with them (--purge-instances).")
+                    elif any(m.startswith("instance:") for _s, m in made):
                         print("The data of the instance(s) above is KEPT "
                               "(and then keeps the tenant from being "
                               "removed). To delete that data too, say so: "
