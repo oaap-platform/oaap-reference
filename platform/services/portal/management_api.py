@@ -133,12 +133,53 @@ def extract_archive(data, dest):
                 out.write(chunk)
 
 
+SHEET_HEAD = ("username", "display_name", "password", "address")
+
+
+def handout_sheets(csv_bytes):
+    """RFC-0055 §19 T3: one printable page per participant (HTML, a page
+    break between them) -> bytes, or None for a list without those columns
+    (a cohort's). Escaped field by field: a display name is somebody's text."""
+    import csv as _csv
+    from html import escape
+    try:
+        rows = list(_csv.DictReader(io.StringIO(csv_bytes.decode("utf-8"))))
+    except (UnicodeDecodeError, _csv.Error):
+        return None
+    if not rows or any(k not in rows[0] for k in SHEET_HEAD):
+        return None
+    pages = []
+    for r in rows:
+        addr = escape(r.get("address") or "")
+        pages.append(
+            '<section><h1>Dein Zugang</h1>'
+            f'<p class="who">{escape(r.get("display_name") or "")}</p>'
+            '<table>'
+            f'<tr><th>Adresse</th><td>{addr or "–"}</td></tr>'
+            f'<tr><th>Benutzername</th><td><code>{escape(r.get("username") or "")}</code></td></tr>'
+            f'<tr><th>Startpasswort</th><td><code>{escape(r.get("password") or "")}</code></td></tr>'
+            '</table>'
+            '<p>Beim ersten Anmelden wählst Du ein eigenes Passwort. '
+            'Das Startpasswort gilt danach nicht mehr.</p></section>')
+    return ('<!DOCTYPE html><html lang="de"><head><meta charset="utf-8">'
+            '<title>Zugänge</title><style>'
+            'body{font:16px/1.5 system-ui,sans-serif;margin:0}'
+            'section{padding:2.5rem;page-break-after:always;break-after:page}'
+            'h1{font-size:1.4rem;margin:0 0 .5rem}.who{font-size:1.2rem;margin:0 0 1rem}'
+            'th{text-align:left;padding:.4rem 1.5rem .4rem 0;font-weight:600}'
+            'code{font-size:1.15rem;letter-spacing:.04em}'
+            '</style></head><body>' + "".join(pages) + '</body></html>'
+            ).encode("utf-8")
+
+
 def handout_zip(csv_bytes, password=""):
     """The handout as a ZIP -> (bytes, encrypted?).
 
     With a password it is AES-256 (pyzipper); without one it is a plain
-    container -- the trainer's call, said in a response header.
+    container -- the trainer's call, said in a response header. A list of
+    participants (RFC-0055 §19) carries one printable page each beside it.
     """
+    sheets = handout_sheets(csv_bytes)
     buf = io.BytesIO()
     if password:
         import pyzipper
@@ -147,9 +188,13 @@ def handout_zip(csv_bytes, password=""):
             z.setpassword(password.encode("utf-8"))
             z.setencryption(pyzipper.WZ_AES, nbits=256)
             z.writestr("handout.csv", csv_bytes)
+            if sheets:
+                z.writestr("zettel.html", sheets)
     else:
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
             z.writestr("handout.csv", csv_bytes)
+            if sheets:
+                z.writestr("zettel.html", sheets)
     return buf.getvalue(), bool(password)
 
 
@@ -589,10 +634,24 @@ def jobs_handout(rid):
     return Response(blob, mimetype="application/zip", headers=headers)
 
 
-def claim_handout(rid, cohort, password):
+def handout_fetched(rid):
+    """{by, at} of a list that was fetched from this job, or None."""
+    return read_json(os.path.join(SPOOL_DIR, "jobs", rid, "fetched.json"))
+
+
+def handout_waiting(rid):
+    return os.path.isfile(os.path.join(SPOOL_DIR, "jobs", rid, "handout.csv"))
+
+
+def claim_handout(rid, cohort, password, note=None):
     """Take the one-time handout of a finished job -> (zip bytes, encrypted)
     or None when it is gone. The rename is atomic: exactly one caller wins,
-    then the CSV is shredded and the fetch is noted in the audit log."""
+    then the CSV is shredded and the fetch is noted in the audit log.
+
+    `note` (RFC-0055 §19): the request that notes the fetch for another
+    kind of job -- {"action", "op", "args"}; the job id and whether it was
+    encrypted are added. Who and when stay beside the job for the page's
+    "fetched by … at …" (§19.3)."""
     jdir = os.path.join(SPOOL_DIR, "jobs", rid)
     src = os.path.join(jdir, "handout.csv")
     claimed = os.path.join(jdir, f"handout.claimed.{uuid.uuid4().hex[:8]}")
@@ -606,6 +665,18 @@ def claim_handout(rid, cohort, password):
         blob, encrypted = handout_zip(raw, password)
     finally:
         shred(claimed)
+    try:
+        with open(os.path.join(jdir, "fetched.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump({"by": CTX["caller_name"](), "encrypted": encrypted,
+                       "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}, f)
+    except OSError:
+        pass
+    if note:
+        CTX["queue"](uuid.uuid4().hex, "", {
+            "action": note["action"], "op": note.get("op", "handout-note"),
+            "args": dict(note.get("args") or {}, job=rid, encrypted=encrypted)}, 0)
+        return blob, encrypted
     CTX["queue"](uuid.uuid4().hex, "", {
         "action": "cohort", "op": "handout-note",
         "args": {"cohort": cohort, "job": rid, "encrypted": encrypted}}, 0)

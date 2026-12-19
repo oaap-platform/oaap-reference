@@ -321,6 +321,9 @@ def start_params(profile, form):
 
 # ------------------------------------------------------------- the detail
 
+HANDOUT_JOB_RE = re.compile(r"[/\\]jobs[/\\]([0-9a-f]{32})[/\\]handout\.csv$")
+
+
 def detail(build):
     """Eine Objektseite: Kopf, Schritte, und was auf einen Menschen wartet."""
     label, tone = state_label(build.get("state"))
@@ -355,6 +358,17 @@ def detail(build):
                          for m in r.get("made") or [])
     made_tenant = any(m.startswith("tenant:") for r in build.get("steps") or []
                       for m in r.get("made") or [])
+    # RFC-0055 §19 stage 2: the participants this build made, and where their
+    # list went -- a job folder of the portal (fetched once from the page) or
+    # a file on the node (the command line)
+    participants = [m.split(":", 1)[1] for r in build.get("steps") or []
+                    if r.get("type") == "accounts.batch"
+                    for m in r.get("made") or [] if m.startswith("account:")]
+    handouts = []
+    for r in build.get("steps") or []:
+        for p in r.get("handouts") or []:
+            m = HANDOUT_JOB_RE.search(str(p))
+            handouts.append({"job": m.group(1)} if m else {"path": str(p)})
     return {"id": build.get("id", ""), "label": build.get("label", ""),
             "profile": build.get("profile", ""), "state": label, "tone": tone,
             # RFC-0079 D4: which file this build ran
@@ -368,6 +382,7 @@ def detail(build):
             "rollbackable": build.get("state") != "rolled-back",
             "made_instances": made_instances,
             "made_tenant": made_tenant,
+            "participants": participants, "handouts": handouts,
             "running": build.get("state") == "running"}
 
 

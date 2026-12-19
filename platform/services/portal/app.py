@@ -23,7 +23,7 @@ from urllib.parse import quote
 from urllib.parse import parse_qsl as _parse_qsl, urlencode as _urlencode
 
 import requests
-from flask import (Flask, g, make_response, redirect, render_template_string,
+from flask import (Flask, Response, g, make_response, redirect, render_template_string,
                    has_request_context, request, send_file)
 from markupsafe import Markup
 
@@ -713,6 +713,7 @@ USERS_LIST_BODY = """
 <div class="pagehead">
   <h1>Benutzer</h1>
   <span><a class="btn" href="/users/new">Benutzer anlegen</a>
+        <a class="btn" href="/users/participants">Teilnehmer anlegen</a>
         <a class="btn" href="/users/new?kind=machine">Maschine anlegen</a></span>
 </div>
 {% if error %}<p class="err">{{ error }}</p>{% endif %}
@@ -18838,6 +18839,49 @@ BUILD_DETAIL_BODY = """
     {% endfor %}
   </table>
 </div>
+
+{% if b.participants or b.handouts %}
+<div class="card">
+  <h2>Teilnehmer</h2>
+  <p>{{ b.participants|length }} Teilnehmerkonten hat dieser Aufbau angelegt{% if b.participants %}
+  ({{ b.participants[0] }}{% if b.participants|length > 1 %} bis {{ b.participants[-1] }}{% endif %}){% endif %}.</p>
+  {% for h in lists %}
+    {% if h.waiting %}
+    <form method="post" action="/aufbau/{{ b.id }}/liste" class="seatopt">
+      <input type="hidden" name="job" value="{{ h.job }}">
+      <p><strong>Teilnehmerliste{% if lists|length > 1 %} {{ loop.index }}{% endif %}</strong> liegt bereit —
+      <strong>nur einmal</strong> abholbar, danach wird sie auf dem Knoten vernichtet. Im ZIP: die Liste (CSV)
+      und je Teilnehmer eine Seite zum Ausdrucken (<code>zettel.html</code>).</p>
+      <label>Passwort für das ZIP (mind. 8 Zeichen, leer = unverschlüsselt)
+        <input type="password" name="password" autocomplete="new-password" minlength="8"></label>
+      <button class="btn">Teilnehmerliste holen</button>
+      <p class="muted">Das Passwort des ZIP getrennt von der Datei weitergeben. Nicht abgeholt, wird die Liste nach 24 Stunden vernichtet.</p>
+    </form>
+    {% elif h.fetched %}
+    <p class="muted">Teilnehmerliste{% if lists|length > 1 %} {{ loop.index }}{% endif %}: geholt am {{ h.fetched.at[:16]|replace("T", " ") }} UTC von {{ h.fetched.by }}{% if not h.fetched.encrypted %} (unverschlüsselt){% endif %}.</p>
+    {% elif h.path %}
+    <p class="muted">Teilnehmerliste auf dem Knoten (Kommandozeile): <code>{{ h.path }}</code></p>
+    {% else %}
+    <p class="muted">Teilnehmerliste{% if lists|length > 1 %} {{ loop.index }}{% endif %}: nicht mehr da (geholt oder nach 24 Stunden vernichtet).</p>
+    {% endif %}
+  {% endfor %}
+  {% if lists|length > 1 %}<p class="muted">Es gibt {{ lists|length }} Listen: ein fortgesetzter Aufbau schreibt die restlichen Konten in eine zweite.</p>{% endif %}
+  {% if b.participants and b.raw_state != 'rolled-back' %}
+  <h3>Alle Teilnehmer dieses Aufbaus</h3>
+  <p class="muted">Ohne Rückbau: der Mandant mit seinen Daten bleibt. Jedes Konto für sich; eines, das inzwischen
+  <code>tenant_admin</code> ist oder einen gültigen API-Schlüssel hat, bleibt und wird genannt.</p>
+  <form method="post" action="/aufbau/{{ b.id }}/teilnehmer" style="display:inline">
+    <input type="hidden" name="do" value="lock"><button class="btn">Teilnehmer sperren</button></form>
+  <form method="post" action="/aufbau/{{ b.id }}/teilnehmer" style="display:inline">
+    <input type="hidden" name="do" value="unlock"><button class="btn">Teilnehmer entsperren</button></form>
+  <form method="post" action="/aufbau/{{ b.id }}/teilnehmer" style="margin-top:.6rem">
+    <input type="hidden" name="do" value="delete">
+    <label>Zum Löschen die Zahl der Konten eintippen: <code>{{ b.participants|length }}</code>
+      <input type="text" name="confirm" autocomplete="off" required size="5"></label>
+    <button class="btn" style="background:#b91c1c">Teilnehmer löschen</button></form>
+  {% endif %}
+</div>
+{% endif %}
 {% if b.rollbackable %}
 <div class="card" style="border-color:#fca5a5">
   <h2>Zurückbauen</h2>
@@ -19033,7 +19077,240 @@ def build_detail_page(bid):
                 setup_url=_place_url(b.get("label"), "/einrichten"),
                 b=build_view.detail(b), job=_build_job_note(
                     sc[0], sc[1], request.args.get("job", "")),
+                lists=_build_lists(build_view.detail(b)),
                 error=request.args.get("err"))
+
+
+def _build_lists(b):
+    """The participant lists of a build page: waiting, fetched, on the node."""
+    out = []
+    for h in b.get("handouts") or []:
+        if h.get("job") and management_api.JOB_RE.match(h["job"]):
+            out.append({"job": h["job"],
+                        "waiting": management_api.handout_waiting(h["job"]),
+                        "fetched": management_api.handout_fetched(h["job"])})
+        else:
+            out.append({"path": h.get("path", "")})
+    return out
+
+
+@app.post("/aufbau/<bid>/liste")
+def build_handout_fetch(bid):
+    """RFC-0055 §19.3: the participant list, once, as a ZIP (optional AES)."""
+    sc = _build_scope()
+    if sc is None:
+        return _build_denied()
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    b = build_view.find_build(_build_view(), bid)
+    rid = request.form.get("job", "")
+    if b is None or rid not in [h.get("job") for h in build_view.detail(b)["handouts"]]:
+        return redirect("/aufbau")
+    password = request.form.get("password", "")
+    if password and len(password) < management_api.MIN_PASSWORD:
+        return redirect(f"/aufbau/{bid}?err=" + quote(
+            f"Das Passwort braucht mindestens {management_api.MIN_PASSWORD} Zeichen; "
+            "nichts wurde abgeholt."))
+    got = management_api.claim_handout(rid, "", password, note={
+        "action": "tenant-build", "op": "handout-note", "args": {"build": bid}})
+    if got is None:
+        return redirect(f"/aufbau/{bid}?err=" + quote(
+            "Diese Liste wurde schon abgeholt oder ist nicht mehr da."))
+    blob, encrypted = got
+    headers = {"Content-Disposition": f'attachment; filename="teilnehmer-{b.get("label", "")}-{rid[:6]}.zip"',
+               "Cache-Control": "no-store"}
+    if not encrypted:
+        headers["X-OAAP-Handout"] = "unencrypted"
+    return Response(blob, mimetype="application/zip", headers=headers)
+
+
+@app.post("/aufbau/<bid>/teilnehmer")
+def build_participants_act(bid):
+    """RFC-0055 §19.5 T5: lock, unlock or delete this build's participants."""
+    sc = _build_scope()
+    if sc is None:
+        return _build_denied()
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    b = build_view.find_build(_build_view(), bid)
+    do = request.form.get("do", "")
+    if b is None or do not in ("lock", "unlock", "delete"):
+        return redirect("/aufbau")
+    n = len(build_view.detail(b)["participants"])
+    if do == "delete" and request.form.get("confirm", "").strip() != str(n):
+        return redirect(f"/aufbau/{bid}?err=" + quote(
+            f"Zum Löschen die Zahl {n} eintippen; nichts wurde gelöscht."))
+    rid = management_api.enqueue(sc[0], sc[1], "participants",
+                                 {"build": bid, "do": do}, action="tenant-build")
+    return redirect(f"/aufbau/{bid}?job={rid}")
+
+
+# ---------------------------------------------------------------------------
+# „Teilnehmer anlegen“ (RFC-0055 §19 T7): many accounts for a tenant that
+# exists, the build step's rules without a build. The host judges who may
+# act in which tenant again (user_batch_job); the list waits in the job's
+# folder for one fetch, as a cohort's does.
+
+def _batch_scope():
+    """(tenant_id, role) of a server_admin or tenant_admin, else None."""
+    role, mine = caller_scope()
+    return (mine, role) if role in ("server_admin", "tenant_admin") else None
+
+
+def _batch_job(rid):
+    if not management_api.JOB_RE.match(rid or ""):
+        return None
+    meta = management_api.read_json(
+        os.path.join(management_api.SPOOL_DIR, "jobs", rid, "meta.json")) or {}
+    role, _mine = caller_scope()
+    if meta.get("action") != "user-batch" or (
+            role != "server_admin" and meta.get("by") != caller_name()):
+        return None
+    st = management_api.job_status(management_api.SPOOL_DIR, rid)
+    res = (management_api.read_json(os.path.join(
+        management_api.SPOOL_DIR, "jobs", rid, "result.json")) or {}) if st == "done" else {}
+    return {"id": rid, "done": st == "done", "ok": bool(res.get("ok")),
+            "text": res.get("message", ""), "tenant": meta.get("tenant_label", ""),
+            "waiting": management_api.handout_waiting(rid),
+            "fetched": management_api.handout_fetched(rid)}
+
+
+@app.get("/users/participants")
+def users_batch_page(form=None, error=None, status=200):
+    denied = require_user_admin()
+    if denied:
+        return denied
+    sc = _batch_scope()
+    if sc is None:
+        return redirect("/users?err=" + quote("Teilnehmer legt server_admin oder tenant_admin an."))
+    job = _batch_job(request.args.get("job", ""))
+    return page(USERS_BATCH_BODY, "Teilnehmer anlegen", "users", status=status,
+                job=job, form=form or {"from": "1", "to": "12", "roles": "user",
+                                       "display_name": "Teilnehmer {nn}",
+                                       "deactivate_after": "1d", "delete_after": "14d"},
+                tenants=_tenant_choices(), all_roles=[r for r in _role_choices()
+                                                      if r not in ("tenant_admin", "server_admin", "support")],
+                server_admin=sc[1] == "server_admin" and bool(_tenant_choices()),
+                error=error or request.args.get("err"))
+
+
+@app.post("/users/participants")
+def users_batch_start():
+    denied = require_user_admin()
+    if denied:
+        return denied
+    sc = _batch_scope()
+    if sc is None:
+        return redirect("/users")
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    keys = ("tenant", "prefix", "from", "to", "roles", "groups", "display_name",
+            "ends", "deactivate_after", "delete_after")
+    form = {k: request.form.get(k, "").strip() for k in keys}
+    form["roles"] = ",".join(request.form.getlist("roles")) or form["roles"] or "user"
+    if not form["to"]:
+        return users_batch_page(form, "Bitte „bis Nummer“ ausfüllen.", 400)
+    if sc[1] == "server_admin" and not form["tenant"]:
+        return users_batch_page(form, "Bitte einen Mandanten wählen.", 400)
+    # the tenant travels as a WISH: the host puts a tenant_admin into their own
+    tid = sc[0] if sc[1] != "server_admin" else form["tenant"]
+    rid = management_api.enqueue(tid, sc[1], "add", dict(form, tenant=tid),
+                                 extra=None, action="user-batch")
+    _mark_job(rid, action="user-batch", tenant_label=tenant_label(tid))
+    return redirect(f"/users/participants?job={rid}", code=303)
+
+
+def _mark_job(rid, **more):
+    """Note in the job's meta what kind of job it is (the meta the API wrote
+    knows only `op`) -- the page fetches only its own kind's list."""
+    path = os.path.join(management_api.SPOOL_DIR, "jobs", rid, "meta.json")
+    meta = management_api.read_json(path) or {}
+    meta.update(more)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(meta, f)
+    os.replace(tmp, path)
+
+
+@app.post("/users/participants/liste")
+def users_batch_fetch():
+    denied = require_user_admin()
+    if denied:
+        return denied
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    rid = request.form.get("job", "")
+    job = _batch_job(rid)
+    if job is None or not job["done"]:
+        return redirect("/users/participants")
+    password = request.form.get("password", "")
+    if password and len(password) < management_api.MIN_PASSWORD:
+        return redirect(f"/users/participants?job={rid}&err=" + quote(
+            f"Das Passwort braucht mindestens {management_api.MIN_PASSWORD} Zeichen."))
+    meta = management_api.read_json(
+        os.path.join(management_api.SPOOL_DIR, "jobs", rid, "meta.json")) or {}
+    got = management_api.claim_handout(rid, "", password, note={
+        "action": "user-batch", "op": "handout-note",
+        "args": {"tenant": meta.get("tenant", ""), "prefix": ""}})
+    if got is None:
+        return redirect(f"/users/participants?job={rid}")
+    blob, encrypted = got
+    headers = {"Content-Disposition": f'attachment; filename="teilnehmer-{job["tenant"]}-{rid[:6]}.zip"',
+               "Cache-Control": "no-store"}
+    if not encrypted:
+        headers["X-OAAP-Handout"] = "unencrypted"
+    return Response(blob, mimetype="application/zip", headers=headers)
+
+
+USERS_BATCH_BODY = """
+<a class="back" href="/users">← Zurück zu den Benutzern</a>
+<div class="pagehead"><h1>Teilnehmer anlegen</h1></div>
+{% if error %}<p class="err">{{ error }}</p>{% endif %}
+{% if job %}
+<div class="card">
+  {% if not job.done %}
+  <p class="muted">Der Auftrag läuft auf dem Knoten — diese Seite lädt sich neu.</p>
+  <script>setTimeout(function(){location.reload();}, 2000);</script>
+  {% else %}
+  <p class="{{ 'ok' if job.ok else 'err' }}" style="white-space:pre-wrap">{{ job.text }}</p>
+  {% if job.waiting %}
+  <form method="post" action="/users/participants/liste">
+    <input type="hidden" name="job" value="{{ job.id }}">
+    <p><strong>Teilnehmerliste</strong> liegt bereit — <strong>nur einmal</strong> abholbar. Im ZIP: die Liste (CSV)
+    und je Teilnehmer eine Seite zum Ausdrucken (<code>zettel.html</code>).</p>
+    <label>Passwort für das ZIP (mind. 8 Zeichen, leer = unverschlüsselt)
+      <input type="password" name="password" autocomplete="new-password" minlength="8"></label>
+    <button class="btn">Teilnehmerliste holen</button>
+    <p class="muted">Nicht abgeholt, wird die Liste nach 24 Stunden vernichtet.</p>
+  </form>
+  {% elif job.fetched %}
+  <p class="muted">Teilnehmerliste geholt am {{ job.fetched.at[:16]|replace("T", " ") }} UTC von {{ job.fetched.by }}.</p>
+  {% endif %}
+  {% endif %}
+</div>
+{% endif %}
+<form class="card" method="post" action="/users/participants">
+  <p>Legt viele Konten auf einmal an, mit Startpasswort und Wechselzwang — etwa für eine Schulung
+  in einem Mandanten, den es schon gibt. Die Namen sind ein Präfix und eine Nummer
+  (<code>kurs1-tn01</code> …); kein Name des Bereichs darf auf dem Knoten schon vergeben sein.
+  In einem Mandanten mit eigenem Anmeldedienst (Realm) geht das nicht.</p>
+  {% if server_admin %}
+  <label>Mandant <select name="tenant" required><option value="">– Mandant wählen –</option>{% for t in tenants %}<option value="{{ t.id }}" {{ 'selected' if form.tenant == t.id }}>{{ t.name }}</option>{% endfor %}</select></label>
+  {% endif %}
+  <label>Präfix (leer = <code>&lt;Kürzel des Mandanten&gt;-tn</code>) <input type="text" name="prefix" value="{{ form.prefix or '' }}" pattern="[a-z0-9][a-z0-9._-]*"></label>
+  <label>von Nummer <input type="number" name="from" min="0" value="{{ form['from'] }}"></label>
+  <label>bis Nummer <input type="number" name="to" min="0" value="{{ form.to }}" required></label>
+  <label>Anzeigename (<code>{nn}</code> = die Nummer) <input type="text" name="display_name" value="{{ form.display_name }}"></label>
+  <fieldset><legend>Rollen</legend>{% for r in all_roles %}
+    <label class="seatopt"><input type="checkbox" name="roles" value="{{ r }}" {{ 'checked' if r in (form.roles or 'user').split(',') }}> {{ r }}</label>{% endfor %}</fieldset>
+  <label>Gruppen (durch Komma) <input type="text" name="groups" value="{{ form.groups or '' }}"></label>
+  <label>Kursende (leer = heute + 7 Tage) <input type="date" name="ends" value="{{ form.ends or '' }}"></label>
+  <label>Sperren nach dem Kursende (z. B. <code>1d</code>, leer = nie) <input type="text" name="deactivate_after" value="{{ form.deactivate_after or '' }}"></label>
+  <label>Löschen nach dem Kursende (z. B. <code>14d</code>, leer = nie) <input type="text" name="delete_after" value="{{ form.delete_after or '' }}"></label>
+  <button class="btn">Teilnehmer anlegen</button>
+</form>
+"""
 
 
 @app.post("/aufbau/<bid>/<verb>")

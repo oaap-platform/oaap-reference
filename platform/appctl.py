@@ -12663,10 +12663,10 @@ class _BuildDrivers:
         if not todo:
             return True, "alle Teilnehmerkonten bestehen", []
         if self.handout is None:
-            return False, ("Teilnehmerkonten legt in Stufe 1 nur die "
-                           "Kommandozeile an (oaap tenant build continue "
-                           "<id> [--handout-file <datei>]); die Liste im "
-                           "Portal folgt in Stufe 2"), []
+            return False, ("an dieser Tür gibt es keinen Ort für die "
+                           "Teilnehmerliste (Kommandozeile: oaap tenant build "
+                           "continue <id> [--handout-file <datei>]; im Portal: "
+                           "Fortsetzen auf der Seite des Aufbaus)"), []
         path = self._handout_path(ctx)
         why = tenant_build_handout_refusal(path)
         if why:
@@ -12842,7 +12842,20 @@ def job_result_fill(req, rid, ok, msg):
     os.replace(done + ".tmp", done)
 
 
-def tenant_build_job(req, role, actor):
+def _job_handout(rid):
+    """RFC-0055 §19 stage 2: a build run from the portal or the API writes its
+    participant list into the job's own folder, as a cohort job does
+    (`handout.csv`); the portal hands it out once from there. None when the
+    request has no job folder -- then no account is made (the start refuses)."""
+    if not JOB_ID_RE.match(str(rid or "")):
+        return None
+    jdir = os.path.join(JOBS_DIR, rid)
+    if not os.path.isdir(jdir):
+        return None
+    return os.path.join(jdir, "handout.csv")
+
+
+def tenant_build_job(req, role, actor, rid=""):
     """One build operation for the portal action and the API -> (ok,
     sentence, build id). `role` and `actor` come from the ACTOR's own record
     (the worker derives them), never from the request: the spool is data,
@@ -12855,6 +12868,22 @@ def tenant_build_job(req, role, actor):
         return False, "building a tenant needs server_admin", bid
     purge = bool(a.get("purge_instances"))
     accounts = bool(a.get("purge_accounts"))
+    handout = _job_handout(rid)
+    if op == "handout-note":
+        # the portal fetched a list: who and when go into the audit log --
+        # never the list itself, never the password of the ZIP
+        audit_tenant("tenant.build.handout", ensure_default_tenant(),
+                     subject=bid, who=actor or "portal", role=role,
+                     detail=f"job {str(a.get('job') or '')[:32]}, "
+                            f"{'encrypted' if a.get('encrypted') else 'unencrypted'}")
+        return True, "recorded", bid
+    if op == "participants":
+        try:
+            rows = tenant_build_participants(bid, str(a.get("do") or ""),
+                                             actor, role)
+        except tenant_build.Refusal as exc:
+            return False, str(exc), bid
+        return participants_sentence(rows, str(a.get("do") or "")) + (bid,)
     try:
         if op == "start":
             params = a.get("params")
@@ -12865,13 +12894,15 @@ def tenant_build_job(req, role, actor):
                                            "text values")
             state = tenant_build_start(
                 str(a.get("profile") or ""),
-                {k: str(v) for k, v in params.items()}, actor, role)
+                {k: str(v) for k, v in params.items()}, actor, role,
+                handout=handout)
         elif op == "continue":
             state = tenant_build_continue(bid, actor, role, purge=purge,
-                                          accounts=accounts)
+                                          accounts=accounts, handout=handout)
         elif op == "confirm":
             state = tenant_build_confirm(bid, str(a.get("step") or ""),
-                                         actor, role, value=str(a.get("value") or ""))
+                                         actor, role, value=str(a.get("value") or ""),
+                                         handout=handout)
         elif op == "rollback":
             state = tenant_build_rollback(bid, actor, role, purge=purge,
                                           accounts=accounts)
@@ -13230,9 +13261,10 @@ def tenant_build_batch_refusal(profile, steps, handout):
     if not batches:
         return ""
     if handout is None:
-        return ("dieses Profil legt Teilnehmerkonten an; deren Liste gibt es "
-                "in Stufe 1 nur auf der Kommandozeile (oaap tenant build start "
-                "... --handout-file <datei>) -- im Portal folgt sie in Stufe 2")
+        return ("dieses Profil legt Teilnehmerkonten an, und an dieser Tür gibt "
+                "es keinen Ort für ihre Liste (Kommandozeile: oaap tenant build "
+                "start ... --handout-file <datei>; im Portal holt man sie auf "
+                "der Seite des Aufbaus)")
     if handout:
         why = tenant_build_handout_refusal(handout)
         if why:
@@ -13244,18 +13276,137 @@ def tenant_build_batch_refusal(profile, steps, handout):
     for sid, a in batches:
         spec = tenant_build.batch_spec(a)
         tenant_build.batch_dates(spec, today)
-        unknown = [r for r in spec["roles"] if r not in known]
-        if unknown:
-            return f"{sid}: keine Rolle dieses Knotens: {', '.join(unknown)}"
-        names = [n for n, _nn, _s in spec["names"]]
-        taken = [n for n in names if n in users or n in seen]
-        if taken:
-            more = f" und {len(taken) - 5} weitere" if len(taken) > 5 else ""
-            return (f"{sid}: die Konten {', '.join(taken[:5])}{more} gibt es "
-                    "auf diesem Knoten schon -- wähle ein anderes Präfix oder "
-                    "einen anderen Bereich; es wird kein Konto übernommen")
-        seen.update(names)
+        why = batch_names_refusal(spec, users, known, seen)
+        if why:
+            return f"{sid}: {why}"
+        seen.update(n for n, _nn, _s in spec["names"])
     return ""
+
+
+def batch_names_refusal(spec, users, known, seen=()):
+    """Roles identity knows, and NO name of the range anywhere on the node
+    (RFC-0055 §19 T1: never adopted, never a second account with a suffix)
+    -> one sentence, or ''."""
+    unknown = [r for r in spec["roles"] if r not in known]
+    if unknown:
+        return f"keine Rolle dieses Knotens: {', '.join(unknown)}"
+    names = [n for n, _nn, _s in spec["names"]]
+    taken = [n for n in names if n in users or n in seen]
+    if taken:
+        more = f" und {len(taken) - 5} weitere" if len(taken) > 5 else ""
+        return (f"die Konten {', '.join(taken[:5])}{more} gibt es "
+                "auf diesem Knoten schon -- wähle ein anderes Präfix oder "
+                "einen anderen Bereich; es wird kein Konto übernommen")
+    return ""
+
+
+BATCH_ARGS = ("prefix", "from", "to", "roles", "groups", "display_name",
+              "ends", "deactivate_after", "delete_after")
+
+
+def user_add_batch(tid, given, handout, who, role):
+    """RFC-0055 §19.6 T7: participant accounts for a tenant that exists, the
+    build step's rules without a build -> (ok, sentence, [usernames]).
+
+    `given` holds the step's arguments (BATCH_ARGS, text); `handout` is the
+    list's path (None = this door has none -> refused before anything is
+    made). The caller has settled WHO may act in WHICH tenant (a tenant_admin
+    only in their own). Refused for a tenant with its own realm (T8): OAAP
+    never creates a person there."""
+    if role not in ("root", "server_admin", "tenant_admin"):
+        return False, "Teilnehmerkonten legt server_admin oder tenant_admin an", []
+    t = load_tenants().get(tid or "")
+    if not t:
+        return False, "diesen Mandanten gibt es auf diesem Knoten nicht", []
+    if (t.get("idp") or {}).get("connector"):
+        return False, ("dieser Mandant meldet über einen eigenen Anmeldedienst "
+                       "(Realm) an; dort legt OAAP keine Personen an (RFC-0055 "
+                       "§19 T8)"), []
+    a = {k: str(given.get(k) or "") for k in BATCH_ARGS}
+    a["prefix"] = a["prefix"] or f"{t.get('label', '')}-tn"
+    a["from"] = a["from"] or "1"
+    try:
+        spec = tenant_build.batch_spec(a, t.get("label", ""))
+        today = datetime.date.today().isoformat()
+        _ends, deact, dele = tenant_build.batch_dates(spec, today)
+    except tenant_build.Refusal as exc:
+        return False, str(exc).replace("accounts.batch: ", ""), []
+    users = identity_users_brief()
+    why = batch_names_refusal(spec, users, set(identity_assignable_roles()))
+    if why:
+        return False, why, []
+    if handout is None:
+        return False, "an dieser Tür gibt es keinen Ort für die Teilnehmerliste", []
+    why = tenant_build_handout_refusal(handout)
+    if why:
+        return False, "Teilnehmerliste: " + why, []
+    try:
+        lst = cohort.Handout(handout, head=BUILD_HANDOUT_HEAD)
+    except OSError as exc:
+        return False, f"Teilnehmerliste {handout}: {exc.strerror or exc}", []
+    host = load_external()
+    address = f"https://{t.get('label')}.{host}/" if host else ""
+    made = []
+    reason = "Teilnehmer " + datetime.date.today().isoformat() + " (" + who + ")"
+    try:
+        for user, _nn, shown in spec["names"]:
+            password = generate_password()
+            body = {"username": user, "roles": spec["roles"],
+                    "groups": spec["groups"], "tenant": tid,
+                    "password": password, "display_name": shown,
+                    "must_change_password": True}
+            if deact or dele:
+                body.update({"deactivate_at": deact, "delete_at": dele,
+                             "schedule_reason": reason})
+            code, res = identity_user_create(body)
+            if code != 201:
+                break
+            lst.add({"username": user, "display_name": shown,
+                     "password": password, "address": address})
+            made.append(user)
+    finally:
+        lst.close()
+    audit_tenant("user.add-batch", tid, subject=a["prefix"], who=who, role=role,
+                 result="ok" if len(made) == len(spec["names"]) else "partial",
+                 detail=f"{len(made)} von {len(spec['names'])}"
+                        + (f", ab {made[0]}" if made else ""))
+    if len(made) < len(spec["names"]):
+        stop = spec["names"][len(made)][0]
+        return False, (f"{len(made)} von {len(spec['names'])} Konten angelegt; "
+                       f"bei {stop} hielt es an: "
+                       + str(res.get("error") or f"identity {code}")
+                       + " -- die Liste enthält die angelegten"), made
+    dates = (f", gesperrt ab {deact}" if deact else "") + \
+            (f", gelöscht am {dele}" if dele else "")
+    span = made[0] if len(made) == 1 else f"{made[0]} bis {made[-1]}"
+    what = "1 Teilnehmerkonto" if len(made) == 1 else f"{len(made)} Teilnehmerkonten"
+    return True, f"{what} angelegt ({span}{dates})", made
+
+
+def user_batch_job(req, rid, actor):
+    """The portal's „Teilnehmer anlegen“ (T7): who and in which tenant come
+    from the ACTOR's record (acting_tenant), never from the request; the list
+    goes into the job's folder for one fetch."""
+    a = req.get("args")
+    a = a if isinstance(a, dict) else {}
+    tid, role, err = acting_tenant(actor, str(a.get("tenant") or ""))
+    if not tid:
+        return False, err or "keine Berechtigung"
+    if str(req.get("op") or "") == "handout-note":
+        audit_tenant("user.add-batch.handout", tid, subject=str(a.get("prefix") or ""),
+                     who=actor, role=role,
+                     detail=f"job {str(a.get('job') or '')[:32]}, "
+                            f"{'encrypted' if a.get('encrypted') else 'unencrypted'}")
+        return True, "recorded"
+    if str(req.get("op") or "") != "add":
+        return False, "unknown operation"
+    global COHORT_ACTOR
+    COHORT_ACTOR = (actor, role)
+    try:
+        ok, msg, _made = user_add_batch(tid, a, _job_handout(rid), actor, role)
+    finally:
+        COHORT_ACTOR = None
+    return ok, msg
 
 
 def tenant_build_start(pid, given, who, role, dry_run=False, drivers=None,
@@ -13377,6 +13528,76 @@ def tenant_build_rollback(bid, who, role, drivers=None, purge=False,
                                  accounts)
 
 
+PARTICIPANT_DO = {"lock": "gesperrt", "unlock": "entsperrt", "delete": "gelöscht"}
+
+
+def build_participants(state):
+    """The accounts the build's accounts.batch steps made, in order."""
+    return [m.split(":", 1)[1] for r in state["steps"]
+            if r.get("type") == "accounts.batch"
+            for m in r.get("made") or [] if m.startswith("account:")]
+
+
+def tenant_build_participants(bid, do, who, role, dry=False):
+    """RFC-0055 §19.5 T5: lock, unlock or delete the participants of a build
+    without a rollback -> [{user, ok, note}], one row per account (T6: each
+    on its own; one refusal stops nobody else).
+
+    Exactly the accounts in the build's `made`; an account somebody made
+    tenant_admin/server_admin meanwhile is named and kept, as in a rollback.
+    Every other rule is identity's own, per account (a delete refuses a
+    working API key). `dry` only says who would be affected."""
+    if role not in ("root", "server_admin"):
+        raise tenant_build.Refusal("the participants of a build need server_admin")
+    if do not in PARTICIPANT_DO:
+        raise tenant_build.Refusal("lock, unlock or delete")
+    state = tenant_build.load_state(BUILD_DIR, bid)
+    users = build_participants(state)
+    if not users:
+        raise tenant_build.Refusal(f"build {bid} made no participant accounts")
+    now = identity_users_brief()
+    rows = []
+    for user in users:
+        u = now.get(user)
+        if u is None:
+            rows.append({"user": user, "ok": True, "note": "gibt es nicht mehr"})
+            continue
+        held = [r for r in u.get("roles") or [] if r in ("tenant_admin", "server_admin")]
+        if held:
+            rows.append({"user": user, "ok": False,
+                         "note": f"ist inzwischen {', '.join(held)} und bleibt"})
+            continue
+        if dry:
+            rows.append({"user": user, "ok": True, "note": "wäre " + PARTICIPANT_DO[do]})
+            continue
+        if do == "delete":
+            code, body = identity_user_delete(user)
+            good = code in (200, 204, 404)
+        else:
+            code, body = identity_user_set_active(user, do == "unlock")
+            good = code == 200
+        rows.append({"user": user, "ok": good,
+                     "note": PARTICIPANT_DO[do] if good
+                     else str((body or {}).get("error") or f"identity {code}")})
+    if not dry:
+        done = sum(r["ok"] for r in rows)
+        audit_tenant("tenant.build.participants", ensure_default_tenant(),
+                     subject=bid, who=who, role=role,
+                     result="ok" if done == len(rows) else "partial",
+                     detail=f"{do}: {done} von {len(rows)} "
+                            f"({', '.join(r['user'] for r in rows if not r['ok'])[:200]})")
+    return rows
+
+
+def participants_sentence(rows, do):
+    """(ok, text) for a job status: one summary line, then one per account."""
+    good = sum(r["ok"] for r in rows)
+    head = (f"{good} von {len(rows)} Teilnehmerkonten "
+            f"{PARTICIPANT_DO.get(do, do)}")
+    lines = [head] + [f"  {r['user']}: {r['note']}" for r in rows if not r["ok"]]
+    return good == len(rows), "\n".join(lines)
+
+
 def _cli_handout(args):
     """The command line always has a participant list (RFC-0055 §19.3):
     the path given, or "" for <build-id>-handout.csv here."""
@@ -13467,6 +13688,24 @@ def _tenant_build_cli(args):
                     print(f"  {st['id']:<44} {st['state']:<11} {st['profile']}")
                 if not rows and not as_json:
                     print("No builds yet.")
+            return
+        if sub == "participants":
+            # RFC-0055 §19 T5: without --yes only who would be affected
+            do = (getattr(args, "participants_do", "") or "").strip().lower()
+            if not arg or do not in PARTICIPANT_DO:
+                die("oaap tenant build participants <build id> --do "
+                    "lock|unlock|delete [--yes]")
+            rows = tenant_build_participants(arg, do, who, "root",
+                                             dry=not args.yes)
+            for r in rows:
+                print(f"  {'ok  ' if r['ok'] else 'NEIN'} {r['user']:<24} {r['note']}")
+            if not args.yes:
+                print("Nothing was changed. Add --yes to do it.")
+                return
+            good, text = participants_sentence(rows, do)
+            print(text.splitlines()[0])
+            if not good:
+                sys.exit(1)
             return
         if sub in ("continue", "confirm", "rollback"):
             if not arg:
@@ -40752,6 +40991,26 @@ def identity_user_deactivate(username):
         {"username": username}, "cohort sweep")
 
 
+def identity_user_set_active(username, active):
+    """Lock (False) or unlock (True) one person through identity's own update,
+    so its rules hold (never the own account, never the last tenant_admin);
+    the dates stay as they are (RFC-0055 §19.5 T5)."""
+    return _identity_user_call(
+        "with m.users_rw() as users:\n"
+        "    u = m.find_user(users, a['username'])\n"
+        "    if not u:\n"
+        "        body, code = {'error': 'Benutzer nicht gefunden.'}, 404\n"
+        "    else:\n"
+        "        b = {'roles': u['roles'], 'groups': u['groups'],\n"
+        "             'email': u.get('email', ''), 'active': bool(a['active']),\n"
+        "             'email_verified': u.get('email_verified', False),\n"
+        "             'display_name': u.get('display_name', '')}\n"
+        "        res = m._update_user(a['username'], b, users,\n"
+        "                             os.environ['OAAP_U_ACTOR'], 'server_admin', '')\n"
+        "        body, code = res if isinstance(res, tuple) else (res, 200)",
+        {"username": username, "active": bool(active)}, _operator_name())
+
+
 _PASSWORD_ALPHABET = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
@@ -40774,7 +41033,36 @@ def _when_note(u):
         + (f" -- {u['schedule_reason']}" if u.get("schedule_reason") else "") + "]"
 
 
+def _cmd_user_add_batch(args):
+    """`oaap user add-batch --tenant <t> --to <n> ...` (RFC-0055 §19 T7)."""
+    if not args.tenant:
+        die("which tenant? oaap user add-batch --tenant <label> --to <n>")
+    tid = resolve_tenant_arg(args.tenant)
+    if not tid:
+        die(f"this node has no tenant '{args.tenant}'")
+    if not args.batch_to:
+        die("how many? --to <last number> (and --from, default 1)")
+    label = load_tenants()[tid].get("label", tid)
+    path = args.handout_file or os.path.join(
+        os.getcwd(), f"{label}-teilnehmer-{datetime.date.today().isoformat()}.csv")
+    path = os.path.abspath(path)
+    given = {"prefix": args.prefix, "from": args.batch_from, "to": args.batch_to,
+             "roles": args.roles, "groups": args.groups,
+             "display_name": args.display_name or "Teilnehmer {nn}",
+             "ends": args.ends, "deactivate_after": args.deactivate_after,
+             "delete_after": args.delete_after}
+    ok, msg, made = user_add_batch(tid, given, path, _operator_name(), "root")
+    print(msg)
+    if made:
+        print(f"Participant list, the only copy of the initial passwords -- "
+              f"hand it out, then delete: {path}")
+    if not ok:
+        sys.exit(1)
+
+
 def cmd_user(args):
+    if args.action == "add-batch":
+        return _cmd_user_add_batch(args)
     if args.action == "list":
         out = _identity_exec(
             "import json, app as m\n"
@@ -51049,14 +51337,19 @@ def cmd_process_deploys(_args):
             # and in which role come from the ACTOR's record (above); a
             # request cannot name its own role. The result file is the job
             # status the API reads; the build's own state is in the view.
-            ok, msg, _bid = tenant_build_job(req, act_role, actor)
+            ok, msg, _bid = tenant_build_job(req, act_role, actor, rid)
             _jd = os.path.join(JOBS_DIR, rid) if JOB_ID_RE.match(rid or "") else ""
             if _jd and os.path.isdir(_jd):
+                _h = os.path.join(_jd, "handout.csv")
                 with open(os.path.join(_jd, "result.json.tmp"), "w",
                           encoding="utf-8") as f:
                     json.dump({"id": rid, "op": req.get("op", ""), "ok": ok,
                                "build": _bid, "message": msg,
-                               "finished": _iso_now()}, f)
+                               "finished": _iso_now(),
+                               # RFC-0055 §19 stage 2: a participant list
+                               # waits here for its one fetch
+                               "handout": os.path.isfile(_h)
+                               and os.path.getsize(_h) > 0}, f)
                 os.replace(os.path.join(_jd, "result.json.tmp"),
                            os.path.join(_jd, "result.json"))
             if not ok:
@@ -51065,6 +51358,25 @@ def cmd_process_deploys(_args):
                                          or _bid or ""),
                              result="denied", who=actor or "api",
                              role=act_role or "-", detail=msg)
+        elif action == "user-batch":
+            # RFC-0055 §19 T7: „Teilnehmer anlegen“ on the page Benutzer
+            ok, msg = user_batch_job(req, rid, actor)
+            _jd = os.path.join(JOBS_DIR, rid) if JOB_ID_RE.match(rid or "") else ""
+            if _jd and os.path.isdir(_jd):
+                _h = os.path.join(_jd, "handout.csv")
+                with open(os.path.join(_jd, "result.json.tmp"), "w",
+                          encoding="utf-8") as f:
+                    json.dump({"id": rid, "op": req.get("op", ""), "ok": ok,
+                               "message": msg, "finished": _iso_now(),
+                               "handout": os.path.isfile(_h)
+                               and os.path.getsize(_h) > 0}, f)
+                os.replace(os.path.join(_jd, "result.json.tmp"),
+                           os.path.join(_jd, "result.json"))
+            if not ok:
+                audit_tenant("user.add-batch.denied", act_tenant or ensure_default_tenant(),
+                             subject=str((req.get("args") or {}).get("prefix") or ""),
+                             result="denied", who=actor or "portal",
+                             role=act_role or "-", detail=msg[:200])
         elif action == "tenant-recipe":
             # RFC-0109 stage 2: a recipe from the page Einrichten (preview,
             # run, continue, confirm, rollback) or a release from Aufbau.
@@ -55535,6 +55847,9 @@ def build_parser():
                            "that exists)")
     pten.add_argument("--json", dest="as_json", action="store_true",
                       help="for 'build': the state as JSON")
+    pten.add_argument("--do", dest="participants_do", default="",
+                      help="for 'build participants': lock, unlock or delete "
+                           "the participants this build made (RFC-0055 §19 T5)")
     # Closed egress (RFC-0068). Not in any manifest: an app can neither ask
     # for it nor ask out of it.
     pten.add_argument("--close", dest="egress_close", action="store_true",
@@ -55815,8 +56130,27 @@ def build_parser():
     pk.set_defaults(fn=cmd_key)
     pu = sub.add_parser("user",
                         help="portal accounts of this node: list, add, delete, password")
-    pu.add_argument("action", choices=["list", "add", "delete", "schedule",
-                                       "password", "unbind"])
+    pu.add_argument("action", choices=["list", "add", "add-batch", "delete",
+                                       "schedule", "password", "unbind"])
+    # RFC-0055 §19 T7: participant accounts for a tenant that exists
+    pu.add_argument("--prefix", default="",
+                    help="'add-batch': name before the number (default "
+                         "<tenant>-tn, e.g. kurs1-tn01)")
+    pu.add_argument("--from", dest="batch_from", default="1",
+                    help="'add-batch': first number (default 1)")
+    pu.add_argument("--to", dest="batch_to", default="",
+                    help="'add-batch': last number (at most 200 accounts)")
+    pu.add_argument("--ends", default="",
+                    help="'add-batch': the course's end, YYYY-MM-DD (default "
+                         "today + 7 days); the two offsets count from it")
+    pu.add_argument("--deactivate-after", dest="deactivate_after", default="",
+                    help="'add-batch': lock this long after --ends, e.g. 1d")
+    pu.add_argument("--delete-after", dest="delete_after", default="",
+                    help="'add-batch': delete this long after --ends, e.g. 14d")
+    pu.add_argument("--handout-file", dest="handout_file", default="",
+                    help="'add-batch': where the initial passwords go (default "
+                         "<tenant>-teilnehmer-<date>.csv here; never over a "
+                         "file that exists)")
     pu.add_argument("--roles", default="user",
                     help="'add': comma-separated, default 'user'; "
                          "server_admin is refused at this door")
