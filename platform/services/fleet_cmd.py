@@ -383,3 +383,40 @@ def settle(sent, answers, now):
                 events.append((c, "keine Antwort", ""))
         out.append(c)
     return out, events
+
+
+# §11 L6: an answer that is no success is told to whoever sent it -- by a
+# notification (RFC-0080) to the scope the command was sent for: a tenant
+# owner's command to that hub tenant's lists (its tenant_admins), the
+# operator's to the node's. "keine Antwort" is told too, worded as what it
+# is: nobody said no. "accepted" and "done" are no news.
+NOTICE_STATES = ("failed", "refused", "keine Antwort")
+NOTICE_TYPE = "command.failed"
+NOTICE_WORDS = {"failed": "fehlgeschlagen", "refused": "abgelehnt",
+                "keine Antwort": "keine Antwort"}
+
+
+def notice(c, state, text=""):
+    """-> None, or {"for": hub tenant or "", "kurz", "text"} for one settle
+    event (§11 L6). Pure: the caller queues it."""
+    if state not in NOTICE_STATES or not isinstance(c, dict):
+        return None
+    verb, node = str(c.get("verb") or "?"), str(c.get("node") or "?")
+    args = c.get("args") or {}
+    target = args.get("instance") or args.get("tenant") or ""
+    lines = [f"Kommando: {verb}" + (f" ({target})" if target else ""),
+             f"Knoten: {node}",
+             f"Antwort: {NOTICE_WORDS[state]}"]
+    if text:
+        lines.append(f"Grund: {str(text)[:300]}")
+    if state == "keine Antwort":
+        lines += ["", "Der Knoten hat bis zum Ablauf nicht geantwortet. Das heißt nicht, "
+                  "dass er abgelehnt hat: Er war vielleicht nicht erreichbar, oder seine "
+                  "Kommandos sind ausgeschaltet. Das Kommando gilt nicht mehr; bei Bedarf "
+                  "neu senden."]
+    lines += ["", f"Gesendet von: {str(c.get('by') or '?')[:120]}",
+              f"Gesendet: {c.get('issued') or '?'}, gültig bis: {c.get('expires') or '?'}",
+              f"Kennung: {c.get('id') or '?'}"]
+    return {"for": str(c.get("for") or ""),
+            "kurz": f"{verb} an {node}: {NOTICE_WORDS[state]}"[:80],
+            "text": "\n".join(lines)}

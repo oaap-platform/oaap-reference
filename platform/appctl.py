@@ -3120,7 +3120,8 @@ NOTIFY_PAGES = {"backup.failed": "/health", "backup.missing": "/health",
                 "site.notfound": "/instances/{instanz}?tab=statistik",
                 "site.check": "/instances/{instanz}?tab=statistik",
                 "link.surge": "/instances/{instanz}?tab=kurzlinks",
-                "link.dead": "/instances/{instanz}?tab=kurzlinks"}
+                "link.dead": "/instances/{instanz}?tab=kurzlinks",
+                "command.failed": "/flotte"}
 
 
 def notify_event(ntype, tid, instanz="", kurz="", text="", op="event", key="", own=False,
@@ -44295,6 +44296,12 @@ def fleet_command_settle(now=None):
                                  f"{_CMD_ANSWER_DE.get(st, st)}" + (f" -- {text[:200]}" if text
                                                                      else "")
                                  + f", Kommando {c.get('id')}"))
+        # §11 L6: no success is told to the sender's scope; a tenant that is
+        # gone by now leaves it to the node's lists rather than to nobody
+        n = fleet_cmd.notice(c, st, text)
+        if n:
+            notify_event(fleet_cmd.NOTICE_TYPE, n["for"] if n["for"] in tenants else "",
+                         kurz=n["kurz"], text=n["text"], key=f"command/{c.get('id')}/{st}")
     return len(events)
 
 

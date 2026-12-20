@@ -170,6 +170,13 @@ CATALOGUE = {
     "hub.unreachable": {"category": "critical", "scope": "node", "matter": True,
                         "title": "Die Zentrale der Flotte ist nicht erreichbar",
                         "subject": "[{knoten}] Zentrale nicht erreichbar: {kurz}"},
+    # RFC-0089 §11 L6: a fleet command was refused, failed or got no answer
+    # by its expiry -- told to the scope it was sent for (a tenant owner's
+    # command: that hub tenant; the operator's: the node). An event, once
+    # per command and state; "keine Antwort" is worded as no refusal.
+    "command.failed": {"category": "operations", "scope": "tenant", "matter": False,
+                       "title": "Ein Kommando an einen Knoten blieb ohne Erfolg",
+                       "subject": "[{mandant}] Kommando ohne Erfolg: {kurz}"},
     # RFC-0109 section 13: a tenant asks the operator, and the node has no
     # request inbox (or it did not answer) -- the request goes as a message.
     "recipe.request": {"category": "operations", "scope": "node", "matter": False,
