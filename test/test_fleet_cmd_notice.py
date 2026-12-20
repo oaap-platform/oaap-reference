@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kommandos: Nachricht bei Misserfolg (RFC-0089 §11 L6, 0.1.528; §11.6, 0.1.529).
+"""Kommandos: Nachricht bei Misserfolg (RFC-0089 §11 L6, 0.1.528; §11.6, 0.1.529/0.1.530).
 
 A  die Regel: abgelehnt, fehlgeschlagen und „keine Antwort“ ergeben eine
    Nachricht, angenommen und erledigt nicht; „keine Antwort“ sagt, dass
@@ -15,6 +15,9 @@ D  nur Neues (§11.6): ein Kommando, dessen Ablauf länger als NOTICE_LATE
    zurückliegt, wird festgehalten, aber nicht mehr gemeldet -- der erste
    Abgleich nach dem Update von einer Fassung vor 0.1.527 schickt keine
    alten Antworten als Mail.
+E  eine Mail je Kommando (§11.6, 0.1.530): kommt nach „keine Antwort“ noch
+   eine Ablehnung (der Knoten war weg und lehnt bei der Rückkehr
+   „abgelaufen“ ab), wird sie festgehalten, aber nicht noch einmal gemeldet.
 
 Braucht kein Docker und keinen Knoten. Aufruf: py -3 -W ignore test/test_fleet_cmd_notice.py
 """
@@ -119,9 +122,8 @@ ok("der nächste Lauf schickt nichts doppelt",
    a.fleet_command_settle(NOW + 2000) == 0 and SENT == [], SENT)
 a._write_json_private(a.FLEET_STATE, {"nodes": {}, "commands": {
     CC["id"]: {"state": "failed", "at": "t9", "text": "zu spät"}}})
-a.fleet_command_settle(NOW + 2100)
-ok("späte Antwort nach „keine Antwort“: fehlgeschlagen kommt noch als Nachricht",
-   [k["key"] for _x, k in SENT] == [f"command/{CC['id']}/failed"], SENT)
+ok("späte Antwort nach „keine Antwort“: festgehalten ...", a.fleet_command_settle(NOW + 2100) == 1)
+ok("... aber keine zweite Nachricht (§11.6, eine Mail je Kommando)", SENT == [], SENT)
 
 # the real outbox: one file, for the tenant
 a.notify_event = real_event
@@ -186,6 +188,30 @@ ok("... die Antworten stehen in der Liste, der Altfall ist als still markiert",
    kept[0].get("answer", {}).get("state") == "refused" and kept[1].get("silent")
    and kept[2].get("answer", {}).get("state") == "done", kept)
 ok("der nächste Lauf: nichts mehr", a.fleet_command_settle(later + 60) == 0 and SENT == [])
+
+print("\n=== E: eine Mail je Kommando (§11.6) ===")
+ok("Ablehnung nach „keine Antwort“: keine zweite Nachricht",
+   fc.notice(dict(CC, silent=fc.iso(exp + 60)), "refused", "abgelaufen", exp + 3600) is None)
+ok("... auch nicht „fehlgeschlagen“",
+   fc.notice(dict(CC, silent=fc.iso(exp + 60)), "failed", "x", exp + 3600) is None)
+ok("Ablehnung ohne vorheriges „keine Antwort“: weiter eine Nachricht",
+   fc.notice(CC, "refused", "abgelaufen", exp + 60) is not None)
+# the measurement of 2026-12-20 on the hub: a node away for an hour
+GONE = dict(CC, id="c-20261220-000000f9")
+SENT.clear()
+a._write_json_private(a.FLEET_CMD_SENT, [GONE])
+a._write_json_private(a.FLEET_STATE, {"nodes": {}, "commands": {}})
+ok("Ablauf ohne Antwort: festgehalten", a.fleet_command_settle(exp + 180) == 1)
+ok("... genau eine Nachricht „keine Antwort“", len(SENT) == 1
+   and "keine Antwort" in str(SENT[0][1].get("kurz")), SENT)
+a._write_json_private(a.FLEET_STATE, {"nodes": {}, "commands": {
+    GONE["id"]: {"state": "refused", "at": "t9", "text": "abgelaufen"}}})
+ok("Rückkehr nach einer Stunde, Ablehnung „abgelaufen“: festgehalten",
+   a.fleet_command_settle(exp + 3700) == 1)
+ok("... aber keine zweite Nachricht", len(SENT) == 1, SENT)
+kept = a._read_json_file(a.FLEET_CMD_SENT)
+ok("... die Ablehnung steht in der Liste", kept[0].get("answer", {}).get("state") == "refused"
+   and kept[0].get("silent"), kept)
 
 print(f"\n{'OK' if not fails else 'FEHLER'}: {fails} Fehler")
 sys.exit(1 if fails else 0)

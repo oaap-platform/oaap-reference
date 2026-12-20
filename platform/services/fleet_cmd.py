@@ -400,13 +400,20 @@ NOTICE_WORDS = {"failed": "fehlgeschlagen", "refused": "abgelehnt",
 # (entries without `answer`) mails every old answer as new, and a hub that
 # was off for days mails its backlog.
 NOTICE_LATE = 6 * 3600
+# §11.6 (0.1.530): one mail per command. Once "keine Antwort" was told,
+# the node's later word is recorded but not told again -- coming back after
+# an hour it refuses the expired command ("abgelaufen"), which is no news
+# to whoever already heard that nobody answered.
 
 
 def notice(c, state, text="", now=None):
     """-> None, or {"for": hub tenant or "", "kurz", "text"} for one settle
     event (§11 L6). With `now`: None for a command that expired more than
-    NOTICE_LATE ago (§11.6). Pure: the caller queues it."""
+    NOTICE_LATE ago (§11.6). None for an answer after "keine Antwort" was
+    told (§11.6, one mail per command). Pure: the caller queues it."""
     if state not in NOTICE_STATES or not isinstance(c, dict):
+        return None
+    if state != "keine Antwort" and c.get("silent"):
         return None
     if now is not None:
         exp = parse_iso(c.get("expires"))
