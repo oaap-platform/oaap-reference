@@ -595,6 +595,8 @@ def jobs_show(rid):
         out["cohort"] = out["cohort"] or res.get("cohort", "")
         if res.get("build"):
             out["build"] = res["build"]
+        if res.get("command"):          # RFC-0089 §12: a service command's number
+            out["command"] = res["command"]
         out.update(ok=bool(res.get("ok")), message=res.get("message", ""),
                    finished=res.get("finished", ""),
                    handout=os.path.isfile(

@@ -44471,7 +44471,7 @@ def fleet_command_view_write(now=None):
     return view
 
 
-def _fleet_command_service(a, tenant):
+def _fleet_command_service(a, tenant, out=None):
     """Stage 4: a tenant owner's command from the card "Service". The link
     names node and tenant; the scope is ALWAYS that tenant -- never taken
     from the form."""
@@ -44488,6 +44488,8 @@ def _fleet_command_service(a, tenant):
                                if verb != "backup.tenant" else "")
     cmd, _entry = fleet_command_send(node, verb, fleet_cmd.TTL_DEFAULT, args=cargs,
                                      scope=f"tenant:{label}", owner_for=tenant)
+    if out is not None:
+        out["command"] = cmd["id"]      # §12: the API and the MCP face name it
     return True, (f"An {node} gesendet, Nummer {cmd['id']}; die Antwort steht in der "
                   "Liste, sobald sie kommt (meist binnen ein bis zwei Minuten).")
 
@@ -44546,7 +44548,7 @@ def _fleet_command_job(req, role, actor, tenant="", out=None):
     a = req.get("args") if isinstance(req.get("args"), dict) else {}
     if role == fleet_cmd.OWNER_ROLE and op == "service":
         try:
-            return _fleet_command_service(a, tenant)
+            return _fleet_command_service(a, tenant, out)
         except SystemExit:
             return False, LAST_DIE or "abgelehnt"
         finally:
@@ -51825,7 +51827,9 @@ def cmd_process_deploys(_args):
                 with os.fdopen(_fd, "w", encoding="utf-8") as f:
                     json.dump({"id": rid, "op": req.get("op", ""), "ok": ok,
                                "message": msg, "finished": _iso_now(),
-                               **({"file": _out["file"]} if ok and _out.get("file") else {})}, f)
+                               **({"file": _out["file"]} if ok and _out.get("file") else {}),
+                               **({"command": _out["command"]} if ok and _out.get("command")
+                                  else {})}, f)
                 os.replace(_tmp, os.path.join(_jd, "result.json"))
         elif action in ("fleet-pair", "fleet-pair-public"):
             # RFC-0085 stage 3: pairing. "fleet-pair" is the page "Flotte"

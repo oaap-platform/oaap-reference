@@ -330,7 +330,11 @@ def const(name):
 
 
 fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_cmd_service_view")
-ns = {"CMD_TENANT_VERBS": const("CMD_TENANT_VERBS")}
+sys.path.insert(0, os.path.join(HERE, "..", "platform", "services", "portal"))
+import fleet_api                                               # noqa: E402  (§12: one function)
+ns = {"CMD_TENANT_VERBS": const("CMD_TENANT_VERBS"), "fleet_api": fleet_api}
+ok("Karte und API kennen dieselben Mandantenverben",
+   tuple(const("CMD_TENANT_VERBS")) == fleet_api.TENANT_VERBS == fc.TENANT_VERBS)
 exec(compile(ast.Module(body=[fn], type_ignores=[]), APP_PY, "exec"), ns)
 VIEW = {"hub": {"nodes": [{"name": NODE, "accepts": ["ping", "instance.restart", "instance.wake"],
                            "tenants": {"vuebung": ["instance.restart", "instance.standby"],

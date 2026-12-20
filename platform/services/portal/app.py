@@ -16731,6 +16731,14 @@ management_api.init(
     app, caller_name, caller_roles, caller_scope,
     lambda host: host_tenant_scope(host)[0], _queue_with_id)
 
+# RFC-0089 §12 (L8): a tenant owner's service commands as REST and MCP,
+# beside the management API and through its gate -- the card's own way in
+import fleet_api  # noqa: E402
+
+fleet_api.init(app, management_api.gate, management_api.enqueue,
+               lambda: _read_json(FLEET_CMD_VIEW), management_api.read_json,
+               management_api.SPOOL_DIR)
+
 
 # ---------------------------------------------------------------------------
 # First-run wizard
@@ -23159,27 +23167,9 @@ FLEET_SVC_BODY = """
 
 def _cmd_service_view(cv, mine):
     """Stage 4: what the tenant owner's card shows -- only this tenant's
-    links and only the commands sent for this tenant. The view file holds
-    every tenant's; the filter is here, on the server, never in the page."""
-    hub = (cv or {}).get("hub") if isinstance(cv, dict) else None
-    if not mine or not isinstance(hub, dict):
-        return None
-    nodes = {n.get("name"): n for n in hub.get("nodes") or [] if isinstance(n, dict)}
-    links = []
-    for x in hub.get("links") or []:
-        if not isinstance(x, dict) or x.get("for") != mine:
-            continue
-        n = nodes.get(x.get("node")) or {}
-        acc = n.get("accepts")
-        fr = (n.get("tenants") or {}).get(x.get("tenant")) or []
-        links.append({"node": x.get("node"), "tenant": x.get("tenant"), "seen": acc,
-                      "verbs": [v for v in CMD_TENANT_VERBS if v in fr and v in (acc or [])],
-                      "instances": [str(i) for i in ((n.get("instances") or {})
-                                                     .get(x.get("tenant")) or [])]})
-    if not links:
-        return None
-    rows = [r for r in hub.get("rows") or [] if isinstance(r, dict) and r.get("for") == mine]
-    return {"links": links, "rows": rows[:30]}
+    links and only the commands sent for this tenant. One function for the
+    card, the API and the MCP face (RFC-0089 §12, fleet_api)."""
+    return fleet_api.service_view(cv, mine)
 
 
 CMD_KEY_TEXT_MAX = 2048      # = fleet_cmd.read_key_text
