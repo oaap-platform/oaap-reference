@@ -7221,7 +7221,7 @@ def _read_file(path):
 # node already in the field, or every extension to the format becomes a
 # flag day for the whole fleet.
 MANIFEST_MAJOR = 0
-MANIFEST_MINOR = 33     # 0.33 adds front (the app may be its tenant's front, RFC-0115 §18); 0.32 adds apis[].when (an API only where the instance configuration matches, V5 15.12.); 0.31 adds services.<s>.calls (calls without a person through a destination app:<instance>, RFC-0146 §15, runtime 2.52); 0.30 adds 'apis' (an app's own API as an offering, RFC-0147 §11, runtime 2.51); 0.29 adds routes[].may_be_public (RFC-0146 §14, runtime 2.50); 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
+MANIFEST_MINOR = 34     # 0.34 adds mcp_catalog.roles (the app opens its catalog to the gateway's principal, RFC-0073 §16 D15a, runtime 2.32.8); 0.33 adds front (the app may be its tenant's front, RFC-0115 §18); 0.32 adds apis[].when (an API only where the instance configuration matches, V5 15.12.); 0.31 adds services.<s>.calls (calls without a person through a destination app:<instance>, RFC-0146 §15, runtime 2.52); 0.30 adds 'apis' (an app's own API as an offering, RFC-0147 §11, runtime 2.51); 0.29 adds routes[].may_be_public (RFC-0146 §14, runtime 2.50); 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
                         # 0.3 adds data_model/contributes/consumes
                         # (RFC-0031 Schritt 2, oaap.data.model 0.1);
                         # 0.4 adds launchpad.group/embeddable
@@ -19652,6 +19652,11 @@ def validate_manifest(m):
             err = mcp_store_error(m)
             if err:
                 errs.append(err)
+        # Manifest 0.34 (RFC-0073 D15a): roles that may read the catalog.
+        if "mcp_catalog" in m:
+            err = mcp_catalog_error(m)
+            if err:
+                errs.append(err)
         # Manifest 0.13 (RFC-0075 D6): the app serves a sandbox page for the
         # views of MCP Apps; the platform gives it a second origin.
         if "ui_sandbox" in m:
@@ -25117,6 +25122,51 @@ def mcp_store_error(m):
     return ""
 
 
+# Manifest 0.34 (RFC-0073 §16 D15a, CS 1236): roles that may READ the
+# catalog at the discovery door besides the roles of the door's route.
+# Only the gateway's machine principal ever passes that door, and only with
+# catalog requests (D14); every call still runs as the person through the
+# route's own roles. Measured 2026-12-20 on oaap-demo: fleetview's route
+# (admin, support) refused the gateway's principal (user) its catalog.
+MCP_CATALOG_ROLE_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
+MCP_CATALOG_REFUSED = ("public", "server_admin")
+
+
+def mcp_catalog_roles(m_or_inst):
+    """The catalog roles of a manifest (`mcp_catalog.roles`) or a registry
+    record (`mcp_catalog`), sorted -- [] when none, when invalid, or
+    without an MCP door."""
+    src = m_or_inst or {}
+    d = src.get("mcp_catalog")
+    roles = d.get("roles") if isinstance(d, dict) else d
+    if not isinstance(roles, list) or not mcp_door(src) or not roles or any(
+            not isinstance(r, str) or not MCP_CATALOG_ROLE_RE.match(r)
+            or r in MCP_CATALOG_REFUSED for r in roles):
+        return []
+    return sorted(set(roles))
+
+
+def mcp_catalog_error(m):
+    """'' when `mcp_catalog:` is valid, else the sentence for the operator."""
+    d = m.get("mcp_catalog")
+    if not isinstance(d, dict):
+        return "mcp_catalog: object expected"
+    if set(d) - {"roles"}:
+        return "mcp_catalog: only 'roles' is known (RFC-0073 D15a)"
+    roles = d.get("roles")
+    if not isinstance(roles, list) or not roles:
+        return "mcp_catalog.roles: a list of at least one role, such as [user]"
+    for r in roles:
+        if not isinstance(r, str) or not MCP_CATALOG_ROLE_RE.match(r):
+            return f"mcp_catalog.roles: {r!r} is not a role name"
+        if r in MCP_CATALOG_REFUSED:
+            return (f"mcp_catalog.roles: {r} opens nothing -- the discovery door "
+                    "always carries the gateway's principal")
+    if not mcp_door(m):
+        return "mcp_catalog: only for an app that declares an MCP door (mcp.path)"
+    return ""
+
+
 CHAT_STORE_LIGHT = "yellow"     # portal 2.20: an internal store starts yellow
 
 
@@ -25456,10 +25506,14 @@ def mcp_door_specs(insts, scope):
         svcs = route_targets(i)
         if svcs and r.get("service") in svcs:
             c, p = svcs[r["service"]]
-        out.append({"name": s["name"], "path": path,
-                    "roles": sorted({x for x in r["roles"] if x != "public"}),
+        roles = sorted({x for x in r["roles"] if x != "public"})
+        out.append({"name": s["name"], "path": path, "roles": roles,
                     "groups": sorted(set((i.get("visibility") or {}).get("groups") or [])),
                     "tenant": instance_tenant_ref(i), "target": f"{c}:{p}"})
+        catalog = mcp_catalog_roles(i)
+        if catalog and roles:
+            # D15a: the catalog only -- the door of procedure I keeps `roles`
+            out[-1]["discover_roles"] = sorted(set(roles) | set(catalog))
     return out
 
 
@@ -38082,6 +38136,9 @@ def _install_from_dir(pkg, args, source):
         # Manifest 0.23 (RFC-0121, portal 2.20): the door is a store connector
         # of this kind ('' when not). Re-read on every install, like `mcp`.
         "mcp_store": mcp_store_kind(m),
+        # Manifest 0.34 (RFC-0073 D15a): roles that may read the catalog at
+        # the discovery door. Re-read on every install, like `mcp`.
+        "mcp_catalog": mcp_catalog_roles(m),
         # Manifest 0.17 (RFC-0094): the help products this app brings, and
         # whether it is a help that reads those of its tenant. Re-read on
         # every install, like `mcp`: both describe the app.
