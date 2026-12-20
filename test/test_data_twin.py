@@ -115,9 +115,12 @@ ok("...but never for a rehearsal (D8 is not built -- see oaap.data.twin spec §2
 ok("a node without a working store is told its twin schema was NOT "
    "provisioned either, not just its data-model declarations",
    "NOT provisioned (oaap.data.twin" in install_body)
+# Since 0.1.487 (RFC-0146 §12) also when the instance holds rights on the
+# twin (`twin_granted`). Compared with whitespace collapsed: the condition
+# spans one long line in appctl, and its layout is not what is tested.
 ok("the E1 key is minted only when the app actually talks to the twin",
-   "(contributes or consumes) and not rehearsal and "
-   '"OAAP_PLATFORM_KEY" not in env' in install_body)
+   "(contributes or consumes or twin_granted) and not rehearsal and "
+   '"OAAP_PLATFORM_KEY" not in env' in " ".join(install_body.split()))
 ok("...idempotent across a redeploy: no re-mint once OAAP_PLATFORM_KEY exists",
    install_body.count('env["OAAP_PLATFORM_KEY"] = _twin_issue_instance_key') == 1)
 ok("OAAP_TWIN_URL points through the gateway, never straight at 'twin' -- "

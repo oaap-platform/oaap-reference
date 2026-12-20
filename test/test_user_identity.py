@@ -150,10 +150,13 @@ stripped = [l.strip().removeprefix("request_header -")
 # Login-Cookie (RFC-0142 Stufe 2) -- nichts Persoenliches darin, ein
 # gekoppeltes Handy hat kein Cookie. Dreizehn seit 0.1.418: der Preflight
 # an /m/api (RFC-0142 Stufe 2b) -- ein Browser fragt ohne Token, identity
-# antwortet nur einer gekoppelten Herkunft. Die Zahl steht
+# antwortet nur einer gekoppelten Herkunft. Vierzehn seit 0.1.505: der
+# Preflight an /twin/v1/* (oaap.data.twin 0.32 SS2.45) -- ein Browser fragt
+# ohne Schluessel, der Zwilling antwortet CORS, identity wird nicht
+# gefragt. Die Zahl steht
 # hier, damit eine weitere Route diesen Test anfassen muss -- und dabei
 # jede Stelle mit allen fuenf Kopfzeilen.
-PUBLIC_ROUTES = 13
+PUBLIC_ROUTES = 14
 ok(f"der feste Caddyfile strippt an {PUBLIC_ROUTES} Stellen",
    len(stripped) == PUBLIC_ROUTES * len(appctl.IDENTITY_HEADERS),
    f"{len(stripped)} Zeilen: {sorted(set(stripped))}")
