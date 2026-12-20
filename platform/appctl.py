@@ -25371,6 +25371,11 @@ FLEET_MCP_PATH = "/fleet-service/mcp"      # portal fleet_api.DOOR_PATH
 FLEET_MCP_TARGET = "portal:8000"
 FLEET_MCP_VERSION = "0.1"                  # portal fleet_api.VERSION
 FLEET_MCP_ROLES = ["tenant_admin"]
+# CS 1235 (measured on oaap-demo): the discovery door carries the
+# gateway's machine principal, whose only role is `user` -- with
+# tenant_admin alone identity refused the catalogue (403). The catalogue
+# is open by D16; the portal refuses every tool call of a machine.
+FLEET_DISCOVER_ROLES = ["tenant_admin", "user"]
 FLEET_TENANT_HEADER = "X-OAAP-Fleet-Tenant"  # portal fleet_api.TENANT_HEADER
 
 
@@ -25434,6 +25439,7 @@ def mcp_door_specs(insts, scope):
             # the gateway's tenant -- SET, never passed on
             me = insts.get(scope) or {}
             out.append({"name": s["name"], "path": FLEET_MCP_PATH, "roles": FLEET_MCP_ROLES,
+                        "discover_roles": FLEET_DISCOVER_ROLES,
                         "groups": [], "tenant": instance_tenant_ref(me),
                         "target": FLEET_MCP_TARGET,
                         "set": {FLEET_TENANT_HEADER: _instance_tenant_id(me)}})
@@ -25512,7 +25518,7 @@ def mcp_discover_lines(insts, scope):
     principal, never a person (§16.2)."""
     lines = []
     for d in mcp_door_specs(insts, scope):
-        uri = f"/verify?roles={','.join(d['roles'])}"
+        uri = f"/verify?roles={','.join(d.get('discover_roles') or d['roles'])}"
         if d["groups"]:
             uri += f"&groups={','.join(d['groups'])}"
         if d["tenant"]:

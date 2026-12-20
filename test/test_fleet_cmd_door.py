@@ -131,8 +131,10 @@ for opener, kind in (("handle /platform/mcp/to/fleet-service {", "act"),
     ok(f"die Site trägt {opener}", d is not None, body[-2500:])
     d = d or []
     fa = next((x for x in d if x.startswith("uri /verify")), "")
-    ok(f"… fragt identity nur mit tenant_admin, dem Mandanten und ?{kind}= des Gateways",
-       "roles=tenant_admin&" in fa and f"tenant={tid}" in fa
+    want = "roles=tenant_admin&" if kind == "act" else "roles=tenant_admin,user&"
+    ok(f"… fragt identity mit {want[6:-1]}, dem Mandanten und ?{kind}= des Gateways"
+       " (die Erkundung trägt die Maschine mit nur `user`, CS 1235)",
+       want in fa and f"tenant={tid}" in fa
        and "instance=fleet-service" in fa and f"{kind}=oaap.mcp.sources:gw" in fa, fa)
     ok("… geht zum Portal auf /fleet-service/mcp",
        "rewrite * /fleet-service/mcp" in d and "reverse_proxy portal:8000 {" in d, d)
