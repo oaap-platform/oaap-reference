@@ -22288,6 +22288,7 @@ def fleet_page():
                 job=_build_job_note(mine, role, request.args.get("job", "")),
                 error=request.args.get("err"),
                 **_cmd_page_ctx(role, mine),
+                **_cmd_key_ctx(role, request.args.get("job", "")),
                 **_pair_page_ctx(request.args.get("job", "") if role == "server_admin" else ""))
 
 
@@ -22887,11 +22888,26 @@ CMD_STATE_TEXT = {"wartet": "wartet", "keine Antwort": "keine Antwort",
                   "refused": "abgelehnt", "ignored": "übergangen"}
 
 FLEET_CMD_BODY = """
+{% if is_server_admin and cmd_key %}
+<div class="card warn" id="kommandoschluessel">
+  <h2>Kommandoschlüssel dieses Knotens</h2>
+  <p><strong>Nur dieses eine Mal hier sichtbar.</strong> Wer ihn hat, kann diesem Knoten im
+  Namen der Zentrale Kommandos schicken — aber nur die, die der Knoten annimmt.
+  An der Zentrale: <em>Flotte → Kommandos → Schlüssel eines Knotens hinzufügen</em>
+  (oder <code>sudo oaap fleet command add</code>).</p>
+  <textarea readonly rows="3" style="width:100%;font-family:monospace">{{ cmd_key }}</textarea>
+  <p class="muted">Weitergabe nur an die Person, die die Zentrale verwaltet, in einem Kanal, den nur
+  ihr beide lest. Ist er in falsche Hände geraten: unten „Kommandos ausschalten“, wieder
+  einschalten und den neuen Schlüssel tragen — der alte gilt dann nicht mehr.</p>
+</div>
+{% endif %}
 {% if is_server_admin and cv %}
 <div class="card" id="kommandos">
   <h2>Kommandos</h2>
   {% if cv.hub %}
   <h3>An Knoten senden</h3>
+  {% if not cv.hub.nodes %}<p class="muted">Diese Zentrale hat noch keinen Kommandoschlüssel.
+  Ein Knoten schaltet Kommandos ein und zeigt seinen Schlüssel; den hier einfügen.</p>{% else %}
   <table class="list">
     <thead><tr><th>Knoten</th><th>zuletzt gesehen</th><th>nimmt an</th><th></th></tr></thead>
     <tbody>
@@ -22930,8 +22946,10 @@ FLEET_CMD_BODY = """
           <p><label>Kommando <select name="verb">
             {% for v in tv %}<option value="{{ v }}">{{ cmd_text[v] }}</option>{% endfor %}
           </select></label></p>
-          <p><label>Mandant (Kürzel) <input name="tenant" maxlength="31"></label>
-             <label>Instanz <input name="instance" maxlength="100"></label></p>
+          <p><label>Mandant (Kürzel) <input name="tenant" maxlength="31" list="cmdt-{{ loop.index }}"></label>
+             <label>Instanz <input name="instance" maxlength="100" list="cmdi-{{ loop.index }}"></label></p>
+          <datalist id="cmdt-{{ loop.index }}">{% for t in (n.tenants or {}) | list | sort %}<option value="{{ t }}">{% endfor %}</datalist>
+          <datalist id="cmdi-{{ loop.index }}">{% for t, insts in (n.instances or {}) | dictsort %}{% for i in insts %}<option value="{{ i }}" label="{{ t }}">{% endfor %}{% endfor %}</datalist>
           <p><label><input type="checkbox" name="scoped" value="1"> nur innerhalb dieses Mandanten</label></p>
           <p class="muted">„Mandant sichern“ braucht nur den Mandanten (er muss ein eigenes Archiv haben).
           Die Instanzbefehle brauchen die Instanz; mit dem Haken lehnt der Knoten eine Instanz ab,
@@ -22943,11 +22961,25 @@ FLEET_CMD_BODY = """
         <p class="muted">Nicht angenommen: {% for v in cmd_verbs if v not in n.accepts %}{{ cmd_text[v] }}{{ ", " if not loop.last }}{% endfor %}
         — freischalten kann nur der Knoten selbst.</p>
       {% endif %}
+      <form method="post" action="/flotte/kommando" onsubmit="return confirm('Kommandoschlüssel für {{ n.name }} entfernen? Verknüpfungen von Mandanten zu diesem Knoten werden mit gelöst.');">
+        <input type="hidden" name="op" value="key-remove"><input type="hidden" name="node" value="{{ n.name }}">
+        <button class="secondary" title="Die Zentrale vergisst den Schlüssel; sie kann diesem Knoten danach nichts mehr senden.">Schlüssel entfernen</button>
+      </form>
       </td>
     </tr>
     {% endfor %}
     </tbody>
   </table>
+  {% endif %}
+  <details><summary>Schlüssel eines Knotens hinzufügen</summary>
+  <form method="post" action="/flotte/kommando">
+    <input type="hidden" name="op" value="add">
+    <p><textarea name="text" rows="3" required style="width:100%;font-family:monospace" placeholder="der Schlüsseltext, beginnt mit OAAP-CMD1"></textarea></p>
+    <p class="muted">Den Text, den der Knoten unter <em>Flotte → Kommandos → Schlüssel für die Zentrale
+    zeigen</em> einmal angezeigt hat (oder <code>sudo oaap fleet command key</code>). Ein Schlüssel für
+    einen Knoten, den die Zentrale schon kennt, ersetzt den alten.</p>
+    <button>Hinzufügen</button>
+  </form></details>
   {% if cv.hub.rows %}
   <h3>Zuletzt gesendet</h3>
   <table class="list">
@@ -22966,6 +22998,7 @@ FLEET_CMD_BODY = """
   <script>setTimeout(function(){location.replace(location.pathname+'#kommandos');}, 8000);</script>{% endif %}
   {% endif %}
 
+  {% if cv.hub.nodes %}
   <h3>Mandanten-Besitzer auf dieser Zentrale</h3>
   <p class="muted">Der Mandanten-Admin eines Mandanten <em>dieser</em> Zentrale darf an einen
   verknüpften Mandanten eines Knotens senden: Mandant sichern und die Instanzbefehle, immer nur
@@ -22998,11 +23031,20 @@ FLEET_CMD_BODY = """
   </table>
   {% endif %}
   {% endif %}
+  {% endif %}
 
   <h3>Was dieser Knoten von seiner Zentrale annimmt</h3>
   {% if cv.node.on %}
   <p>Kommandos an seit {{ cv.node.since }}. <strong>Angenommen:</strong>
   {% for v in cmd_verbs if v in cv.node.accept %}{{ cmd_text[v] }}{{ ", " if not loop.last }}{% else %}<span class="muted">nichts</span>{% endfor %}</p>
+  <form method="post" action="/flotte/kommando" style="display:inline" onsubmit="return confirm('Den Kommandoschlüssel einmal anzeigen? Er ist ein Geheimnis.');">
+    <input type="hidden" name="op" value="key">
+    <button title="Den Text tragen Sie zur Zentrale; er erscheint nur dieses eine Mal.">Schlüssel für die Zentrale zeigen</button>
+  </form>
+  <form method="post" action="/flotte/kommando" style="display:inline" onsubmit="return confirm('Kommandos ausschalten? Der Schlüssel der Zentrale gilt danach nicht mehr, auch nach erneutem Einschalten nicht.');">
+    <input type="hidden" name="op" value="disable">
+    <button class="secondary">Kommandos ausschalten</button>
+  </form>
   <details><summary>Annehmen oder ablehnen</summary>
   <table class="list"><tbody>
   {% for v in cmd_verbs %}
@@ -23045,10 +23087,15 @@ FLEET_CMD_BODY = """
   </tbody></table></details>
   {% endif %}
   {% else %}
-  <p class="muted">Dieser Knoten nimmt keine Kommandos an. Einschalten am Knoten:
-  <code>sudo oaap fleet command enable</code>, dann den Schlüssel zur Zentrale tragen
-  (<code>sudo oaap fleet command key</code> hier, <code>sudo oaap fleet command add</code> dort).
-  Der Schlüssel erscheint nie auf einer Seite.</p>
+  <p class="muted">Dieser Knoten nimmt keine Kommandos an. Eingeschaltet nimmt er nur „Ping“ und
+  „Status jetzt senden“ an; alles Weitere schalten Sie hier einzeln frei.</p>
+  <form method="post" action="/flotte/kommando">
+    <input type="hidden" name="op" value="enable">
+    <button>Kommandos einschalten</button>
+  </form>
+  <p class="muted">Danach „Schlüssel für die Zentrale zeigen“ und den Text an der Zentrale einfügen.
+  Auf der Kommandozeile: <code>sudo oaap fleet command enable</code>, <code>sudo oaap fleet command
+  key</code> hier, <code>sudo oaap fleet command add</code> dort.</p>
   {% endif %}
 </div>
 {% endif %}
@@ -23135,6 +23182,33 @@ def _cmd_service_view(cv, mine):
     return {"links": links, "rows": rows[:30]}
 
 
+CMD_KEY_TEXT_MAX = 2048      # = fleet_cmd.read_key_text
+
+
+def _cmd_key_ctx(role, job_id):
+    """RFC-0089 §11 L4: the node's key text, shown once to the server_admin
+    who asked for it -- and blanked from the job's result as it is read,
+    so a reload or a second person sees only the banner."""
+    none = {"cmd_key": ""}
+    if role != "server_admin" or not management_api.JOB_RE.match(job_id or ""):
+        return none
+    jd = os.path.join(management_api.SPOOL_DIR, "jobs", job_id)
+    meta = management_api.read_json(os.path.join(jd, "meta.json")) or {}
+    path = os.path.join(jd, "result.json")
+    res = management_api.read_json(path) or {}
+    if not res.get("ok") or res.get("op") != "key" or not res.get("file") \
+            or meta.get("by") != caller_name():
+        return none
+    key = str(res.pop("file"))
+    management_api.shred(path)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(dict(res, message="Der Schlüssel wurde einmal angezeigt."), f)
+    os.replace(tmp, path)
+    return {"cmd_key": key}
+
+
 def _cmd_page_ctx(role, mine=""):
     cv = _read_json(FLEET_CMD_VIEW) if role in ("server_admin", "tenant_admin") else None
     cv = cv if isinstance(cv, dict) else None
@@ -23170,6 +23244,18 @@ def fleet_command_act():
         return redirect(f"/flotte?job={rid}#service", code=303)
     if role != "server_admin":
         return "Zugriff verweigert: Kommandos sind Sache des Server-Admins.", 403
+    # RFC-0089 §11 L4/L1: switch on/off, show the key once, add or forget one
+    if op in ("enable", "disable", "key", "add", "key-remove"):
+        args = {}
+        if op == "add":
+            args["text"] = (request.form.get("text") or "")[:CMD_KEY_TEXT_MAX]
+            if not args["text"].strip():
+                return redirect("/flotte?err=" + quote("Den Schlüsseltext einfügen.")
+                                + "#kommandos", code=303)
+        elif op == "key-remove":
+            args["node"] = (request.form.get("node") or "").strip().lower()[:40]
+        rid = management_api.enqueue(mine, role, op, args, action="fleet-command")
+        return redirect(f"/flotte?job={rid}#kommandos", code=303)
     if op in ("link", "unlink"):
         args = {"for": (request.form.get("for") or "").strip().lower()[:31],
                 "node": (request.form.get("node") or "").strip().lower()[:40],

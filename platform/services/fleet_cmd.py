@@ -32,7 +32,7 @@ VERBS = {"ping": (), "status.send": (), "backup.run": (),
          "reboot.plan": ("at", "reason"), "reboot.cancel": ("reason",),
          "backup.tenant": ("tenant",), "instance.restart": ("instance",),
          "instance.standby": ("instance",), "instance.wake": ("instance",)}
-BUILT = tuple(VERBS)                        # stages 1-3
+BUILT = tuple(VERBS)                        # all stages (judge no longer asks)
 # Stage 3: the verbs that act inside one tenant. Only they may carry the
 # narrower scope "tenant:<label>"; a node verb (backup.run, reboot.*) is
 # always "node" -- a tenant's command never reboots the node.
@@ -282,8 +282,6 @@ def judge(cmd, topic, node, secret, now, seen, accept, tenants=None):
     bad = owner_problem(verb, cmd.get("scope"), cmd.get("role"), tenants)
     if bad:
         return "refused", bad
-    if verb not in BUILT:
-        return "refused", f"{verb} kann dieser Knoten noch nicht (RFC-0089 Stufe 2)"
     return "accepted", ""
 
 
@@ -321,7 +319,9 @@ def view(sent, answers, now):
     (RFC-0089 §2.5, the lesson of RFC-0019)."""
     rows = []
     for c in sent or []:
-        a = (answers or {}).get(c.get("id")) or {}
+        # the fleet service keeps the last 200 answers of all nodes; the
+        # copy in the sent list (settle) outlives them (§11, L3)
+        a = (answers or {}).get(c.get("id")) or c.get("answer") or {}
         exp = parse_iso(c.get("expires")) or 0
         if a.get("state") in STATES:
             st = a["state"]
@@ -332,3 +332,54 @@ def view(sent, answers, now):
                      "state": st, "text": a.get("text", ""), "at": a.get("at", ""),
                      "data": a.get("data")})
     return rows
+
+
+# --------------------------------------------------------------- §11: the record of answers
+
+OWNER_KEEP = 30         # per hub tenant, beside the hub's last FLEET_CMD_KEEP (§11, L3)
+ANSWER_FIELDS = ("state", "at", "text", "data")
+
+
+def trim(sent, keep, per_owner=OWNER_KEEP):
+    """The hub's sent list cut to its last `keep` -- yet each hub tenant's
+    own last `per_owner` stay (L3): a tenant owner's list must not be
+    pushed out by the operator's traffic. Order is kept."""
+    sent = list(sent or [])
+    stay = set(range(max(0, len(sent) - int(keep)), len(sent)))
+    count = {}
+    for i in range(len(sent) - 1, -1, -1):
+        owner = (sent[i] or {}).get("for") if isinstance(sent[i], dict) else None
+        if owner:
+            count[owner] = count.get(owner, 0) + 1
+            if count[owner] <= per_owner:
+                stay.add(i)
+    return [sent[i] for i in sorted(stay)]
+
+
+def settle(sent, answers, now):
+    """§11, L2: what the hub has not yet recorded of its commands.
+    -> (sent, events): `sent` with each new answer copied into its entry
+    (`answer`, so it outlives the fleet service's own 200), and one event
+    (command, state, text) per new state -- an answer, or once "keine
+    Antwort" when the expiry passed without one. A later answer after
+    "keine Antwort" is still recorded. Pure: the caller audits."""
+    out, events = [], []
+    for c in sent or []:
+        if not isinstance(c, dict):
+            out.append(c)
+            continue
+        c = dict(c)
+        a = (answers or {}).get(c.get("id")) or {}
+        have = c.get("answer") or {}
+        if a.get("state") in STATES:
+            new = {k: a[k] for k in ANSWER_FIELDS if k in a}
+            if (have.get("state"), have.get("at")) != (new.get("state"), new.get("at")):
+                c["answer"] = new
+                events.append((c, new["state"], str(new.get("text") or "")))
+        elif not have and not c.get("silent"):
+            exp = parse_iso(c.get("expires")) or 0
+            if exp and now > exp + SKEW:
+                c["silent"] = iso(now)
+                events.append((c, "keine Antwort", ""))
+        out.append(c)
+    return out, events
