@@ -12,8 +12,16 @@ Only a tenant_admin calls these routes. The hub's server_admin sends from
 the page „Flotte“ or with `oaap fleet command send`: a key never sends a
 node verb.
 
-The pure parts (`service_view`, `check_send`, `mcp_answer`) are plain
-functions, tested without a running portal."""
+0.1.533 (CS 1234): the same MCP face as a SOURCE of the tenant's MCP
+gateway. The platform names it `fleet-service` for a gateway whose tenant
+has a link on this hub (appctl fleet_mcp_source); its door carries the
+signed-in person and SETS the gateway's tenant in TENANT_HEADER. So the
+chat reaches the two tools with the person's own login -- no key. The
+door's tenant only narrows: a tool runs for a tenant owner of exactly
+that tenant, never for anyone else.
+
+The pure parts (`service_view`, `check_send`, `mcp_answer`,
+`door_refusal`) are plain functions, tested without a running portal."""
 import json
 import os
 import time
@@ -23,6 +31,8 @@ from flask import Blueprint, jsonify, request
 TENANT_VERBS = ("backup.tenant", "instance.restart", "instance.standby", "instance.wake")
 PATH = "/api/v1/tenant/fleet-commands"
 MCP_PATH = "/api/v1/tenant/mcp"
+DOOR_PATH = "/fleet-service/mcp"          # appctl FLEET_MCP_PATH
+TENANT_HEADER = "X-OAAP-Fleet-Tenant"     # appctl FLEET_TENANT_HEADER
 ROWS = 30
 WAITING_MAX = 10        # commands still „wartet“ per hub tenant before a new one is refused
 SEND_WAIT = 12          # seconds the MCP face waits for the host's sentence
@@ -156,12 +166,33 @@ TOOLS = [
            "instance": {"type": "string", "description": "Instanz (nicht bei backup.tenant)"}},
           ("node", "tenant", "verb"), writes=True),
 ]
+TOOL_NAMES = frozenset(t["name"] for t in TOOLS)
+
+
+def door_refusal(user, role, mine, door_tid, tenants):
+    """'' when the caller behind the gateway's door may call a tool, else
+    the sentence. Only a person (the discovery door carries the gateway's
+    machine principal: it gets the catalogue, never a tool), only a
+    tenant owner, and only of the door's own tenant."""
+    user = str(user or "")
+    if not door_tid or door_tid not in (tenants or {}):
+        return "Diese Tür nennt keinen Mandanten dieses Knotens."
+    if not user or user.startswith(("instance:", "remote:", "client:", "device:")):
+        return ("Die Kommandos antworten nur einer angemeldeten Person -- ohne Person gibt "
+                "es nur den Katalog.")
+    if role != "tenant_admin":
+        return ("Service-Kommandos sendet der Besitzer des Mandanten (tenant_admin); "
+                "der server_admin der Zentrale nimmt die Seite „Flotte“.")
+    if mine != door_tid:
+        return "Diese Person gehört nicht zum Mandanten dieses Gateways."
+    return ""
 
 
 def mcp_answer(msg, ctx):
     """The answer to one JSON-RPC message; None for a notification.
     `ctx` gives `svc()` -> service_view of the caller and
-    `send(args)` -> (ok, sentence, command id)."""
+    `send(args)` -> (ok, sentence, command id); `refuse`, when set, is
+    the sentence every tool call gets (the catalogue stays open)."""
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not msg.get("method"):
         return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600,
                                                          "message": "Invalid Request"}}
@@ -193,6 +224,8 @@ def mcp_answer(msg, ctx):
                 "error": {"code": -32601, "message": "Method not found"}}
     name = params.get("name")
     args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+    if ctx.get("refuse") and name in TOOL_NAMES:
+        return said(ctx["refuse"])
     try:
         if name == "fleet_service_list":
             return said(json.dumps(public(ctx["svc"]()), ensure_ascii=False), error=False)
@@ -290,6 +323,10 @@ def fleet_mcp():
         return jsonify({"jsonrpc": "2.0", "id": None,
                         "error": {"code": -32700, "message": "Parse error"}})
 
+    return _mcp_reply(mcp_answer(msg, _mcp_ctx(tid)))
+
+
+def _mcp_ctx(tid, refuse=""):
     def send(args):
         rid = _enqueue(tid, args)
         done, text, cid = _result(rid, SEND_WAIT)
@@ -297,13 +334,43 @@ def fleet_mcp():
             return True, (f"Übergeben (Auftrag {rid}); der Knotendienst hat noch nicht "
                           "geantwortet. Das Kommando steht gleich in fleet_service_list."), ""
         return done, text, cid
+    return {"svc": lambda: _svc(tid), "send": send, "refuse": refuse}
 
-    out = mcp_answer(msg, {"svc": lambda: _svc(tid), "send": send})
+
+def _mcp_reply(out):
     if out is None:
         return "", 202
     resp = jsonify(out)
     resp.headers["Cache-Control"] = "no-store"
     return resp
+
+
+@bp.post(DOOR_PATH)
+def fleet_door():
+    """The source `fleet-service` behind an MCP gateway's door (CS 1234).
+    Only with the door's header; JSON only (no simple cross-site form)."""
+    door_tid = (request.headers.get(TENANT_HEADER) or "").strip()
+    tenants = CTX["tenants"]() if CTX.get("tenants") else {}
+    if not door_tid or door_tid not in tenants:
+        return _err(403, "Die Kommandos als MCP-Quelle erreicht man nur durch die Tür "
+                         "eines MCP-Gateways.")
+    if not (request.content_type or "").startswith("application/json"):
+        return _err(415, "MCP speaks JSON (Content-Type: application/json)")
+    if (request.content_length or 0) > 64 * 1024:
+        return _err(413, "body too large (64 KB)")
+    try:
+        msg = json.loads(request.get_data(cache=False) or b"{}")
+    except ValueError:
+        return jsonify({"jsonrpc": "2.0", "id": None,
+                        "error": {"code": -32700, "message": "Parse error"}})
+    role, mine = CTX["scope"]()
+    why = door_refusal(request.headers.get("X-OAAP-User", ""), role, mine, door_tid, tenants)
+    return _mcp_reply(mcp_answer(msg, _mcp_ctx(door_tid, refuse=why)))
+
+
+@bp.get(DOOR_PATH)
+def fleet_door_get():
+    return "", 405, {"Allow": "POST"}
 
 
 @bp.get(MCP_PATH)
@@ -315,7 +382,7 @@ def fleet_mcp_get():
     return _err(405, "POST JSON-RPC here; this door keeps no stream")
 
 
-def init(app, gate, enqueue, read_view, read_json, spool):
+def init(app, gate, enqueue, read_view, read_json, spool, scope=None, tenants=None):
     CTX.update(gate=gate, enqueue=enqueue, read_view=read_view, read_json=read_json,
-               spool=spool)
+               spool=spool, scope=scope, tenants=tenants)
     app.register_blueprint(bp)

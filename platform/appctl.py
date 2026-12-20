@@ -25298,6 +25298,9 @@ def mcp_sources_of(insts, scope):
     lage = lage_mcp_source(me, out)
     if lage:
         out.append(lage)
+    fleet = fleet_mcp_source(me, out)
+    if fleet:
+        out.append(fleet)
     return out
 
 
@@ -25356,6 +25359,37 @@ def lage_mcp_source(me, taken):
                          f"{MCP_DISCOVER_PREFIX}{LAGE_MCP_SOURCE}")}
 
 
+# RFC-0089 §12 (L8, CS 1234): a tenant owner's service commands as an MCP
+# source -- the chat sends them with the person's login, no key. Served by
+# the portal (fleet_api) like `lage`, but named only on a hub where the
+# gateway's tenant is linked to a node: elsewhere both tools would only
+# say "nothing linked". Linking and unlinking rewrite the sites (the list
+# is in the site marker's digest). The portal judges: a tenant owner of
+# exactly the door's tenant, nobody else.
+FLEET_MCP_SOURCE = "fleet-service"
+FLEET_MCP_PATH = "/fleet-service/mcp"      # portal fleet_api.DOOR_PATH
+FLEET_MCP_TARGET = "portal:8000"
+FLEET_MCP_VERSION = "0.1"                  # portal fleet_api.VERSION
+FLEET_MCP_ROLES = ["tenant_admin"]
+FLEET_TENANT_HEADER = "X-OAAP-Fleet-Tenant"  # portal fleet_api.TENANT_HEADER
+
+
+def fleet_mcp_source(me, taken):
+    """The list entry of the service commands for gateway `me`, or None:
+    a port of its own, a plain tenant id, at least one link of that tenant
+    on this hub; the name taken keeps it."""
+    tid = _instance_tenant_id(me)
+    if not me.get("port") or any(s["name"] == FLEET_MCP_SOURCE for s in taken) \
+            or not TWIN_TENANT_ID_RE.match(tid) or not fleet_command_links(tid):
+        return None
+    door = f"http://{GATEWAY_CONTAINER}:{me['port']}{MCP_DOOR_PREFIX}{FLEET_MCP_SOURCE}"
+    return {"name": FLEET_MCP_SOURCE, "app": "oaap.core.fleet-service",
+            "version": FLEET_MCP_VERSION, "channel": "platform", "path": FLEET_MCP_PATH,
+            "address": door, "door": door,
+            "discover": (f"http://{GATEWAY_CONTAINER}:{me['port']}"
+                         f"{MCP_DISCOVER_PREFIX}{FLEET_MCP_SOURCE}")}
+
+
 MCP_DOOR_PREFIX = "/platform/mcp/to/"
 # RFC-0073 §16 (D14): the discovery door. The body travels to identity as
 # this header, base64-encoded, which identity decodes and parses; the app gets the same bytes. Capped
@@ -25393,6 +25427,16 @@ def mcp_door_specs(insts, scope):
                         "groups": [], "tenant": instance_tenant_ref(me),
                         "target": LAGE_MCP_TARGET,
                         "set": {LAGE_TENANT_HEADER: _instance_tenant_id(me)}})
+            continue
+        if s.get("app") == "oaap.core.fleet-service" and s["name"] == FLEET_MCP_SOURCE \
+                and s["name"] not in insts:
+            # CS 1234: the portal judges the tenant owner; the door names
+            # the gateway's tenant -- SET, never passed on
+            me = insts.get(scope) or {}
+            out.append({"name": s["name"], "path": FLEET_MCP_PATH, "roles": FLEET_MCP_ROLES,
+                        "groups": [], "tenant": instance_tenant_ref(me),
+                        "target": FLEET_MCP_TARGET,
+                        "set": {FLEET_TENANT_HEADER: _instance_tenant_id(me)}})
             continue
         i = insts.get(s["name"]) or {}
         path = s["path"]
@@ -44182,7 +44226,18 @@ def fleet_command_link(hub_label, node, tenant, on, by=""):
     _write_json_private(FLEET_CMD_LINKS, rest)
     audit_fleet({"event": "command.link" if on else "command.unlink", "for": hub_label,
                  "node": node, "tenant": tenant, "by": by or _dest_who()})
+    _fleet_links_resite()
     return fleet_command_links(tid)
+
+
+def _fleet_links_resite():
+    """CS 1234: a gateway of a linked tenant names the source
+    `fleet-service`; its site follows the links."""
+    try:
+        if refresh_cases_sites():
+            reload_gateway()
+    except Exception as exc:  # the link stands; the next update rewrites
+        print(f"NOTE: the gateway sites could not be refreshed now ({exc})", file=sys.stderr)
 
 
 @contextlib.contextmanager
@@ -44212,6 +44267,7 @@ def fleet_command_forget(node, by=""):
     gone = [x for x in have if x.get("node") == node]
     if gone:
         _write_json_private(FLEET_CMD_LINKS, [x for x in have if x.get("node") != node])
+        _fleet_links_resite()
     who = by or _dest_who()
     audit_fleet({"event": "command.key-remove", "node": node, "links": len(gone), "by": who})
     for x in gone:
@@ -44246,6 +44302,7 @@ def fleet_command_prune():
                                  "node": x.get("node"), "tenant": x.get("tenant"),
                                  "by": "oaap (Mandant oder Schlüssel nicht mehr da)"})
             dropped = len(have) - len(keep)
+            _fleet_links_resite()
     cmdcfg = metrics_sender.load_command(METRICS_SENDER_DIR) or {}
     labels = {t.get("label") for t in tenants.values() if t.get("label")}
     for label, verbs in sorted((cmdcfg.get("tenants") or {}).items()):

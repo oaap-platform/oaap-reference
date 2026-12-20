@@ -16737,7 +16737,7 @@ import fleet_api  # noqa: E402
 
 fleet_api.init(app, management_api.gate, management_api.enqueue,
                lambda: _read_json(FLEET_CMD_VIEW), management_api.read_json,
-               management_api.SPOOL_DIR)
+               management_api.SPOOL_DIR, scope=caller_scope, tenants=load_tenants)
 
 
 # ---------------------------------------------------------------------------
