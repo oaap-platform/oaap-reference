@@ -69,14 +69,26 @@ def service_view(cv, mine, rows=ROWS):
     return {"links": links, "rows": got[:rows]}
 
 
+# The hub's rows mix the node's English answer words with the hub's own
+# German „wartet“ / „keine Antwort“. Programs read the API: one set of
+# English codes there; the tool texts say what each means.
+API_STATE = {"wartet": "waiting", "keine Antwort": "no_answer", "accepted": "accepted",
+             "done": "done", "failed": "failed", "refused": "refused", "ignored": "ignored"}
+
+
+def api_state(st):
+    return API_STATE.get(st, "unknown")
+
+
 def public(svc):
     """The API's answer: no `for` (the caller's own tenant id), the
     sender's line, the args and the node's answer -- nothing else."""
     svc = svc or {"links": [], "rows": []}
     return {"links": [{"node": x["node"], "tenant": x["tenant"], "verbs": x["verbs"],
                        "instances": x["instances"]} for x in svc["links"]],
-            "commands": [{k: r.get(k) for k in ("id", "node", "verb", "args", "scope", "by",
-                                                "issued", "expires", "state", "text", "at")}
+            "commands": [{**{k: r.get(k) for k in ("id", "node", "verb", "args", "scope", "by",
+                                                   "issued", "expires", "text", "at")},
+                          "state": api_state(r.get("state"))}
                          for r in svc["rows"]]}
 
 
@@ -129,8 +141,10 @@ TOOLS = [
     _tool("fleet_service_list", "Service auf anderen Knoten",
           "Nennt die Knoten, mit denen dieser Mandant verknüpft ist, je Knoten den Mandanten "
           "dort, die freigegebenen Kommandos und die Instanzen, dazu die letzten Kommandos "
-          "dieses Mandanten mit ihrem Stand (wartet, angenommen, erledigt, abgelehnt, "
-          "fehlgeschlagen, keine Antwort)."),
+          "dieses Mandanten mit ihrem Stand im Feld state: waiting = wartet auf Antwort, "
+          "accepted = angenommen, läuft noch, done = erledigt, failed = fehlgeschlagen, "
+          "refused = vom Knoten abgelehnt, ignored = übergangen, no_answer = keine Antwort "
+          "bis zum Ablauf (niemand hat abgelehnt)."),
     _tool("fleet_service_send", "Service-Kommando senden",
           "Sendet ein Kommando an einen verknüpften Knoten: backup.tenant sichert den "
           "Mandanten dort, instance.restart / instance.standby / instance.wake wirken auf eine "

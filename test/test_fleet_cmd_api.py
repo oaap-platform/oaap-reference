@@ -52,7 +52,7 @@ VIEW = {"hub": {
     "links": [{"for": "t-k", "node": NODE, "tenant": "vuebung"},
               {"for": "t-x", "node": NODE, "tenant": "other"}],
     "rows": [{"for": "t-k", "id": "c-a", "node": NODE, "verb": "instance.restart",
-              "state": "erledigt", "by": "anna (tenant_admin kunde, hub h)"},
+              "state": "done", "by": "anna (tenant_admin kunde, hub h)"},
              {"for": "t-x", "id": "c-b", "node": NODE, "verb": "instance.wake", "state": "wartet"},
              {"id": "c-c", "node": NODE, "verb": "ping", "state": "done"}]}}
 
@@ -70,8 +70,26 @@ pub = f.public(sv)
 ok("nach außen keine Mandanten-ID (for) und kein „seen“",
    "t-k" not in json.dumps(pub) and "seen" not in json.dumps(pub), pub)
 ok("nach außen: Instanzen und Stand", pub["links"][0]["instances"] == ["vuebung-wiki"]
-   and pub["commands"][0]["state"] == "erledigt", pub)
+   and pub["commands"][0]["state"] == "done", pub)
 ok("ohne Verknüpfung: leere Listen", f.public(None) == {"links": [], "commands": []})
+
+# Zustandswörter: die Zentrale mischt englische Antworten mit „wartet“ und
+# „keine Antwort“; nach außen gilt eine Reihe englischer Codes
+import fleet_cmd                                               # noqa: E402
+hub_states = list(fleet_cmd.STATES) + ["wartet", "keine Antwort"]
+codes = [f.api_state(x) for x in hub_states]
+ok("jeder Stand der Zentrale hat einen Code", "unknown" not in codes, codes)
+ok("Codes sind englisch und ohne Leerzeichen",
+   all(c.isascii() and " " not in c for c in codes), codes)
+ok("wartet -> waiting, keine Antwort -> no_answer",
+   f.api_state("wartet") == "waiting" and f.api_state("keine Antwort") == "no_answer")
+ok("Unbekanntes wird nicht durchgereicht", f.api_state("Quatsch") == "unknown")
+desc = next(t for t in f.TOOLS if t["name"] == "fleet_service_list")["description"]
+ok("die Werkzeugbeschreibung nennt jeden Code",
+   all(c in desc for c in set(f.API_STATE.values())), desc)
+mixed = f.public({"links": [], "rows": [{"state": x} for x in hub_states]})
+ok("die Liste trägt nur Codes",
+   [c["state"] for c in mixed["commands"]] == codes, mixed)
 
 
 def cs(body, svc=sv):
