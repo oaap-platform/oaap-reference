@@ -44298,7 +44298,8 @@ def fleet_command_settle(now=None):
                                  + f", Kommando {c.get('id')}"))
         # §11 L6: no success is told to the sender's scope; a tenant that is
         # gone by now leaves it to the node's lists rather than to nobody
-        n = fleet_cmd.notice(c, st, text)
+        # -- and only while it is news (§11.6: no backlog after an upgrade)
+        n = fleet_cmd.notice(c, st, text, now)
         if n:
             notify_event(fleet_cmd.NOTICE_TYPE, n["for"] if n["for"] in tenants else "",
                          kurz=n["kurz"], text=n["text"], key=f"command/{c.get('id')}/{st}")

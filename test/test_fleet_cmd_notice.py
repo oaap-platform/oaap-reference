@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kommandos: Nachricht bei Misserfolg (RFC-0089 §11 L6, 0.1.528).
+"""Kommandos: Nachricht bei Misserfolg (RFC-0089 §11 L6, 0.1.528; §11.6, 0.1.529).
 
 A  die Regel: abgelehnt, fehlgeschlagen und „keine Antwort“ ergeben eine
    Nachricht, angenommen und erledigt nicht; „keine Antwort“ sagt, dass
@@ -10,7 +10,11 @@ B  die Zentrale: der minütliche Abgleich legt je Misserfolg genau eine
    nächste Lauf schickt nichts doppelt;
 C  der Katalog: Typ command.failed, Betrieb, Geltung Mandant (der Knoten
    hört das Kommando eines Mandanten nur, wenn er es ausdrücklich will),
-   Seite /flotte, Betreff und Text der Mail.
+   Seite /flotte, Betreff und Text der Mail;
+D  nur Neues (§11.6): ein Kommando, dessen Ablauf länger als NOTICE_LATE
+   zurückliegt, wird festgehalten, aber nicht mehr gemeldet -- der erste
+   Abgleich nach dem Update von einer Fassung vor 0.1.527 schickt keine
+   alten Antworten als Mail.
 
 Braucht kein Docker und keinen Knoten. Aufruf: py -3 -W ignore test/test_fleet_cmd_notice.py
 """
@@ -152,6 +156,36 @@ ok("Mail: Titel, Mandant, Grund, Link",
    all(s in body for s in (d["title"], "Mandant: Kunde", "Grund: nicht freigegeben",
                            "Im Portal: https://h/flotte")), body)
 ok("keine kritische Wichtigkeit", notify.importance_headers("command.failed", "event") == {})
+
+print("\n=== D: nur Neues (§11.6) ===")
+exp = NOW + 900
+ok("kurz nach dem Ablauf: noch eine Nachricht",
+   fc.notice(CB, "failed", "x", exp + fc.NOTICE_LATE) is not None)
+ok("länger als NOTICE_LATE nach dem Ablauf: keine Nachricht mehr",
+   fc.notice(CB, "failed", "x", exp + fc.NOTICE_LATE + 1) is None)
+ok("„keine Antwort“ zu einem alten Kommando: keine Nachricht",
+   fc.notice(CC, "keine Antwort", "", exp + 5 * 86400) is None)
+ok("ohne lesbaren Ablauf, mit Zeit: keine Nachricht",
+   fc.notice(dict(CB, expires="?"), "failed", "x", NOW) is None)
+ok("ohne Zeit: wie bisher (reine Regel)", fc.notice(CB, "failed", "x") is not None)
+# the hub's settle after an upgrade from 0.1.526: old entries without `answer`
+OLD = [dict(CB, id="c-20261205-000000f1"), dict(CC, id="c-20261205-000000f2"),
+       dict(CD, id="c-20261205-000000f3")]
+a.notify_event = lambda *x, **k: SENT.append((x, k))
+SENT.clear()
+a._write_json_private(a.FLEET_CMD_SENT, OLD)
+a._write_json_private(a.FLEET_STATE, {"nodes": {}, "commands": {
+    OLD[0]["id"]: {"state": "refused", "at": "t1", "text": "nicht freigegeben"},
+    OLD[2]["id"]: {"state": "done", "at": "t3", "text": "pong"}}})
+later = exp + 15 * 86400
+ok("erster Abgleich nach dem Update: alles festgehalten (Antwort, Antwort, keine Antwort)",
+   a.fleet_command_settle(later) == 3)
+ok("... aber keine einzige Nachricht", SENT == [], SENT)
+kept = a._read_json_file(a.FLEET_CMD_SENT)
+ok("... die Antworten stehen in der Liste, der Altfall ist als still markiert",
+   kept[0].get("answer", {}).get("state") == "refused" and kept[1].get("silent")
+   and kept[2].get("answer", {}).get("state") == "done", kept)
+ok("der nächste Lauf: nichts mehr", a.fleet_command_settle(later + 60) == 0 and SENT == [])
 
 print(f"\n{'OK' if not fails else 'FEHLER'}: {fails} Fehler")
 sys.exit(1 if fails else 0)

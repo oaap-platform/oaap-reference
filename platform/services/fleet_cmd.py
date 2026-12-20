@@ -394,13 +394,24 @@ NOTICE_STATES = ("failed", "refused", "keine Antwort")
 NOTICE_TYPE = "command.failed"
 NOTICE_WORDS = {"failed": "fehlgeschlagen", "refused": "abgelehnt",
                 "keine Antwort": "keine Antwort"}
+# §11.6: news only while it is news. A command whose expiry lies longer
+# than this in the past is recorded (audit, tenant log, sent list), but no
+# longer told -- else the first settle after an upgrade from before 0.1.527
+# (entries without `answer`) mails every old answer as new, and a hub that
+# was off for days mails its backlog.
+NOTICE_LATE = 6 * 3600
 
 
-def notice(c, state, text=""):
+def notice(c, state, text="", now=None):
     """-> None, or {"for": hub tenant or "", "kurz", "text"} for one settle
-    event (§11 L6). Pure: the caller queues it."""
+    event (§11 L6). With `now`: None for a command that expired more than
+    NOTICE_LATE ago (§11.6). Pure: the caller queues it."""
     if state not in NOTICE_STATES or not isinstance(c, dict):
         return None
+    if now is not None:
+        exp = parse_iso(c.get("expires"))
+        if exp is None or int(now) > exp + NOTICE_LATE:
+            return None
     verb, node = str(c.get("verb") or "?"), str(c.get("node") or "?")
     args = c.get("args") or {}
     target = args.get("instance") or args.get("tenant") or ""
