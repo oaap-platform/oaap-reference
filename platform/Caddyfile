@@ -332,8 +332,10 @@
 	}
 
 	handle {
+		# 401 instead of 303 for a script without a key on the portal's APIs
+		# (RFC-0089 §11, RFC-0147 F8); appctl.PORTAL_VERIFY_URI names the same.
 		forward_auth identity:8000 {
-			uri /verify
+			uri /verify?apis=/api/v1/tenant,/api/v1/operator
 			copy_headers X-OAAP-User X-OAAP-Roles X-OAAP-User-Id X-OAAP-Display-Name X-OAAP-Email X-OAAP-User-Assertion X-OAAP-User-Idp
 			# The auth call is a plain GET — never hand it the
 			# handshake's hop-by-hop headers. The WSGI server answers

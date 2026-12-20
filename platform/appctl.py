@@ -28497,6 +28497,14 @@ def mobile_routes(indent="\t"):
     return lines
 
 
+# RFC-0089 §11 / RFC-0147 F8: the portal's own APIs. A script without a
+# credential there gets 401 with a sentence, never the 303 to the login
+# form (a client following it sees 200 and HTML). A browser navigating
+# there still gets the form. The base Caddyfile names the same URI.
+PORTAL_API_PREFIXES = ("/api/v1/tenant", "/api/v1/operator")
+PORTAL_VERIFY_URI = "/verify?apis=" + ",".join(PORTAL_API_PREFIXES)
+
+
 def _portal_site_body():
     """Handler block for the platform apex (portal, auth, setup, hook)."""
     lines = []
@@ -28626,7 +28634,7 @@ def _portal_site_body():
     lines += mobile_routes()
     lines.append("\thandle {")
     lines.append("\t\tforward_auth identity:8000 {")
-    lines.append("\t\t\turi /verify")
+    lines.append("\t\t\turi " + PORTAL_VERIFY_URI)
     lines.append("\t\t\t" + _COPY_IDENTITY)
     lines += _AUTH_NO_UPGRADE
     lines.append("\t\t}")
