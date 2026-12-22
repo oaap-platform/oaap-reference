@@ -405,6 +405,9 @@ OAAP_DATA_DIR="$OAAP_DATA_DIR" python3 "$APP_DIR/appctl.py" migrate-guard   2>&1
 # deployment, so the files on disk learn it here.
 OAAP_DATA_DIR="$OAAP_DATA_DIR" python3 "$APP_DIR/appctl.py" migrate-hardening 2>&1 | sed 's/^/  /' || say "  WARNING: compression could not be written into the gateway sites -- run 'oaap app hardening <instance>'."
 
+# --- a connection of its own for every request to an app (0.1.539) ---
+OAAP_DATA_DIR="$OAAP_DATA_DIR" python3 "$APP_DIR/appctl.py" migrate-upstreams 2>&1 | sed 's/^/  /' || say "  WARNING: the gateway sites could not be rewritten (migrate-upstreams)."
+
 # --- the door an instance reads (0.1.223, RFC-0069 stage 3) ---
 # /platform/care.json on a listener that is never published, and the
 # address in every instance.env; a running container learns it at its
@@ -844,6 +847,11 @@ OAAP_DATA_DIR="$OAAP_DATA_DIR" python3 "$APP_DIR/appctl.py" rehearsal-index   2>
 # updates is TOLD so in the status, not changed (2.6.3).
 OAAP_DATA_DIR="$OAAP_DATA_DIR" python3 "$APP_DIR/appctl.py" node care measure 2>&1 | sed 's/^/  /' \
   || say "  WARNING: the care state could not be measured — run 'sudo oaap node care'."
+
+# --- the fleet's types in the hub's twin (RFC-0085 A2) ---
+# Only on a hub whose twin is set up; anywhere else this says nothing.
+OAAP_DATA_DIR="$OAAP_DATA_DIR" python3 "$APP_DIR/appctl.py" migrate-fleet-model 2>&1 | sed 's/^/  /' \
+  || say "  WARNING: the fleet's types were not brought up to date — run 'sudo oaap fleet hub twin <tenant>'."
 
 # --- journald capped at 2 GB (RFC-0128 D4) ---
 # Container logs are capped per container (CONTAINER_LOG_OPTS); the host's

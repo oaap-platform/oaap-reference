@@ -55,7 +55,7 @@ print("=== Compose: Bind-Adresse aus der .env, Standard offen wie bisher ===")
 ok("8100-8199 wird über ${OAAP_APP_PORT_BIND:-0.0.0.0} gebunden",
    '"${OAAP_APP_PORT_BIND:-0.0.0.0}:8100-8199:8100-8199"' in compose)
 ok("80 und 443 bleiben unbedingt veröffentlicht",
-   '"${OAAP_HTTP_PORT}:80"' in compose and '"443:443"' in compose)
+   '"${OAAP_HTTP_PORT}:80"' in compose and '"${OAAP_HTTPS_PORT:-443}:443"' in compose)
 ok("kein Overlay nötig: es gibt keine docker-compose.gateway-only.yml",
    not os.path.exists(os.path.join(PLATFORM, "docker-compose.gateway-only.yml")))
 
@@ -79,10 +79,14 @@ ok("None entfernt die Zeile wieder",
 print("=== apply_gateway_only: .env UND nur das Gateway neu ===")
 calls = []
 appctl._compose = lambda *a: calls.append(a)
+# in welche Netze das Gateway danach zurückkommt: test_gateway_networks.py
+joins = []
+appctl.join_gateway_networks = lambda reg=None: (joins.append(len(calls)), (0, []))[1]
 ok("an: Gateway wird ohne Abhängigkeiten neu erzeugt",
-   appctl.apply_gateway_only(True) and calls[-1] == ("up", "-d", "--no-deps", "gateway"))
+   appctl.apply_gateway_only(True) == (True, []) and calls[-1] == ("up", "-d", "--no-deps", "gateway"))
 ok("an: .env trägt 127.0.0.1", appctl._platform_env().get("OAAP_APP_PORT_BIND") == "127.0.0.1")
 appctl.apply_gateway_only(False)
+ok("in beide Richtungen NACH dem Neuerzeugen zurück in die Netze", joins == [1, 2], joins)
 ok("aus: .env ohne die Variable", "OAAP_APP_PORT_BIND" not in appctl._platform_env())
 
 
@@ -92,12 +96,12 @@ def boom(*a):
 
 appctl._compose = boom
 ok("schlägt das Neuerzeugen fehl, meldet die Funktion False (nicht still True)",
-   appctl.apply_gateway_only(True) is False)
+   appctl.apply_gateway_only(True) == (False, []))
 
 print("=== cmd_node ruft es in beide Richtungen ===")
 src = read(PLATFORM, "appctl.py")
-ok("add-profile ruft apply_gateway_only(True)", "apply_gateway_only(True)" in src)
-ok("remove-profile ruft apply_gateway_only(False)", "apply_gateway_only(False)" in src)
+ok("add-profile ruft _tell_gateway_only(True)", "_tell_gateway_only(True)" in src)
+ok("remove-profile ruft _tell_gateway_only(False)", "_tell_gateway_only(False)" in src)
 
 print("=== Portal: Namen vor Port, wenn das Profil gilt ===")
 ok("_tile_url fragt das Profil, bevor es einen Port-Link baut",

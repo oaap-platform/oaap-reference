@@ -52,7 +52,9 @@ def proxy_blocks(text):
         body = []
         if mm.group(2).strip() == "{":
             for nxt in lines[i + 1:]:
-                if nxt.strip() == "}":
+                # `transport http { keepalive off }` steht seit 0.1.539 in
+                # jedem Block (test_upstream_once.py), hier zaehlt der Rest
+                if nxt.strip() in ("}", "transport http {"):
                     break
                 body.append(nxt.strip())
         out.append((mm.group(1), body))

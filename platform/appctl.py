@@ -422,21 +422,10 @@ def _gw_priority_supported():
     return _GW_PRIORITY_OK
 
 
-def _gateway_endpoint_priority(net):
-    """GwPriority of the gateway's endpoint in `net`, None if unknown."""
-    r = subprocess.run(
-        ["docker", "inspect", "-f",
-         '{{(index .NetworkSettings.Networks "' + net + '").GwPriority}}',
-         GATEWAY_CONTAINER], capture_output=True, text=True)
-    try:
-        return int(r.stdout.strip())
-    except (ValueError, TypeError):
-        return None
-
-
 def connect_gateway(net):
     """Attach the gateway to an app network. Idempotent — Docker returns
     non-zero if it is already connected, which is not an error here.
+    Returns Docker's words when it answered non-zero, '' otherwise.
 
     The link is made with a LOWER gateway priority than the platform
     network's, so the NAT target of the published ports (80/443/app
@@ -451,8 +440,93 @@ def connect_gateway(net):
     cmd = ["docker", "network", "connect"]
     if _gw_priority_supported():
         cmd.append("--gw-priority=-1")
-    subprocess.run(cmd + [net, GATEWAY_CONTAINER],
-                   capture_output=True, text=True)
+    r = subprocess.run(cmd + [net, GATEWAY_CONTAINER],
+                       capture_output=True, text=True)
+    return "" if r.returncode == 0 else (r.stderr or "").strip()
+
+
+def gateway_links():
+    """{network: gateway priority} of the gateway as Docker has it now --
+    one question for all networks, not one per instance."""
+    r = subprocess.run(["docker", "inspect", "-f",
+                        "{{json .NetworkSettings.Networks}}", GATEWAY_CONTAINER],
+                       capture_output=True, text=True)
+    try:
+        nets = json.loads(r.stdout) if r.returncode == 0 else {}
+    except ValueError:
+        nets = {}
+    return {n: (e or {}).get("GwPriority") or 0 for n, e in (nets or {}).items()}
+
+
+def gateway_networks_wanted(reg=None):
+    """Every network the gateway must be in, besides the platform's own:
+    one per instance (RFC-0016) and those of guest stacks with an exposure
+    (RFC-0122). A closed instance that is not closed in fact is left out,
+    as everywhere: nothing repairs it into use (RFC-0068)."""
+    reg = load_registry() if reg is None else reg
+    out = [app_network(n) for n, i in sorted(reg["instances"].items())
+           if not (instance_egress_closed(i) and egress_instance_faults(n, i))]
+    if has_profile("stacks"):
+        out += sorted(n for n in _stack_networks_in_use(load_stacks())
+                      if n not in out and _network_exists(n))
+    return out
+
+
+def join_gateway_networks(reg=None):
+    """Bring the gateway back into every network it serves. Its links are
+    made by hand (`docker network connect`), so every recreation of the
+    container drops them, and then every app answers 502 (oaapx01,
+    2026-12-22: 1 network instead of 65). The ONE function for this: the
+    migration step calls it, and so does recreate_gateway().
+
+    Returns (number of links made, [(network, why)] still missing) -- the
+    second is read back from Docker afterwards, not concluded from the
+    connect calls."""
+    wanted = gateway_networks_wanted(reg)
+    have = gateway_links()
+    made, why = 0, {}
+    for net in wanted:
+        if net in have:
+            if not net.startswith("oaap-inst-") or not _gw_priority_supported() \
+                    or have[net] < 0:
+                continue
+            # pre-0.1.45 link: re-attach once with low gw-priority so the
+            # published-port NAT target can never land in an instance
+            # subnet again (see connect_gateway).
+            subprocess.run(["docker", "network", "disconnect", net,
+                            GATEWAY_CONTAINER], capture_output=True, text=True)
+        why[net] = connect_gateway(net)
+        made += 1
+    have = gateway_links() if made else have
+    missing = [(n, why.get(n) or "not connected") for n in wanted if n not in have]
+    return made - sum(1 for n, _ in missing if n in why), missing
+
+
+def gateway_links_warning(missing):
+    """What an operator reads when apps stay unreachable -- '' for none."""
+    if not missing:
+        return ""
+    rows = [f"  {n}: {w}" for n, w in missing[:10]]
+    if len(missing) > 10:
+        rows.append(f"  ... and {len(missing) - 10} more")
+    return (f"WARNING: the gateway is NOT connected to {len(missing)} network(s) -- "
+            "these apps answer 502 now:\n" + "\n".join(rows)
+            + f"\nTry again: sudo OAAP_DATA_DIR={DATA_DIR} python3 "
+            f"{os.path.join(APP_DIR, 'appctl.py')} migrate-networks")
+
+
+def recreate_gateway():
+    """Recreate ONLY the gateway from the compose file and .env as they are
+    now, and bring it back into its networks. The only way this file
+    recreates it. Raises when compose fails; returns the networks that are
+    still missing (see gateway_links_warning)."""
+    try:
+        _compose("up", "-d", "--no-deps", "gateway")
+    except Exception:
+        # compose may have removed the old container before it failed
+        join_gateway_networks()
+        raise
+    return join_gateway_networks()[1]
 
 
 def remove_app_network(name):
@@ -2045,7 +2119,7 @@ def write_destinations_caddy(reg=None):
               '\t\trespond "No destination is bound under this name for the '
               'calling instance (oaap.net.destinations 2.3)." 403',
               "\t}", "}"]
-    text = "\n".join(lines) + "\n"
+    text = upstream_once("\n".join(lines) + "\n")
     if _read_file(path) == text:
         return False
     os.makedirs(CADDY_APPS_DIR, exist_ok=True)
@@ -3108,6 +3182,7 @@ def notify_link(tid, path):
 # support's); a tenant's people get their place's start page instead.
 NOTIFY_PAGES = {"backup.failed": "/health", "backup.missing": "/health",
                 "disk.full": "/health", "advisory.host": "/health",
+                "host.app_ports": "/health",
                 "advisory.image": "/store", "reboot.planned": "/health",
                 "reboot.started": "/health", "reboot.cancelled": "/health",
                 "bulk.halted": "/store", "rebuild.failed": "/store",
@@ -3965,6 +4040,17 @@ def host_updates_conditions(facts):
     return {"host.updates": {"type": "host.updates", "kurz": str(n), "text": text}}
 
 
+def app_ports_conditions(facts):
+    """{"host.app_ports": ...} while the per-instance ports are bound on a
+    public address (oaap.core.updates 2.6.1), else {} -- also when the state
+    could not be determined: a matter is for what was measured."""
+    p = (facts or {}).get("app_ports") or {}
+    if p.get("state") != "internet":
+        return {}
+    return {"host.app_ports": {"type": "host.app_ports", "kurz": str(p.get("why") or ""),
+                               "text": host_care.app_ports_line(facts, de=True)[1] + "."}}
+
+
 def notify_conditions(facts=None, now=None):
     """The conditions true now, per scope: {tid: {key: condition}}."""
     now = now or notify.now_utc()
@@ -4036,6 +4122,7 @@ def notify_conditions(facts=None, now=None):
                        else ".")}
     # RFC-0139 stage 1: the packages that wait -- a daily reminder (D1)
     cur[dflt].update(host_updates_conditions(facts))
+    cur[dflt].update(app_ports_conditions(facts))
     # ONE matter per tenant, not one per instance: measured on oaap-test
     # (2026-11-11) the first minute opened one per instance -- on a node with
     # twenty apps that is twenty mails at the rollout. The text names them.
@@ -6719,7 +6806,7 @@ def write_exposures_caddy():
     if not edge:
         lines += [f"http://*.{zone} {{",
                   "\tredir https://{host}{uri} permanent", "}"]
-    text = "\n".join(lines) + "\n"
+    text = upstream_once("\n".join(lines) + "\n")
     if _read_file(path) == text:
         return False
     os.makedirs(CADDY_APPS_DIR, exist_ok=True)
@@ -7144,7 +7231,7 @@ def _read_connect_key(args):
 #      so without this step all apps would 502 after an update.
 def cmd_migrate_networks(_args):
     reg = load_registry()
-    isolated, reconnected = 0, 0
+    isolated = 0
     for name, inst in sorted(reg["instances"].items()):
         net = app_network(name)
         nets = container_networks(inst["container"])
@@ -7164,22 +7251,9 @@ def cmd_migrate_networks(_args):
             isolated += 1
             print(f"  isolated '{name}' onto {net}")
         else:
-            # already isolated; the gateway may have lost its link when a
-            # platform update recreated it — restore it.
+            # already isolated; the gateway's link is restored below.
             ensure_app_network(name)
-            if GATEWAY_CONTAINER not in network_members(net):
-                connect_gateway(net)
-                reconnected += 1
-            elif (_gw_priority_supported()
-                  and (_gateway_endpoint_priority(net) or 0) >= 0):
-                # pre-0.1.45 link: re-attach once with low gw-priority so
-                # the published-port NAT target can never land in an
-                # instance subnet again (see connect_gateway).
-                subprocess.run(["docker", "network", "disconnect", net,
-                                GATEWAY_CONTAINER],
-                               capture_output=True, text=True)
-                connect_gateway(net)
-                reconnected += 1
+    reconnected, missing = join_gateway_networks(reg)
     reconcile_links(reg)
     # the internal health endpoint (RFC-0016) lives in a generated site;
     # (re)write it and reload so the portal can probe apps through the
@@ -7201,8 +7275,13 @@ def cmd_migrate_networks(_args):
         print(f"  network migration: {isolated} isolated, "
               f"{reconnected} gateway link(s) restored"
               f"{'; health endpoint updated' if health_changed else ''}.")
-    else:
+    elif not missing:
         print("  networks already isolated; gateway links intact.")
+    if missing:
+        # last, so the health endpoint and the destinations are written
+        # all the same; the exit code says it to migrate.sh
+        print(gateway_links_warning(missing))
+        sys.exit(1)
 
 
 def _read_file(path):
@@ -9335,6 +9414,18 @@ def cmd_migrate_hardening(_args):
     print(f"  {len(behind)} instance site(s)" + (", " + ", ".join(generated) if generated else "")
           + " rewritten: compressed (encode zstd gzip), base headers (HSTS on https, "
             "nosniff, Referrer-Policy) where the app sets none, TRACE/TRACK/CONNECT get 405.")
+
+
+def cmd_migrate_upstreams(_args):
+    """0.1.539: one connection per request from the gateway to an app, in
+    site files written before it. Idempotent, silent when all have it."""
+    changed = sweep_upstreams()
+    if not changed:
+        return
+    reload_gateway()
+    print("")
+    print(f"Gateway: {len(changed)} site file(s) rewritten -- every request to an "
+          "app gets a connection of its own.")
 
 
 def cmd_migrate_care_url(_args):
@@ -16483,15 +16574,48 @@ def apply_gateway_only(on):
     """Make the published LAN ports match the 'gateway-only' profile.
 
     Writes the bind address, then recreates ONLY the gateway so Docker
-    republishes the range. Open streams on the gateway are dropped once.
-    Returns True when the gateway was recreated.
+    republishes the range. Open streams on the gateway are dropped once
+    and every app is away until its network is joined again.
+    Returns (gateway recreated, [(network, why)] still missing).
     """
     _set_platform_env("OAAP_APP_PORT_BIND", "127.0.0.1" if on else None)
     try:
-        _compose("up", "-d", "--no-deps", "gateway")
-        return True
+        return True, recreate_gateway()
     except (subprocess.CalledProcessError, OSError):
-        return False
+        return False, []
+
+
+def _tell_gateway_only(on):
+    """apply_gateway_only for the CLI: what happened, in words. Ends with
+    exit code 1 when the ports or the apps are not as promised."""
+    recreated, missing = apply_gateway_only(on)
+    refresh_care_app_ports()
+    if not recreated:
+        die("could not recreate the gateway — the profile and .env are "
+            "written, the ports are as before. Run 'docker compose "
+            f"--project-directory {APP_DIR} --project-name oaap up -d "
+            "--no-deps gateway', then 'sudo "
+            f"OAAP_DATA_DIR={DATA_DIR} python3 "
+            f"{os.path.join(APP_DIR, 'appctl.py')} migrate-networks' "
+            "(without the second every app answers 502).")
+    print("The gateway was recreated: ports 8100-8199 "
+          + ("now answer on 127.0.0.1 only. Reach apps by name (80/443).\n"
+             "Check from OUTSIDE the node, not from the node itself." if on
+             else "answer on all interfaces again."))
+    if missing:
+        print(gateway_links_warning(missing), file=sys.stderr)
+        sys.exit(1)
+    print(f"It is back in all its networks ({len(gateway_links())}).")
+
+
+def refresh_care_app_ports():
+    """The care state is measured every ten minutes; after the switch the
+    warning about open app ports must not stand for that long."""
+    facts = host_care.read(APPS_DIR)
+    if facts:
+        ext, edge = load_external_conf()
+        facts["app_ports"] = host_care.app_ports_facts(external=ext, edge=edge)
+        host_care.write(facts, APPS_DIR)
 
 
 def _broker_compose_files():
@@ -17521,7 +17645,8 @@ def _care_fresh(who="root", role="root", read_images=False):
     """Measure, evaluate, write -- the one path every verb ends in."""
     host_care.migrate_conf()
     rows = []
-    facts = host_care.measure(external=load_external() or "",
+    ext, edge = load_external_conf()
+    facts = host_care.measure(external=ext or "", edge=edge or "",
                               advisories=_care_advisories(),
                               images=_care_images(read_images),
                               # RFC-0139: while apt runs, the last count stands
@@ -18565,6 +18690,9 @@ def cmd_node(args):
     if args.action == "add-profile":
         if profile in profiles:
             print(f"Node already has profile '{profile}'.")
+            if profile == "gateway-only":
+                # asked again after a failure: bring the gateway in line
+                _tell_gateway_only(True)
             return
         if profile == "broker-plain":
             # "Intranet only" is enforced HERE, by the node, not left to
@@ -18589,15 +18717,7 @@ def cmd_node(args):
                   "sources. That is the point of the profile, and it is a bad\n"
                   "trade on a machine holding customer data.")
         if profile == "gateway-only":
-            if apply_gateway_only(True):
-                print("The gateway was recreated: ports 8100-8199 now answer "
-                      "on 127.0.0.1 only. Reach apps by name (80/443).\n"
-                      "Check from OUTSIDE the node, not from the node itself.")
-            else:
-                print("WARNING: could not recreate the gateway — the profile "
-                      "is saved and .env is set; run 'docker compose "
-                      "--project-directory <app dir> --project-name oaap up "
-                      "-d --no-deps gateway'. Until then the ports stay open.")
+            _tell_gateway_only(True)
         if profile == "store":
             # Unlike dev/exposed, this profile has nothing to check at
             # request time -- either the container is up or it is not.
@@ -18747,12 +18867,7 @@ def cmd_node(args):
             # kept either (§10.1) -- measured left behind on oaap-test
             write_stacks_view()
         if profile == "gateway-only":
-            if apply_gateway_only(False):
-                print("The gateway was recreated: ports 8100-8199 answer on "
-                      "all interfaces again.")
-            else:
-                print("WARNING: could not recreate the gateway — run "
-                      "'docker compose ... up -d --no-deps gateway'.")
+            _tell_gateway_only(False)
         if profile == "fleet-hub":
             try:
                 _fleet_compose("stop", "fleet")
@@ -27427,6 +27542,83 @@ def _proxy(target, indent, extra=()):
                f"{indent}}}"])
 
 
+# One request, one connection from the gateway to an app (0.1.539,
+# gateway spec 0.2.35). An app needs no support for connection reuse
+# then, whatever HTTP server it brings. Inside the container network a new
+# connection costs next to nothing, and a WebSocket or an SSE stream is
+# not affected: it holds its own connection anyway.
+#
+# Done on the finished TEXT of a site file, not at the forty places that
+# spell out a reverse_proxy, and again on every file before a reload
+# (reload_gateway): a route somebody adds later has it without knowing.
+# Only an https:// upstream is left alone -- a foreign server outside the
+# node, where a connection per call would mean a TLS handshake per call.
+_UPSTREAM_RE = re.compile(r"^(\s*)reverse_proxy\s+([^{\n]*?)\s*(\{)?\s*$")
+UPSTREAM_ONCE = "keepalive off"
+
+
+def upstream_once(text):
+    """The site text with `keepalive off` in every reverse_proxy block.
+    Idempotent."""
+    lines, out, i = text.split("\n"), [], 0
+    while i < len(lines):
+        m = _UPSTREAM_RE.match(lines[i])
+        if not m or "https://" in m.group(2):
+            out.append(lines[i])
+            i += 1
+            continue
+        ind, target, opened = m.groups()
+        body, i = [], i + 1
+        if opened:
+            depth = 1
+            while i < len(lines):
+                st = lines[i].strip()
+                depth += (st.endswith("{")) - (st == "}")
+                i += 1
+                if depth == 0:
+                    break
+                body.append(lines[i - 1])
+        if not any(ln.strip() == UPSTREAM_ONCE for ln in body):
+            at = next((k for k, ln in enumerate(body)
+                       if re.fullmatch(r"transport\s+http(\s*\{)?", ln.strip())), None)
+            if at is not None and body[at].strip().endswith("{"):
+                body.insert(at + 1, f"{ind}\t\t{UPSTREAM_ONCE}")
+            else:
+                if at is not None:
+                    del body[at]
+                body += [f"{ind}\ttransport http {{", f"{ind}\t\t{UPSTREAM_ONCE}",
+                         f"{ind}\t}}"]
+        out += [f"{ind}reverse_proxy {target} {{"] + body + [f"{ind}}}"]
+    return "\n".join(out)
+
+
+def sweep_upstreams():
+    """Every site file on disk through upstream_once(); returns the names
+    of those that changed. The files keep their mode (two hold secrets)."""
+    changed = []
+    try:
+        names = sorted(os.listdir(CADDY_APPS_DIR))
+    except OSError:
+        return changed
+    for fn in names:
+        path = os.path.join(CADDY_APPS_DIR, fn)
+        if not fn.endswith(".caddy") or not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8") as f:
+            have = f.read()
+        want = upstream_once(have)
+        if want == have:
+            continue
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(want)
+        os.chmod(tmp, os.stat(path).st_mode & 0o777)
+        os.replace(tmp, path)
+        changed.append(fn)
+    return changed
+
+
 # ------------------------------------------------- rehearsals (RFC-0030)
 #
 # A rehearsal instance carries the CODE of a test instance and a COPY of
@@ -28341,7 +28533,7 @@ def caddy_site(port, routes, container, svc_port, groups=None, scope="",
                          services=services, tenant=tenant,
                          login_only=login_only, opened=opened)
              + ["}"])
-    return "\n".join(lines) + "\n"
+    return upstream_once("\n".join(lines) + "\n")
 
 
 def write_app_caddy(name, inst):
@@ -28890,7 +29082,7 @@ def write_external_caddy():
             lines += sandbox_site(scheme, sbox, ui_sandbox_path(inst), inst["container"],
                                   inst["svc_port"], own, edge)
     with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
+        f.write(upstream_once("\n".join(lines) + "\n"))
     return skipped
 
 
@@ -29383,7 +29575,7 @@ def write_instance_address_caddy():
                 lines.append("\tredir https://{host}{uri} permanent")
                 lines.append("}")
     with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
+        f.write(upstream_once("\n".join(lines) + "\n"))
 
 
 # The gateway is the only core service on the app networks (RFC-0016),
@@ -29536,7 +29728,7 @@ def write_internal_health_caddy():
     lines += ["\t\thandle {", "\t\t\trespond 404", "\t\t}", "\t}",
               "\thandle {", "\t\trespond 403", "\t}", "}"]
     with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
+        f.write(upstream_once("\n".join(lines) + "\n"))
 
 
 def publish_tenant_place(label):
@@ -29909,7 +30101,7 @@ def write_stacks_caddy():
                 lines += [f"http://{host} {{", "\tredir https://{host}{uri} permanent", "}"]
     os.makedirs(CADDY_APPS_DIR, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
+        f.write(upstream_once("\n".join(lines) + "\n"))
 
 
 def stacks_view():
@@ -30573,10 +30765,23 @@ def gateway_ports():
 def set_gateway_ports(http, https):
     """Publish the gateway on other host ports: .env, then ONLY the gateway
     is recreated (open streams drop once). 443 is the default and is
-    written as no line, so a node that never moved stays as it was."""
+    written as no line, so a node that never moved stays as it was.
+    Returns the networks the gateway could not join again."""
     _set_platform_env("OAAP_HTTP_PORT", str(http))
     _set_platform_env("OAAP_HTTPS_PORT", None if str(https) == "443" else str(https))
-    _compose("up", "-d", "--no-deps", "gateway")
+    return recreate_gateway()
+
+
+def _gateway_missing_de(missing):
+    """The lines of npm_switch/npm_back for apps that are left without the
+    gateway."""
+    if not missing:
+        return []
+    return [f"WARNUNG: Das Gateway hängt in {len(missing)} Netz(en) nicht, diese Apps "
+            "antworten mit 502: " + ", ".join(n for n, _ in missing[:10])
+            + (" ..." if len(missing) > 10 else "")
+            + f". Noch einmal: sudo OAAP_DATA_DIR={DATA_DIR} python3 "
+            f"{os.path.join(APP_DIR, 'appctl.py')} migrate-networks"]
 
 
 def _other_listeners(ports=stacks.TAKE_PORTS):
@@ -30676,7 +30881,7 @@ def npm_switch(leave=(), who="root", role="root"):
              for d in p["domains"]]
     ok = False
     try:
-        set_gateway_ports(80, 443)
+        out += _gateway_missing_de(set_gateway_ports(80, 443))
         ok = _gateway_answers(80, taken[0] if taken else "")
     except (subprocess.CalledProcessError, OSError) as e:
         out.append(f"Gateway nicht neu gestartet ({type(e).__name__}).")
@@ -30712,7 +30917,8 @@ def npm_back(who="root", role="root", why="by hand"):
     out = []
     g = sw.get("gateway") or {}
     try:
-        set_gateway_ports(g.get("http") or "80", g.get("https") or "443")
+        out += _gateway_missing_de(
+            set_gateway_ports(g.get("http") or "80", g.get("https") or "443"))
         out.append(f"Gateway wieder auf {g.get('http')}/{g.get('https')}.")
     except (subprocess.CalledProcessError, OSError) as e:
         out.append(f"WARNUNG: Gateway nicht umgestellt ({type(e).__name__}).")
@@ -31841,7 +32047,7 @@ def write_edge_caddy():
         lines.append("\tredir https://{host}{uri} permanent")
         lines.append("}")
     with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
+        f.write(upstream_once("\n".join(lines) + "\n"))
 
 
 def cmd_edge(args):
@@ -31901,6 +32107,7 @@ def cmd_edge(args):
 
 
 def reload_gateway():
+    sweep_upstreams()       # whatever wrote the files (0.1.539)
     run(["docker", "exec", GATEWAY_CONTAINER, "caddy", "reload",
          "--config", "/etc/caddy/Caddyfile"])
 
@@ -43750,6 +43957,22 @@ def fleet_hub_twin(label):
     os.replace(tmp, FLEET_HUB_FILE)
     audit_fleet({"event": "twin", "tenant": tid})
     return tid, plan
+
+
+def cmd_migrate_fleet_model(_args):
+    """The fleet's types on a hub whose twin is set up, brought to this
+    version: a field a new version sends would otherwise be left out until
+    somebody typed `oaap fleet hub twin` again. Quiet when nothing is new,
+    and on every node that is no hub."""
+    hub = _read_json_file(FLEET_HUB_FILE) or {}
+    if not hub.get("tenant") or not has_profile("fleet-hub") or not _store_running():
+        return
+    _sem, fm = _fleet_model_modules()
+    plan = model_register_data_model(fm.ORIGIN, fm.PACKAGE, fm.VERSION, fm.data_model(),
+                                     tenant_id=hub["tenant"])
+    new = [k for _kind, k, act, _e in plan if act in ("create", "additive")]
+    if new:
+        print(f"  fleet twin: {len(new)} type(s) new or extended ({', '.join(new[:6])}).")
 
 
 FLEET_DISCLOSE_FILE = os.path.join(APPS_DIR, "fleet-disclose.json")
@@ -56903,6 +57126,12 @@ def build_parser():
     pmg = sub.add_parser("migrate-guard", help="internal: the secret-file guard into old "
                                                 "instance sites (RFC-0084, called by update)")
     pmg.set_defaults(fn=cmd_migrate_guard)
+    pmu = sub.add_parser("migrate-upstreams", help="internal: a connection of its own "
+                         "for every request to an app (0.1.539)")
+    pmu.set_defaults(fn=cmd_migrate_upstreams)
+    pmf = sub.add_parser("migrate-fleet-model", help="internal: the fleet's types in the "
+                         "hub's twin")
+    pmf.set_defaults(fn=cmd_migrate_fleet_model)
     pmh = sub.add_parser("migrate-hardening", help="internal: compression and refused "
                                                     "methods into old instance sites "
                                                     "(RFC-0140, called by update)")

@@ -147,6 +147,8 @@ def machine(running, dpkg, apt, uu="install ok installed", timer="active",
             return policy
         if cmd[0] == "systemctl":
             return timer + "\n"
+        if cmd[0] == "docker" and "PortBindings" in c:
+            return '{"8100/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8100"}]}'
         if cmd[0] == "docker":
             return pid + "\n"
         if cmd[0] == "nsenter" and "ss" in cmd:
@@ -230,6 +232,73 @@ ok("public listeners -> on with the ports",
 ok("no gateway container -> unknown",
    hc.gateway_facts(machine("x", "", "", pid=""))["mptcp"] == "unknown")
 
+print("\n-- how far the app ports reach (2.6.1)")
+
+
+def node(addr, host_ip):
+    """A machine with `addr` on its network card ('' for none) and the
+    gateway's app ports published on `host_ip` (None: Docker is silent)."""
+    def run(cmd, **kw):
+        if cmd[0] == "ip":
+            return ((f"2: eth0    inet {addr} brd 1.2.3.4 scope global eth0\\  valid_lft forever\n"
+                     if addr else "")
+                    + "3: br-12ab    inet 172.27.0.1/16 scope global br-12ab\\  valid_lft forever\n")
+        if "PortBindings" in cmd[3]:
+            return "" if host_ip is None else json.dumps(
+                {"80/tcp": [{"HostIp": "", "HostPort": "80"}],
+                 **{f"{p}/tcp": [{"HostIp": host_ip, "HostPort": str(p)}] for p in range(8100, 8200)}})
+        return ""
+    return run
+
+
+def ports(addr, host_ip, **kw):
+    """(state, dot, English line, German line, fleet value, fleet kinds)"""
+    f = {"gateway": {}, "app_ports": hc.app_ports_facts(node(addr, host_ip), **kw)}
+    en = [x for x in hc.status_lines(f) if "8100-8199" in x[1]]
+    de = [x for x in hc.status_lines(f, de=True) if "8100-8199" in x[1]]
+    assert len(en) == len(de) == 1 and en[0][0] == de[0][0], (en, de)
+    return (f["app_ports"]["state"], de[0][0], en[0][1], de[0][1],
+            hc.fleet_host(f)["app_ports"], [a["kind"] for a in hc.fleet_attention(f)])
+
+
+CMD = "sudo oaap node add-profile gateway-only"
+for addr, host_ip, name in (("8.8.8.8/22", "", "all interfaces"), ("8.8.8.8/22", "0.0.0.0", "0.0.0.0"),
+                            ("10.0.0.4/16", "8.8.8.8", "the public address itself")):
+    r = ports(addr, host_ip)
+    ok(f"internet ({name}): a warning with address, command, interruption and the firewall's limit",
+       r[:2] == ("internet", "warn") and "aus dem Internet erreichbar" in r[3]
+       and all(CMD in x and "8.8.8.8" in x and "irewall" in x for x in r[2:4])
+       and "kurz weg" in r[3] and "away" in r[2], r)
+    ok("... and the fleet hears it: value and attention kind",
+       r[4:] == ("internet", ["app_ports_public"]), r)
+for addr in ("8.8.8.8/22", "10.10.10.96/16"):
+    r = ports(addr, "127.0.0.1", external="x.example.org")
+    ok(f"closed ({addr}): ok, always a line", r[:2] == ("closed", "ok")
+       and "von außen geschlossen" in r[3] and CMD not in r[3] and r[4:] == ("closed", []), r)
+for lan in ("10.10.10.96/16", "192.168.178.5/24", "172.16.4.4/24", "100.64.3.2/10"):
+    r = ports(lan, "")
+    ok(f"local network ({lan}): a hint, no warning, and the router named as the limit",
+       r[:2] == ("lan", "info") and "im lokalen Netz erreichbar" in r[3] and "Router" in r[3]
+       and CMD not in r[3] and r[4:] == ("lan", []), r)
+ok("a LAN node behind an edge has a name and is still local",
+   ports("10.10.10.96/16", "", external="x.example.org", edge="10.10.10.75")[0] == "lan")
+for args, kw, name in ((("10.10.10.75/16", ""), {"external": "x.example.org"}, "on the internet through a router"),
+                       (("8.8.8.8/22", None), {}, "Docker does not answer"),
+                       (("", ""), {}, "no address of its own")):
+    r = ports(*args, **kw)
+    ok(f"{name}: not determinable -- neither closed nor a warning",
+       r[:2] == ("unknown", "unknown") and "nicht feststellbar" in r[3] and "geschlossen" not in r[3]
+       and "closed" not in r[2] and r[4:] == ("unknown", []), r)
+ok("half the range open is not closed", hc.app_ports_state(["", "127.0.0.1"], "8.8.8.8", "", False)[0] == "internet")
+for old in ({"gateway": {}}, None):
+    ln = hc.app_ports_line(old, de=True)
+    ok("a measurement from before this fact: not determinable, not closed",
+       ln[0] == "unknown" and "nicht feststellbar" in ln[1], ln)
+ok("... and the fleet report leaves the key out rather than inventing one",
+   "app_ports" not in hc.fleet_host({"gateway": {}}) and hc.fleet_attention({"gateway": {}}) == [])
+ok("the warning raises the band on the start page, the hint does not",
+   hc.worst([("ok", ""), ("warn", "")]) == "warn" and hc.worst([("ok", ""), ("info", "")]) not in ("warn", "err"))
+
 print("\n-- one measurement, three readers (2.6.2, test 11)")
 tmp = tempfile.mkdtemp(prefix="oaap-care-")
 osr = os.path.join(tmp, "os-release")
@@ -245,7 +314,7 @@ back = hc.read(tmp)
 ok("written and read back identical", back == facts)
 en = hc.status_lines(back)
 de = hc.status_lines(back, de=True)
-ok("four lines each (kernel, auto-updates, advisories 2.8, gateway)", len(en) == 4 and len(de) == 4 and en[2][0] == "unknown", (en, de))
+ok("five lines each (kernel, auto-updates, advisories 2.8, gateway, app ports)", len(en) == 5 and len(de) == 5 and en[2][0] == "unknown", (en, de))
 ok("CLI: reboot line carries both kernels and the command",
    en[0][0] == "warn" and "6.12.111" in en[0][1] and "6.12.115" in en[0][1]
    and "systemctl reboot" in en[0][1], en[0])
@@ -261,14 +330,15 @@ ok("fleet block: the whitelist of 0.5, no plan, no protections", blk == {
     "measured": facts["measured"], "os": "Debian GNU/Linux 13 (trixie)",
     "kernel_running": "6.12.111+deb13-amd64",
     "kernel_installed": "6.12.115+deb13.1-amd64", "reboot_required": True,
-    "auto_updates": "error", "reboot_window": "off", "gateway_mptcp": "on"}, blk)
+    "auto_updates": "error", "reboot_window": "off", "gateway_mptcp": "on",
+    "app_ports": "closed"}, blk)
 att = hc.fleet_attention(back)
 ok("three attention kinds", [x["kind"] for x in att]
    == ["reboot_required", "auto_updates_off", "gateway_mptcp"], att)
 doc = fv.build_document(node="n", version="v", profiles=[], now_iso="t", core=[],
                         instances=[], dns_rows=None, pending_names=[],
                         extra_attention=att, host=blk)
-ok("document 0.12 carries host and the kinds", doc["schema"] == "oaap.fleet.status/0.12"
+ok("document 0.13 carries host and the kinds", doc["schema"] == "oaap.fleet.status/0.13"
    and doc["host"]["reboot_required"] is True
    and {a["kind"] for a in doc["attention"]} >= {"reboot_required", "gateway_mptcp"})
 ok("no measurement -> no host block, no kinds, one honest line",
@@ -282,7 +352,7 @@ OK_ADV = {"source": "debian-dsa", "read_at": "2026-11-06T06:00:00Z", "stale": Fa
 healthy = hc.measure(machine("6.12.115+deb13.1-amd64", DPKG_X02, APT_WINDOW, ss=""),
                      os_release=osr, marker_exists=False, stamp_mtime=1793860920, advisories=OK_ADV)
 hl = hc.status_lines(healthy)
-ok("a healthy node: four ok lines (0 advisories open), window named",
+ok("a healthy node: five ok lines (0 advisories open), window named",
    all(s == "ok" for s, _ in hl) and "04:15" in hl[1][1], hl)
 ok("healthy fleet block has no attention", hc.fleet_attention(healthy) == [])
 legacy = hc.measure(machine("6.12.115+deb13.1-amd64", DPKG_X02, APT_LEGACY, ss=""),
@@ -296,8 +366,8 @@ ok("stale after ten minutes, not before",
 out = io.StringIO()
 with redirect_stdout(out):
     hc.print_status(back)
-ok("print_status: header with the time, four indented lines",
-   out.getvalue().startswith("Host care (measured ") and out.getvalue().count("\n  ") == 4, out.getvalue())
+ok("print_status: header with the time, five indented lines",
+   out.getvalue().startswith("Host care (measured ") and out.getvalue().count("\n  ") == 5, out.getvalue())
 
 print("\n-- the settings file (2.6.3, 2.7.4, tests 12, 13 and 18)")
 conf = os.path.join(tmp, "52oaap-care")
@@ -496,8 +566,8 @@ print("\n-- the readers carry the plan and the protections (2.7.5, 0.6)")
 f = dict(node(external=""), plan=held, protections=hc._held_rows(live))
 en = hc.status_lines(f)
 de = hc.status_lines(f, de=True)
-ok("five lines: the plan line after the kernel line, warn",
-   len(en) == 5 and en[1][0] == "warn" and en[1][1].startswith("Reboot planned: 2026-11-14 04:15 CET (care)")
+ok("six lines: the plan line after the kernel line, warn",
+   len(en) == 6 and en[1][0] == "warn" and en[1][1].startswith("Reboot planned: 2026-11-14 04:15 CET (care)")
    and "held by joerg-desk until 2026-11-13" in en[1][1], en)
 ok("German: Geplanter Neustart ... Pflege ... gehalten durch",
    de[1][1].startswith("Geplanter Neustart: 2026-11-14 04:15 CET (Pflege)")

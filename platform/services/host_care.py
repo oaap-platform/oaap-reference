@@ -46,6 +46,7 @@ replace it. Two languages on purpose: `oaap status` speaks English
 like the rest of the CLI, the portal speaks German like the rest of the
 portal -- and both read the SAME file, so they cannot disagree.
 """
+import ipaddress
 import json
 import os
 import re
@@ -69,6 +70,7 @@ REBOOT_MARKER = "/var/run/reboot-required"
 # "last run 13:17" for a node on which nothing had ever been installed.
 STAMP = "/var/lib/apt/periodic/upgrade-stamp"
 GATEWAY_CONTAINER = "oaap-gateway-1"
+APP_PORTS = range(8100, 8200)   # docker-compose.yml, the per-instance listeners
 STALE_AFTER = 600           # the minute job re-measures past this
 OLD_AFTER = 86400           # a reader says so past this
 PACKAGE = "unattended-upgrades"
@@ -351,6 +353,127 @@ def gateway_facts(run=sh):
                       else "listeners are plain TCP"}
 
 
+# --- how far the app ports reach (2.6.1) -----------------------------------
+
+APP_PORTS_WORDS_DE = {"closed": "von außen geschlossen", "lan": "im lokalen Netz erreichbar",
+                      "internet": "aus dem Internet erreichbar",
+                      "unknown": "nicht feststellbar"}
+
+
+def own_ipv4(ip_lines):
+    """(public address, other address) this machine carries on interfaces of
+    its own, from `ip -o -4 addr show scope global`; '' for none. Docker's
+    bridges are not the way in. IPv4 only: the range is published on
+    0.0.0.0, not on IPv6."""
+    public = other = ""
+    for line in ip_lines.splitlines():
+        parts = line.split()
+        if len(parts) < 4 or parts[2] != "inet" \
+                or parts[1].startswith(("br-", "docker", "veth")):
+            continue
+        try:
+            ip = ipaddress.ip_address(parts[3].split("/")[0])
+        except ValueError:
+            continue
+        if ip.is_global:
+            public = public or str(ip)
+        elif not (ip.is_loopback or ip.is_link_local):
+            other = other or str(ip)
+    return public, other
+
+
+def app_ports_state(binds, public, other, forwarded):
+    """(state, why) from what was measured, never from the profile:
+
+    - `closed`   every port is bound to loopback (or none is published);
+    - `internet` bound to a public address of this machine;
+    - `lan`      bound to a private address, no public one here;
+    - `unknown`  Docker or the interfaces gave no answer -- or the node is
+      reached from the internet through a router (`forwarded`: a name of
+      its own, no edge, no public address), and which ports that router
+      forwards nobody here can see. Unknown is never `closed`."""
+    if binds is None:
+        return "unknown", "no answer from Docker"
+    reach = [b for b in binds if not b.startswith("127.")]
+    if not reach:
+        return "closed", ""
+    if any(b in ("", "0.0.0.0", "::") for b in reach):
+        addrs = [a for a in (public, other) if a]
+    else:
+        addrs = reach
+    if not addrs:
+        return "unknown", "no address found on this machine"
+    for a in addrs:
+        try:
+            if ipaddress.ip_address(a).is_global:
+                return "internet", a
+        except ValueError:
+            return "unknown", f"bound to {a}"
+    if forwarded:
+        return "unknown", "behind a router"
+    return "lan", addrs[0]
+
+
+def app_ports_facts(run=sh, external="", edge=""):
+    """How far the per-instance ports reach, read from the gateway container
+    as Docker published it. `external` is the node's registered name, `edge`
+    the edge in front of it ('' for none) -- the caller knows both."""
+    raw = run(["docker", "inspect", "-f", "{{json .HostConfig.PortBindings}}",
+               GATEWAY_CONTAINER])
+    binds = None
+    try:
+        ports = json.loads(raw)
+        if isinstance(ports, dict):
+            binds = sorted({(b or {}).get("HostIp") or "" for p in APP_PORTS
+                            for b in ports.get(f"{p}/tcp") or []})
+    except ValueError:
+        pass
+    public, other = own_ipv4(run(["ip", "-o", "-4", "addr", "show", "scope", "global"]))
+    state, why = app_ports_state(binds, public, other,
+                                 bool(external) and not edge and not public)
+    return {"state": state, "why": why}
+
+
+def app_ports_line(facts, de=False):
+    """(state, text) of the app ports, always one line. Only `internet` is a
+    warning, with the command; the node changes nothing by itself. No text
+    says more than was measured: a firewall or a router in front is out of
+    this machine's sight."""
+    p = (facts or {}).get("app_ports") or {}
+    st, why = p.get("state", "unknown"), p.get("why") or ("not measured yet" if not p else "")
+    if de:
+        why = {"no answer from Docker": "Docker gab keine Antwort",
+               "no address found on this machine": "keine Adresse an dieser Maschine gefunden",
+               "not measured yet": "noch nicht gemessen",
+               "behind a router": "der Knoten ist über einen Router im Internet; welche Ports "
+                                  "der weiterleitet, sieht er nicht"}.get(why, why)
+        head = f"App-Ports 8100-8199: {APP_PORTS_WORDS_DE.get(st, APP_PORTS_WORDS_DE['unknown'])}"
+        rest = {
+            "closed": " — nur an der Maschine selbst gebunden, Apps gehen über ihren Namen",
+            "lan": f" ({why}). Ob ein Router davor sie weiterleitet, sieht der Knoten nicht",
+            "internet": f" (gebunden auf {why}), am Namen der Apps vorbei und unverschlüsselt. "
+                        "Ob eine Firewall davor steht, sieht der Knoten nicht. Schließen: "
+                        "sudo oaap node add-profile gateway-only — dabei sind alle Apps kurz "
+                        "weg (meist unter einer Minute), danach nur noch über ihren Namen da",
+        }.get(st, f" ({why})" if why else "")
+    else:
+        if why == "behind a router":
+            why = ("the node is on the internet through a router; which ports that one "
+                   "forwards it cannot see")
+        head = "App ports 8100-8199: " + {
+            "closed": "closed from outside", "lan": "reachable on the local network",
+            "internet": "REACHABLE FROM THE INTERNET"}.get(st, "not determinable")
+        rest = {
+            "closed": " — bound on this machine only, apps are reached by name",
+            "lan": f" ({why}). Whether a router in front forwards them, the node cannot see",
+            "internet": f" (bound on {why}), beside the names of the apps and unencrypted. "
+                        "Whether a firewall is in front, the node cannot see. Close: "
+                        "sudo oaap node add-profile gateway-only — all apps are away for "
+                        "up to a minute, afterwards reached by name only",
+        }.get(st, f" ({why})" if why else "")
+    return ({"closed": "ok", "lan": "info", "internet": "warn"}.get(st, "unknown"), head + rest)
+
+
 # --- the measurement -------------------------------------------------------
 
 # --- the packages that wait (RFC-0139 stage 1) ----------------------------
@@ -586,7 +709,7 @@ def upgrade_text(res):
 
 
 def measure(run=sh, os_release="/etc/os-release", external="", advisories=None,
-            images=None, **probes):
+            images=None, edge="", **probes):
     """The facts of 2.6.1 plus, for 2.7.3, whether the node is exposed:
     `external` is the node's registered external hostname ('' when it
     has none) -- the caller knows the registry, this module does not."""
@@ -608,6 +731,7 @@ def measure(run=sh, os_release="/etc/os-release", external="", advisories=None,
         "auto_updates": {k: v for k, v in auto.items() if k != "window"},
         "reboot_window": auto["window"],
         "gateway": gateway_facts(run),
+        "app_ports": app_ports_facts(run, external, edge),
         # RFC-0139 stage 1: the packages that wait, counted
         "updates": updates_facts(run, before=probes.get("updates_before"),
                                  busy=probes.get("apt_busy"),
@@ -1709,6 +1833,7 @@ def status_lines(facts, now=None, de=False):
     else:
         out.append(("unknown", (f"Gateway: nicht messbar ({g.get('detail', '')})")
                     if de else f"Gateway: not measurable ({g.get('detail', '')})"))
+    out.append(app_ports_line(facts, de))
     a_s = age(facts, now)
     if a_s is not None and a_s > OLD_AFTER:
         days = int(a_s // 86400)
@@ -1751,6 +1876,10 @@ def fleet_host(facts):
         "reboot_window": facts.get("reboot_window", "off"),
         "gateway_mptcp": g.get("mptcp", "unknown"),
     }
+    if facts.get("app_ports"):
+        # 0.13: the state only. A node of an earlier version sends no key,
+        # and a reader takes that as unknown.
+        block["app_ports"] = facts["app_ports"].get("state", "unknown")
     if a.get("last_run"):
         block["auto_updates_last_run"] = a["last_run"]
     adv = facts.get("advisories")
@@ -1812,6 +1941,10 @@ def fleet_attention(facts):
     if g.get("mptcp") == "on":
         items.append({"kind": "gateway_mptcp",
                       "detail": ", ".join(g.get("listeners") or []) + " negotiate MPTCP"})
+    p = facts.get("app_ports") or {}
+    if p.get("state") == "internet":
+        items.append({"kind": "app_ports_public",
+                      "detail": f"8100-8199 bound on {p.get('why')}"})
     plan = facts.get("plan")
     if plan:
         items.append({"kind": "reboot_planned",

@@ -143,6 +143,8 @@ def fake(cmd, *x, **kw):
             return result(1)
         if "State.Running" in fmt:
             return result(0, str(CONTAINERS[c]["running"]).lower() + "\n")
+        if fmt == "{{json .NetworkSettings.Networks}}":
+            return result(0, __import__("json").dumps({n: {"GwPriority": -1} for n in CONTAINERS[c]["nets"]}))
         if "NetworkSettings.Networks" in fmt:
             return result(0, " ".join(sorted(CONTAINERS[c]["nets"])) + " ")
         return result(0, "")

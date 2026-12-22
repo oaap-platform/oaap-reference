@@ -68,6 +68,8 @@ def node_groups(doc, via=""):
             "rebootPlanState": plan.get("state") or "",
             "advisoriesOpen": adv.get("open"), "advisoriesOldest": adv.get("oldest") or None,
             "advisoriesStale": adv.get("stale"), "imagesOpen": img.get("open"),
+            # missing from a node before 0.1.539: left out, a reader says unknown
+            "appPorts": host.get("app_ports"),
             "protectionsCount": prot.get("count", 0), "protectionsUntil": prot.get("until") or "",
         }
     return out

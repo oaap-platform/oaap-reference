@@ -378,7 +378,7 @@ STYLE = """
   .helpbtn{margin-left:auto;width:1.6rem;height:1.6rem;min-height:0;padding:0;border-radius:50%;
        border:1px solid #9ca3af;background:#fff;color:#374151;font-weight:600;font-size:.9rem;cursor:pointer}
   .helpbtn[aria-expanded="true"]{background:var(--oaap-blue-600);color:#fff;border-color:var(--oaap-blue-600)}
-  p.help,div.help{background:#f8fafc;border-left:3px solid #93c5fd;padding:.5rem .75rem;margin:.2rem 0 .8rem} .dot.unknown{background:#9ca3af}
+  p.help,div.help{background:#f8fafc;border-left:3px solid #93c5fd;padding:.5rem .75rem;margin:.2rem 0 .8rem} .dot.unknown{background:#9ca3af} .dot.info{background:#60a5fa}
   a.btn{display:inline-block;padding:.6rem 1.3rem;border-radius:.4rem;
        background:var(--oaap-blue-600);color:var(--oaap-accent-text);
        text-decoration:none;min-height:44px}
@@ -9754,6 +9754,11 @@ def care_rows(facts):
         "label": {"off": "reines TCP", "on": "MPTCP"}.get(g.get("mptcp"), "unbekannt"),
         "detail": g.get("detail", ""),
     }]
+    pst, ptext = host_care.app_ports_line(facts, de=True)
+    words = host_care.APP_PORTS_WORDS_DE
+    rows.append({"name": "App-Ports 8100-8199", "state": pst,
+                 "label": words.get((facts.get("app_ports") or {}).get("state"), words["unknown"]),
+                 "detail": ptext})
     return rows
 
 

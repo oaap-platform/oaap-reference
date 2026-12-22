@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 
 import instance_view
 
-SCHEMA = "oaap.fleet.status/0.12"     # 0.12: `app` rows name an app's assets (RFC-0087 §8.2)
+SCHEMA = "oaap.fleet.status/0.13"     # 0.13: host.app_ports, how far the app ports reach
 
 # The document's state vocabulary. The health page grew two spellings
 # ("err" from probes, "error" from the worker); consumers get one.

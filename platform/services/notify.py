@@ -48,6 +48,10 @@ CATALOGUE = {
     "advisory.host": {"category": "security", "scope": "node", "matter": True,
                       "title": "Sicherheitsupdates für den Server offen",
                       "subject": "[{knoten}] Sicherheitsupdates offen"},
+    # oaap.core.updates 2.6.1: measured by host care, once when it begins
+    "host.app_ports": {"category": "security", "scope": "node", "matter": True,
+                       "title": "App-Ports aus dem Internet erreichbar",
+                       "subject": "[{knoten}] App-Ports 8100-8199 aus dem Internet erreichbar"},
     # RFC-0139 D1/D2: a reminder, not an alarm -- daily while packages wait,
     # the node's administrators only. `live_kurz` (V2, Vorprüfung 15.12.):
     # the count is a reading that only ever matters as it is NOW -- the

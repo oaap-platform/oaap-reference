@@ -21,7 +21,7 @@ groups; `owner.*` are registered for people and never written by it.
 
 ORIGIN = "platform:fleet"
 PACKAGE = "oaap-fleet"
-VERSION = "0.3.0"     # 0.2.0: half-edges (RFC-0087); 0.3.0: an app's assets (§8.2)
+VERSION = "0.4.0"     # 0.2.0: half-edges (RFC-0087); 0.3.0: an app's assets (§8.2); 0.4.0: appPorts
 
 NODE, BROKER, INSTANCE = "FleetNode", "FleetBroker", "FleetInstance"
 # RFC-0087: the links between and behind nodes
@@ -73,6 +73,7 @@ _ATTRS = [
     ("imagesOpen", "int", _own("HostCare/0/1/Images/Open"), "Abbilder mit Meldungen"),
     ("protectionsCount", "int", _own("HostCare/0/1/Protections/Count"), "Schutzfristen"),
     ("protectionsUntil", "date", _own("HostCare/0/1/Protections/Until"), "Geschützt bis"),
+    ("appPorts", "text", _own("HostCare/0/1/AppPorts"), "App-Ports"),
     # oaap.services
     ("coreServices", "text", _own("CoreServices/0/1/States"), "Kerndienste"),
     ("coreWorst", "text", _own("CoreServices/0/1/Worst"), "Schlechtester Zustand"),
@@ -153,7 +154,7 @@ GROUPS = [
      ["measured", "kernelRunning", "kernelInstalled", "rebootRequired", "autoUpdates",
       "autoUpdatesLastRun", "rebootWindow", "rebootPlanAt", "rebootPlanUrgency",
       "rebootPlanState", "advisoriesOpen", "advisoriesOldest", "advisoriesStale",
-      "imagesOpen", "protectionsCount", "protectionsUntil"], [], "Pflege"),
+      "imagesOpen", "protectionsCount", "protectionsUntil", "appPorts"], [], "Pflege"),
     ("oaap.services", NODE, _own("CoreServices/0/1"), ["coreServices", "coreWorst"], [],
      "Kerndienste"),
     ("oaap.attention", NODE, _own("Attention/0/1"),

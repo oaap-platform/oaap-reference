@@ -129,6 +129,9 @@ ok("Kerndienste: Liste und schlechtester Zustand",
    g["oaap.services"])
 ok("Pflege aus dem host-Block", g["oaap.hostcare"]["advisoriesOpen"] == 3
    and g["oaap.hostcare"]["rebootRequired"] is False, g["oaap.hostcare"])
+ok("App-Ports: was der Knoten sagt; ein älterer sagt nichts, und das bleibt leer",
+   ft.node_groups({"host": {"os": "x", "app_ports": "lan"}})["oaap.hostcare"]["appPorts"] == "lan"
+   and "fleetAppPorts" not in fm.attrs(g["oaap.hostcare"]))
 ok("Namen: zwei, einer nicht in Ordnung", g["oaap.dns"]["namesNotOk"] == 1
    and "x.joomp.de warn" in g["oaap.dns"]["namesProblems"], g["oaap.dns"])
 ok("ohne host-Block keine Pflege-Gruppe (nichts erfunden)",

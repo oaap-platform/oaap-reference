@@ -295,7 +295,7 @@ ok("ohne assets: keine app-Zeile (wie 0.11)",
 print("=== das Dokument ===")
 doc = fleet_view.build_document("n", "0.1.281", [], "t", [], [], [], [],
                                 links=links, tenants=block)
-ok("Schema 0.12, links und tenants drin", doc["schema"] == "oaap.fleet.status/0.12"
+ok("Schema 0.13, links und tenants drin", doc["schema"] == "oaap.fleet.status/0.13"
    and doc["links"] == links and doc["tenants"] == block)
 doc9 = fleet_view.build_document("n", "0.1.281", [], "t", [], [], [], [])
 ok("ohne Halbkanten (Aufbau gescheitert): keine Felder statt halber",
