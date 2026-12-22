@@ -7221,7 +7221,7 @@ def _read_file(path):
 # node already in the field, or every extension to the format becomes a
 # flag day for the whole fleet.
 MANIFEST_MAJOR = 0
-MANIFEST_MINOR = 34     # 0.34 adds mcp_catalog.roles (the app opens its catalog to the gateway's principal, RFC-0073 §16 D15a, runtime 2.32.8); 0.33 adds front (the app may be its tenant's front, RFC-0115 §18); 0.32 adds apis[].when (an API only where the instance configuration matches, V5 15.12.); 0.31 adds services.<s>.calls (calls without a person through a destination app:<instance>, RFC-0146 §15, runtime 2.52); 0.30 adds 'apis' (an app's own API as an offering, RFC-0147 §11, runtime 2.51); 0.29 adds routes[].may_be_public (RFC-0146 §14, runtime 2.50); 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
+MANIFEST_MINOR = 35     # 0.35 adds backup.covered (the app learns until when its data is in an archive, RFC-0076 §5, data.backup 2.10); 0.34 adds mcp_catalog.roles (the app opens its catalog to the gateway's principal, RFC-0073 §16 D15a, runtime 2.32.8); 0.33 adds front (the app may be its tenant's front, RFC-0115 §18); 0.32 adds apis[].when (an API only where the instance configuration matches, V5 15.12.); 0.31 adds services.<s>.calls (calls without a person through a destination app:<instance>, RFC-0146 §15, runtime 2.52); 0.30 adds 'apis' (an app's own API as an offering, RFC-0147 §11, runtime 2.51); 0.29 adds routes[].may_be_public (RFC-0146 §14, runtime 2.50); 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
                         # 0.3 adds data_model/contributes/consumes
                         # (RFC-0031 Schritt 2, oaap.data.model 0.1);
                         # 0.4 adds launchpad.group/embeddable
@@ -19655,6 +19655,12 @@ def validate_manifest(m):
         # Manifest 0.34 (RFC-0073 D15a): roles that may read the catalog.
         if "mcp_catalog" in m:
             err = mcp_catalog_error(m)
+            if err:
+                errs.append(err)
+        # Manifest 0.35 (RFC-0076 §5): the storage that gets the signal
+        # "your data is in an archive until ...".
+        if "backup" in m:
+            err = backup_covered_error(m)
             if err:
                 errs.append(err)
         # Manifest 0.13 (RFC-0075 D6): the app serves a sandbox page for the
@@ -38147,6 +38153,9 @@ def _install_from_dir(pkg, args, source):
         # Manifest 0.34 (RFC-0073 D15a): roles that may read the catalog at
         # the discovery door. Re-read on every install, like `mcp`.
         "mcp_catalog": mcp_catalog_roles(m),
+        # Manifest 0.35 (RFC-0076 §5): the storage that gets the signal of
+        # `publish_covered` ('' when none). Re-read on every install.
+        "backup_covered": backup_covered_storage(m),
         # Manifest 0.17 (RFC-0094): the help products this app brings, and
         # whether it is a help that reads those of its tenant. Re-read on
         # every install, like `mcp`: both describe the app.
@@ -52270,6 +52279,67 @@ def cmd_process_deploys(_args):
 
 # --------------------------------------------- backup & restore (oaap.data.backup)
 
+COVERED_FILE = ".oaap-backup.json"
+
+
+def backup_covered_storage(m):
+    """The storage named by `backup.covered` (manifest 0.35), '' when none."""
+    d = m.get("backup")
+    return str(d.get("covered") or "") if isinstance(d, dict) else ""
+
+
+def backup_covered_error(m):
+    """'' when `backup:` is valid, else the sentence for the operator."""
+    d = m.get("backup")
+    if not isinstance(d, dict) or set(d) != {"covered"}:
+        return "backup: an object with 'covered' only"
+    names = [s.get("name") for s in m.get("storage") or [] if isinstance(s, dict)]
+    if not isinstance(d["covered"], str) or d["covered"] not in names:
+        return "backup.covered: the name of one of the app's storages"
+    return ""
+
+
+def publish_covered(instances, started, archive):
+    """Tell the apps that asked (manifest `backup.covered`) until when their
+    data is in an archive (RFC-0076 §5, oaap.data.backup 2.10).
+
+    `started` is the time BEFORE the first app was stopped: what an app had
+    durable by then is in the archive. A file in the app's own storage, so
+    the next archive carries it and a restored instance finds the time of an
+    OLDER archive, never of a later one. Not called for a failed run: the old
+    time stays, and nothing that waits for it happens.
+
+    Only an archive in the node's backup directory counts. One written
+    elsewhere (a stick, a folder for a move) may be gone the next minute.
+    Returns the names told."""
+    base = os.path.realpath(_backup_base())
+    if os.path.commonpath([base, os.path.realpath(archive)]) != base:
+        return []
+    told = []
+    for name, inst in sorted(instances.items()):
+        storage = inst.get("backup_covered") or ""
+        d = os.path.join(instance_dir(name, inst), "storage", storage)
+        if not storage or not os.path.isdir(d):
+            continue
+        # The app may write into this directory: a fresh name opened with
+        # O_EXCL and a rename follow no link it could have placed.
+        tmp = os.path.join(d, f"{COVERED_FILE}.{secrets.token_hex(8)}")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                os.chmod(tmp, 0o644)
+                json.dump({"schema": "0.1", "covered_until": started}, f)
+            os.replace(tmp, os.path.join(d, COVERED_FILE))
+            told.append(name)
+        except OSError as e:
+            print(f"NOTE: could not tell '{name}' about this backup ({e}).")
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return told
+
+
 def _backup_missing_instances(archive, reg):
     """Which instances of `reg` have no data in `archive`.
 
@@ -53124,6 +53194,7 @@ def _tenant_archive(tid, label, out_dir, out_file):
     import socket
     import time
 
+    started = _iso_now()
     reg = load_registry()
     mine = tenant_instances(reg, tid)
     t0 = time.monotonic()
@@ -53304,6 +53375,7 @@ def _tenant_archive(tid, label, out_dir, out_file):
                 + ", ".join(missing) + ". Nothing was written.")
         os.replace(tmp_out, out_path)
         written = True
+        publish_covered(mine, started, out_path)
     except (subprocess.CalledProcessError, OSError) as e:
         die(f"tenant backup failed: {backup_failure_reason(e)}")
     finally:
@@ -53726,6 +53798,7 @@ def _node_archive(out_dir, out_file, out_path):
     import datetime
     import socket
     import time
+    started = _iso_now()
     env = {}
     try:
         with open(os.path.join(APP_DIR, ".env"), encoding="utf-8") as f:
@@ -54040,6 +54113,9 @@ def _node_archive(out_dir, out_file, out_path):
                   "report this with the platform version.")
         os.replace(tmp_out, out_path)
         written = True
+        publish_covered({k: i for k, i in reg["instances"].items()
+                         if resolve_tenant(i.get("tenant")) not in _ex
+                         and k not in _test_out}, started, out_path)
     except (subprocess.CalledProcessError, OSError, DeployTimeout) as e:
         # Recorded before the process ends, so the page shows a failure
         # rather than a run that started last night and never finished.
