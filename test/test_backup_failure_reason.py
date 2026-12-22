@@ -13,8 +13,9 @@ Geprüft:
 2. Zeilen über übersprungene Sockets (deutsch und englisch) verdrängen
    keine echte Fehlerzeile; die ersten echten Zeilen stehen vorn.
 3. Nur Socket-Zeilen: das wird ausgesprochen, statt als Ursache zu gelten.
-4. Beide Archiv-Wege rufen tar mit --warning=no-file-ignored auf und
-   benutzen diese eine Funktion für ihre Meldung.
+4. Alle drei Archiv-Wege (Knoten, Mandant, seit 0.1.446 Gast-Stack) rufen tar
+   mit --warning=no-file-ignored auf; Knoten und Mandant benutzen diese eine
+   Funktion für ihre Meldung.
 
 Aufruf: python3 test/test_backup_failure_reason.py
 """
@@ -62,8 +63,8 @@ ok("andere Fehler: ihr Text", "No space left" in r, r)
 
 src = open(os.path.join(HERE, "..", "platform", "appctl.py"), encoding="utf-8").read()
 creates = re.findall(r'\["tar", "--numeric-owner"[^\]]*?"-cpf"', src, re.S)
-ok("beide Archiv-Wege: tar mit --warning=no-file-ignored",
-   len(creates) == 2 and all("--warning=no-file-ignored" in c for c in creates), creates)
+ok("alle Archiv-Wege: tar mit --warning=no-file-ignored",
+   len(creates) == 3 and all("--warning=no-file-ignored" in c for c in creates), creates)
 ok("beide Meldungen über backup_failure_reason",
    'die(f"tenant backup failed: {backup_failure_reason(e)}")' in src
    and "reason = backup_failure_reason(e)" in src)
