@@ -2856,7 +2856,7 @@ def mail_test(to, mail=None):
     import smtplib
     import ssl
     from email.message import EmailMessage
-    from email.utils import formataddr, make_msgid
+    from email.utils import formataddr, formatdate, make_msgid
     mail = mail or node_mailbox()[0]
     if not mail:
         return False, ["this node has no mailbox: `oaap mail set` first"]
@@ -2868,6 +2868,7 @@ def mail_test(to, mail=None):
     node = node_mail_name()
     msg["Subject"] = f"OAAP: Testmail vom Knoten {node}"
     msg["Message-ID"] = make_msgid(domain=mail["from"].split("@", 1)[1])
+    msg["Date"] = formatdate(localtime=True)    # RFC 5322 3.6: required; not every server adds it
     msg.set_content(f"Diese Mail hat der Knoten {node} mit `oaap mail test` "
                     "verschickt (RFC-0072).\n\nThis is a test mail.\n")
     lines = []
@@ -3273,7 +3274,7 @@ def notify_smtp(mail, sender_name, rcpts, subject, body, html=None, headers=None
     import smtplib
     import ssl
     from email.message import EmailMessage
-    from email.utils import formataddr, make_msgid
+    from email.utils import formataddr, formatdate, make_msgid
     msg = EmailMessage()
     msg["From"] = formataddr((sender_name or "OAAP", mail["from"]))
     if rcpts["to"]:
@@ -3284,6 +3285,7 @@ def notify_smtp(mail, sender_name, rcpts, subject, body, html=None, headers=None
         msg["Reply-To"] = mail["reply_to"]
     msg["Subject"] = subject
     msg["Message-ID"] = make_msgid(domain=mail["from"].split("@", 1)[1])
+    msg["Date"] = formatdate(localtime=True)    # RFC 5322 3.6: required; not every server adds it
     msg["Auto-Submitted"] = "auto-generated"
     for k, v in (headers or {}).items():
         msg[k] = v              # RFC-0085 A4 (§18.8): only critical mails
