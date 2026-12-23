@@ -302,6 +302,10 @@ def reads_only(name):
     return is_remote(name) or is_client(name)
 
 
+CLIENT_DOOR = ("an integration client writes through its own door /twin/v1 and reads there too "
+               "-- this route is for an app instance's own key (oaap.data.twin §2.17)")
+
+
 def require_caller():
     """(instance_name, tenant, origin) or None -- writes the 401/403
     onto Flask's request-local error path via abort-by-return.
@@ -319,6 +323,11 @@ def require_caller():
         return None, ("at this node's external name /twin/v1 is an integration client's "
                       "door only (RFC-0127 D15)"), 403
     if is_client(user):
+        # oaap.data.twin 0.34 §2.17: a client reads and writes only through
+        # /twin/v1. The app routes know no share (RFC-0145) -- a partner's
+        # key read other customers' objects there, even after the end.
+        if not request.path.startswith("/twin/v1/"):
+            return None, CLIENT_DOOR, 403
         resolved = resolve_client(user[len(CLIENT_PREFIX):])
         if resolved is None:
             return None, f"'{user}' is not an integration client of this node", 403
@@ -663,6 +672,7 @@ def _v1_types(conn, tenant_id, name):
             "JOIN oaap_model.activations a ON a.type_key = d.key "
             "WHERE a.tenant_id = %s ORDER BY d.key", (tenant_id,))
         rows = cur.fetchall()
+    share = _share_of(name)
     out = []
     for r in rows:
         if r["key"] not in bound:
@@ -680,6 +690,8 @@ def _v1_types(conn, tenant_id, name):
         for k in ("groups", "attributes", "relations"):
             if d.get(k):
                 t[k] = d[k]
+        if share is not None and t.get("groups"):
+            t["groups"] = [g for g in t["groups"] if tsh.group_out(share, g)]
         out.append(t)
     return out
 
@@ -1128,9 +1140,12 @@ def v1_object_status(conn, tenant_id, name, readable, oid):
         return jsonify({"error": str(e)}), 409
     if decl is None:
         return jsonify({"error": f"type '{type_key}' declares no status"}), 404
+    history = [tst.entry(r) for r in tst.history(conn, i, snap.at)]
+    if snap.share is not None:
+        history = [tsh.status_out(e) for e in history]
     return jsonify({"id": tr.urn(i), "at": snap.stamp(), "declaration": decl,
                     "status": tst.current(conn, i, decl, snap.at),
-                    "history": [tst.entry(r) for r in tst.history(conn, i, snap.at)]})
+                    "history": history})
 
 
 def _window():
@@ -1161,6 +1176,8 @@ def v1_periods(conn, tenant_id, name, readable, oid):
     frm, to = _window()
     rows = tr.list_periods(conn, snap.members([i]), snap.moment, at is not None,
                            group, attr, frm, to)
+    if snap.share is not None:
+        rows = tsh.periods_out(snap.share, snap.personal_out(), rows)
     return jsonify({"v": 1, "at": snap.stamp(), "object": tr.urn(i), "periods": rows})
 
 

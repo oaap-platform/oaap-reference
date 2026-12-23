@@ -221,6 +221,36 @@ def personal_out(share, reg_attributes):
     return {k for k, d in reg_attributes.items() if d.get("personal")} - set(share["personal"])
 
 
+def group_out(share, group_key):
+    """True when this group leaves with the share (`groups` None: every one)."""
+    return share["groups"] is None or group_key in share["groups"]
+
+
+def periods_out(share, personal, rows):
+    """The period rows (twin_read.list_periods) a partner may read: only the
+    share's groups, no personal attribute it does not name (`personal`: those
+    that stay home), and never who recorded a value."""
+    return [{k: v for k, v in r.items() if k != "recorded_by"} for r in rows
+            if group_out(share, r["group"]) and r["attribute"] not in personal]
+
+
+def status_out(entry):
+    """A status change as a partner reads it: from, to, when and the origin
+    -- never the person who made it nor the reason written at home."""
+    return {k: v for k, v in entry.items() if k not in ("recorded_by", "reason")}
+
+
+def change_out(share, change):
+    """An entry of the change feed as a partner reads it, or None: a write to
+    a group the share does not carry is no news to it; an entry about the
+    object itself stays, without that group's name."""
+    if not change["group"] or group_out(share, change["group"]):
+        return change
+    if change["kind"] in ("group.written", "period.written"):
+        return None
+    return dict(change, group=None)
+
+
 def status(conn, principal):
     """{size, checked_at, checked_upto} of a share, or None before its first read."""
     with conn.cursor() as cur:

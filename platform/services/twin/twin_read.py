@@ -379,8 +379,10 @@ class Snapshot:
         return self._personal_out
 
     def edges(self):
-        """[(source, key, target, group)] among the visible objects."""
+        """[(source, key, target, group)] among the visible objects -- for a
+        share only those of its groups, as `groups` answers them."""
         if self._edges is None:
+            only = self.share["groups"] if self.share is not None else None
             mem = self.members(self.objects)
             seen = set()
             out = []
@@ -389,6 +391,8 @@ class Snapshot:
                 s = mem.get(str(r["object_id"]))
                 t = self.canonical(str(r["target_id"]))
                 if s is None or t not in self.objects or s == t:
+                    continue
+                if only is not None and r["group_key"] not in only:
                     continue
                 e = (s, r["rel_key"], t, r["group_key"])
                 if e not in seen:
@@ -809,7 +813,8 @@ def graphml(snap, nodes, edges, reg):
 def changes(conn, types, since, limit, share=None):
     """(changes, next, more) -- events of objects of these types after the
     event id `since`, in order. `since` = 'now' starts at the latest event.
-    With a share (RFC-0145): only events of objects in its scope now, and
+    With a share (RFC-0145): only events of objects in its scope now and of
+    its groups (twin_share.change_out), and
     its own `share.left` / `share.entered` / `object.erased` at their
     position; those carry the position as `id` and their own `seq`."""
     with conn.cursor() as cur:
@@ -855,6 +860,10 @@ def changes(conn, types, since, limit, share=None):
              "group": r["group_key"] or None, "origin": r["origin"]}
         if oid != str(r["object_id"]):
             c["merged_from"] = urn(str(r["object_id"]))
+        if share is not None:
+            c = tsh.change_out(share, c)
+            if c is None:
+                continue
         out.append(c)
     st_ids = [c["id"] for c in out if c["kind"] == "status.changed"]
     if st_ids:

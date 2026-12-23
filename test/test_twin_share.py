@@ -334,6 +334,91 @@ ok("§14 stockPartOf ohne ^ ab dem Kunden klettert nach oben -- P ist ein Accoun
    "der Bestand darunter nicht", st == 200 and ids_of(b["nodes"]) == {IDS["C"], IDS["P"]},
    (st, b if st != 200 else ids_of(b["nodes"])))
 
+# ------------------------------------------------ 0.1.542: every read, not only the object
+# Values of periodic attributes, a status with a person and a reason, a relation and
+# events of a group the share does not carry -- on objects INSIDE the share.
+FIVE = datetime.timedelta(days=5)
+for grp, key, val in (("stock.loc", "art", "Lager-Art"), ("stock.loc", "contact", "Frau Geheim"),
+                      ("stock.price", "price", 777.77)):
+    q("INSERT INTO twin_sh.periods (object_id, group_key, attr_key, value, valid_from, valid_to, "
+      "recorded_at, recorded_by) VALUES (%s, %s, %s, %s, %s, %s, %s, 'anna.intern')",
+      IDS["A"], grp, key, json.dumps(val), NOW - FIVE, NOW + FIVE, T0)
+
+
+def attrs_of(b):
+    return sorted((r["group"], r["attribute"]) for r in b["periods"])
+
+
+st, b = get(f"/twin/v1/objects/{IDS['A']}/periods", who="client:alles")
+ok("Probe periods: ein Client ohne Freigabe sieht alle drei, mit recorded_by",
+   st == 200 and len(b["periods"]) == 3 and b["periods"][0]["recorded_by"] == "anna.intern", (st, b))
+st, b = get(f"/twin/v1/objects/{IDS['A']}/periods")
+ok("periods: nur die freigegebene Gruppe, kein personenbezogenes Feld, kein recorded_by",
+   st == 200 and attrs_of(b) == [("stock.loc", "art")] and "anna.intern" not in json.dumps(b), (st, b))
+st, b = get(f"/twin/v1/objects/{IDS['A']}/periods", attribute="stock.price.price")
+ok("periods?attribute=<fremde Gruppe>: leer", st == 200 and b["periods"] == [], (st, b))
+st, b = get(f"/twin/v1/objects/{IDS['A']}/periods", at=(NOW - datetime.timedelta(hours=1)).isoformat())
+ok("periods mit at: dieselbe Regel", st == 200 and attrs_of(b) == [("stock.loc", "art")], (st, b))
+st, b = get(f"/twin/v1/objects/{IDS['A']}/periods", who="client:persoenlich")
+ok("periods: das mit Grund genannte Feld geht mit",
+   st == 200 and attrs_of(b) == [("stock.loc", "art"), ("stock.loc", "contact")], (st, b))
+
+q("DELETE FROM twin_sh.periods WHERE object_id = %s", IDS["A"])   # later checks read the plain values
+
+ok("Status für Partner: ohne Person und Grund, Herkunft bleibt",
+   tsh.status_out({"from": "a", "to": "b", "at": "t", "by": "tenant", "recorded_by": "anna", "reason": "x"})
+   == {"from": "a", "to": "b", "at": "t", "by": "tenant"})
+q("UPDATE oaap_model.type_definitions SET definition = %s WHERE key = 'Site'", json.dumps(
+    {"key": "Site", "title": "Site", "groups": ["stock.loc", "stock.price"], "status": {
+        "values": ["open", "closed"], "initial": "open",
+        "transitions": [{"from": "open", "to": "closed", "by": ["owner"]}]}}))
+q("INSERT INTO twin_sh.statuses (object_id, from_status, to_status, reason, origin, recorded_by) "
+  "VALUES (%s, 'open', 'closed', 'Kunde zahlt nicht', 'tenant', 'anna.intern')", IDS["A1"])
+st, b = get(f"/twin/v1/objects/{IDS['A1']}/status", who="client:alles")
+ok("Probe status: ein Client ohne Freigabe sieht Person und Grund", st == 200
+   and b["history"][0]["recorded_by"] == "anna.intern" and b["history"][0]["reason"], (st, b))
+st, b = get(f"/twin/v1/objects/{IDS['A1']}/status")
+ok("status: der Partner sieht die Änderung, nicht Person und Grund",
+   st == 200 and b["history"][0]["to"] == "closed"
+   and not {"recorded_by", "reason"} & set(b["history"][0]), (st, b))
+st, b = get("/twin/v1/types")
+ok("types: nur die freigegebenen Gruppen", st == 200 and
+   [t["groups"] for t in b["types"] if t["key"] == "Site"] == [["stock.loc"]], (st, b))
+
+q("INSERT INTO twin_sh.relations (object_id, group_key, rel_key, target_id, recorded_at, recorded_by) "
+  "VALUES (%s, 'stock.price', 'pricedLike', %s, %s, 'bestand')", IDS["A1r1"], IDS["A1r2"], T0)
+for path, params in (("/twin/v1/export", {}), (f"/twin/v1/objects/{IDS['A1r1']}/graph", {"depth": 2})):
+    st, b = get(path, who="client:alles", **params)
+    ok(f"Probe {path.split('/')[-1]}: ohne Freigabe ist pricedLike da",
+       st == 200 and any(e["key"] == "pricedLike" for e in b["edges"]), (st, b))
+    st, b = get(path, **params)
+    ok(f"{path.split('/')[-1]}: keine Beziehung aus einer fremden Gruppe, hasPart bleibt",
+       st == 200 and {e["key"] for e in b["edges"]} == {"hasPart"}, (st, b))
+st, b = get("/twin/v1/paths", **{"from": IDS["A1r1"], "to": IDS["A1r2"], "relations": "pricedLike"})
+ok("paths über eine Beziehung aus einer fremden Gruppe: keiner", st == 200 and b["paths"] == [], (st, b))
+
+ev("group.written", "A", ago=50, group="stock.price")
+ev("period.written", "A", ago=49, group="stock.price")
+ev("object.renamed", "A", ago=48, group="stock.price")
+st, b = get("/twin/v1/changes", who="client:alles", since="0", limit="1000")
+ok("Probe changes: ohne Freigabe drei Einträge zu stock.price",
+   len([c for c in b["changes"] if c["group"] == "stock.price"]) == 3, b)
+st, b = get("/twin/v1/changes", since="0", limit="1000")
+ok("changes: fremde Gruppen kommen nicht vor, das Objekt-Ereignis bleibt ohne Gruppe",
+   {c["group"] for c in b["changes"]} == {G, None}
+   and [c["kind"] for c in b["changes"] if c["group"] is None] == ["object.renamed"], b)
+
+# the app routes know no share: no client reads there, a share's end changes nothing
+for who in ("client:muster", "client:vorbei", "client:alles"):
+    for path, params in (("/twin/objects", {"type": "Account"}), (f"/twin/objects/{IDS['B']}", {}),
+                         (f"/twin/objects/{IDS['A']}/periods", {}), ("/twin/types", {}),
+                         ("/twin/series", {"object": IDS["A1"]}), ("/twin/series/1/range", {}),
+                         ("/twin/series/1/latest", {})):
+        st, b = get(path, who=who, **params)
+        ok(f"{who} auf {path[:14]}…{path[-8:]}: 403 mit Verweis auf /twin/v1",
+           st == 403 and "/twin/v1" in str(b), (st, b))
+        no_bait(f"{who} {path[-8:]}", b)
+
 # ------------------------------------------------------------- the feed
 st, b = get("/twin/v1/changes", since="0", limit="1000")
 ok("changes ab 0: nur Objekte des Teilbaums", st == 200 and b["changes"] and
