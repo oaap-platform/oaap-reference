@@ -136,6 +136,48 @@ ok("und die Ausnahmen haben wirklich kein Ziel", not any(
    "reverse_proxy" in segment(fn) for fn in ast.walk(tree)
    if isinstance(fn, ast.FunctionDef) and fn.name in ALLOWED))
 
+print("=== der Anmelde-Cookie endet am Gateway (0.1.540) ===")
+
+
+def keeps(text):
+    """Ziele, die den Anmelde-Cookie noch bekämen."""
+    return [t for t, b in blocks(m.upstream_once(text))
+            if "header_up -Cookie" not in b and not all(x in b for x in m.SESSION_STRIP)]
+
+
+ok("eine App bekommt ihn nicht", keeps(":80 {\n\treverse_proxy app:8000\n}\n") == [])
+ok("mit Matcher davor auch nicht", keeps(":80 {\n\treverse_proxy /x app:8000\n}\n") == [])
+ok("ein Block, der alle Kekse nimmt, bleibt, wie er ist", m.upstream_once(
+    ":80 {\n\treverse_proxy app:1 {\n\t\theader_up -Cookie\n\t}\n}\n").count("Cookie") == 1)
+for who in ("identity:8000", "portal:8000", "connect:8000"):
+    ok(f"{who} behält ihn", keeps(f":80 {{\n\treverse_proxy {who}\n}}\n") == [who])
+ok("ein Name, der nur so anfängt, ist nicht die Plattform",
+   keeps(":80 {\n\treverse_proxy portal:8000 app:1\n}\n") == [] and
+   keeps(":80 {\n\treverse_proxy portal:80001\n}\n") == [])
+os.makedirs(os.path.dirname(m.EDGE_FILE), exist_ok=True)
+with open(m.EDGE_FILE, "w", encoding="utf-8") as f:
+    f.write('{"routes": [{"host": "innen.example", "target": "10.0.0.9"}]}')
+os.makedirs(m.CADDY_APPS_DIR, exist_ok=True)
+m.write_edge_caddy()
+edge_text = m._read_file(os.path.join(m.CADDY_APPS_DIR, "edge.caddy"))
+ok("ein Edge reicht die Anmeldung des anderen Knotens durch",
+   "oaap_session" not in edge_text and "reverse_proxy 10.0.0.9:80" in edge_text, edge_text)
+os.remove(os.path.join(m.CADDY_APPS_DIR, "edge.caddy"))
+
+
+def after(cookie):
+    """Was die zwei Ersetzungen aus einer Kopfzeile machen (Go: ReplaceAll)."""
+    for rule in m.SESSION_STRIP:
+        cookie = re.sub(rule.split("`")[1], "", cookie)
+    return cookie
+
+
+for have, want in (("oaap_session=S", ""), ("oaap_session=S; a=1", "a=1"), ("a=1; oaap_session=S", "a=1"),
+                   ("a=1; oaap_session=S; b=2", "a=1; b=2"), ("a=1; b=2", "a=1; b=2"),
+                   ("oaap_session=S; oaap_session=T; a=1", "a=1"),
+                   ("xoaap_session=1; oaap_session_x=2", "xoaap_session=1; oaap_session_x=2")):
+    ok(f"{have!r} -> {want!r}", after(have) == want, after(have))
+
 print("=== das Neuladen ergänzt, was andere schrieben ===")
 os.makedirs(m.CADDY_APPS_DIR, exist_ok=True)
 hand = os.path.join(m.CADDY_APPS_DIR, "von-hand.caddy")

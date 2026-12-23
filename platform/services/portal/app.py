@@ -6787,6 +6787,42 @@ def _refuse_unknown_place():
                     message="Diesen Ort gibt es auf diesem Knoten nicht.")
 
 
+READING_METHODS = ("GET", "HEAD", "OPTIONS")
+
+
+@app.before_request
+def _refuse_foreign_write():
+    """A page of another site changes nothing here (0.1.540).
+
+    Asked at the door for EVERY writing request, so a route somebody adds
+    later has it without knowing. Every app of the node lives under the
+    portal's own domain: for the browser that is the "same site", its
+    SameSite cookie goes along, and only Origin tells the two apart.
+
+    A script sends neither Origin nor Sec-Fetch-Site and passes, as do the
+    server-to-server doors. Three calls may name another origin:
+      - with a bearer key: a page cannot attach one to a form, and to a
+        fetch only after a CORS preflight nobody here answers;
+      - the phone app of a paired node (its token, from its own origin);
+      - the waking page: served at the APP's address, and proven by the
+        gateway's key, which the route itself checks.
+    """
+    if request.method in READING_METHODS or _same_origin():
+        return None
+    if request.headers.get("Authorization", "")[:7].lower() == "bearer ":
+        return None
+    if request.endpoint == "instance_wake":
+        return None
+    if request.path.startswith("/m/api/") and _mobile_home():
+        return None
+    text = "Zugriff verweigert: fremde Herkunft."
+    if request.path.startswith("/m/api/"):
+        return _mobile_json({"ok": False, "error": text}, 403)
+    if request.is_json:
+        return {"ok": False, "error": text}, 403
+    return text, 403
+
+
 @app.get("/")
 def dashboard():
     roles = caller_roles()

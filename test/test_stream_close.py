@@ -56,6 +56,8 @@ def proxy_blocks(text):
                 # jedem Block (test_upstream_once.py), hier zaehlt der Rest
                 if nxt.strip() in ("}", "transport http {"):
                     break
+                if nxt.strip() in m.SESSION_STRIP:      # ebenso, seit 0.1.540
+                    continue
                 body.append(nxt.strip())
         out.append((mm.group(1), body))
     return out
