@@ -9385,7 +9385,8 @@ def cmd_migrate_guard(_args):
 
 def cmd_migrate_hardening(_args):
     """0.1.400 (RFC-0140 stage 1): compression and the refused methods into
-    instance sites written before them; 0.1.401 (stage 2) the base headers.
+    instance sites written before them; 0.1.401 (stage 2) the base headers;
+    0.1.544 the ETag mark taken back out of If-Match.
     Idempotent; silent when every site already has them. A switched-off
     piece is never switched back on."""
     reg = load_registry()
@@ -9395,13 +9396,15 @@ def cmd_migrate_hardening(_args):
         if f is None:
             continue
         want = hardening_of(inst)
-        if ("@oaap_method" not in f or (want["compress"] and ENCODE_LINE + "\n" not in f)
+        if ("@oaap_method" not in f or f.count(ENCODE_LINE + "\n") != f.count(IF_MATCH_LINE + "\n")
+                or (want["compress"] and ENCODE_LINE + "\n" not in f)
                 or (want["headers"] and HEADER_MARK + "\n" not in f)):
             behind.append(name)
     generated = []
     for fn in ("external.caddy", "instance-addresses.caddy"):
         text = _read_file(os.path.join(CADDY_APPS_DIR, fn)) or ""
-        if "\thandle " in text and ("@oaap_method" not in text or HEADER_MARK not in text):
+        if "\thandle " in text and ("@oaap_method" not in text or HEADER_MARK not in text
+                                    or text.count(ENCODE_LINE + "\n") != text.count(IF_MATCH_LINE + "\n")):
             generated.append(fn)
     if not behind and not generated:
         return
@@ -9412,7 +9415,7 @@ def cmd_migrate_hardening(_args):
     refresh_generated_sites()
     reload_gateway()
     print(f"  {len(behind)} instance site(s)" + (", " + ", ".join(generated) if generated else "")
-          + " rewritten: compressed (encode zstd gzip), base headers (HSTS on https, "
+          + " rewritten: compressed (encode zstd gzip; the ETag mark comes off If-Match), base headers (HSTS on https, "
             "nosniff, Referrer-Policy) where the app sets none, TRACE/TRACK/CONNECT get 405.")
 
 
@@ -34381,6 +34384,11 @@ def noindex_site_lines(scope):
 METHOD_RESERVED = "/.oaap-method-refused"
 REFUSED_METHODS = ("TRACE", "TRACK", "CONNECT")
 ENCODE_LINE = "\tencode zstd gzip"
+# gateway 0.2.37: `encode` marks the ETag of an answer it compressed
+# ("111" -> "111-zstd"). Caddy takes the mark back out of If-None-Match,
+# not out of If-Match -- so a client that wrote back exactly what it got
+# was told "stale" by every app that compares (measured 2026-12-23).
+IF_MATCH_LINE = '\trequest_header If-Match "-(gzip|zstd)\\"" "\\""'
 # Stage 2 (gateway 0.2.29): base headers, each only where the app set none
 # (Caddy's `?`, which also defers to the moment the answer goes out).
 HSTS_VALUE = "max-age=31536000"
@@ -34446,7 +34454,8 @@ def harden_site_lines(scope):
     so the refusal runs ahead of every handle block, /platform/* and
     /auth/* included. No list of ALLOWED methods: WebDAV apps need
     PROPFIND and friends."""
-    lines = [] if (scope and scope in nocompress_keys()) else [ENCODE_LINE]
+    # Where nothing is compressed here, a mark is not ours: left alone.
+    lines = [] if (scope and scope in nocompress_keys()) else [ENCODE_LINE, IF_MATCH_LINE]
     if not (scope and scope in noheaders_keys()):
         lines += header_site_lines()
     return lines + [

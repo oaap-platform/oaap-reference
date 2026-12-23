@@ -17,7 +17,9 @@ Aufruf: python3 test/test_base_hardening.py
 """
 import importlib
 import io
+import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -79,6 +81,13 @@ lines = w.splitlines()
 n_sites = sum(1 for ln in lines if ln.startswith("\t@oaap_method "))
 ok("encode zstd gzip genau einmal je Site-Block",
    n_sites >= 1 and lines.count(m.ENCODE_LINE) == n_sites, w[:600])
+ok("je encode einmal: der Zusatz am ETag kommt aus If-Match wieder heraus",
+   lines.count(m.IF_MATCH_LINE) == n_sites
+   and m.IF_MATCH_LINE == '\trequest_header If-Match "-(gzip|zstd)\\"" "\\""', m.IF_MATCH_LINE)
+_find, _into = [json.loads(x) for x in re.findall(r'"(?:[^"\\]|\\.)*"', m.IF_MATCH_LINE)]
+ok("nur unsere Packarten, nur am Ende, auch in einer Liste",
+   [re.sub(_find, _into, v) for v in ('"1-zstd"', '"1-gzip", "2-zstd"', '"1"', "*", '"a-gzip-b"', '"1-br"')]
+   == ['"1"', '"1", "2"', '"1"', "*", '"a-gzip-b"', '"1-br"'])
 ok("Methodensperre: TRACE TRACK CONNECT -> 405",
    "\t@oaap_method method TRACE TRACK CONNECT" in lines
    and f"\trewrite @oaap_method {m.METHOD_RESERVED}" in lines
@@ -131,6 +140,7 @@ ok("Antwort sagt, dass die eigene Kodierung der App bleibt", "untouched" in msg,
 s_off = site("shop")
 ok("aus: kein encode, Methodensperre bleibt",
    m.ENCODE_LINE not in s_off and "@oaap_method" in s_off, s_off[:500])
+ok("aus: If-Match bleibt, wie es kam", m.IF_MATCH_LINE not in s_off)
 ok("die andere Instanz bleibt komprimiert", m.ENCODE_LINE in site("web"))
 ok("zweimal aus: nichts ändert sich",
    m.hardening_set("shop", m.load_registry()["instances"]["shop"], False).startswith("already"))
@@ -208,6 +218,14 @@ buf = io.StringIO()
 with redirect_stdout(buf):
     m.cmd_migrate_hardening(None)
 ok("Seite aus Stufe 1 lernt die Header", m.HEADER_MARK in open(p, encoding="utf-8").read()
+   and "1 instance site" in buf.getvalue(), buf.getvalue())
+# eine Seite bis 0.1.543: komprimiert, If-Match ohne Rücknahme
+with open(p, "w", encoding="utf-8") as f:
+    f.write(site("web").replace(m.IF_MATCH_LINE + "\n", ""))
+buf = io.StringIO()
+with redirect_stdout(buf):
+    m.cmd_migrate_hardening(None)
+ok("Seite bis 0.1.543 lernt die Rücknahme", m.IF_MATCH_LINE in open(p, encoding="utf-8").read()
    and "1 instance site" in buf.getvalue(), buf.getvalue())
 m.hardening_set("shop", m.load_registry()["instances"]["shop"], False)
 buf = io.StringIO()
