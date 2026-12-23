@@ -845,6 +845,15 @@ def render_items(items, values, sid):
                                             for a, t in v.items()) if r is not None}
             else:
                 row[k] = v
+        if row.get("kind") == "assistant" and isinstance(row.get("views"), str):
+            # RFC-0158 D11: a tick answers whether the chat shows the app's views. The gateway
+            # wants a real true; not ticked is the same as not named, so that an assistant
+            # made before the question existed still matches.
+            word = row.pop("views").strip().lower()
+            if word in TRUE_WORDS:
+                row["views"] = True
+            elif word not in FALSE_WORDS:
+                raise ValueError(f"step '{sid}': 'views' is not yes or no")
         out.append(row)
     return out
 

@@ -14484,6 +14484,27 @@ def recipe_assistant_map(doc):
     return out
 
 
+def recipe_tick_map(doc):
+    """{"writes": {param: tool}, "views": param} for the portal, whose view of a recipe names of
+    the steps only id and type: without it the wizard showed neither the box "Darf schreiben"
+    (RFC-0119 D13) nor the question for the app's views (RFC-0158 D11)."""
+    writes, views = {}, ""
+    for st in doc.get("steps") or []:
+        for it in (st.get("items") or []) if isinstance(st, dict) else []:
+            if not isinstance(it, dict):
+                continue
+            if it.get("kind") == "view" and isinstance(it.get("writes"), dict):
+                for tool, v in it["writes"].items():
+                    m = _PLACEHOLDER_RE.match(str(v))
+                    if m:
+                        writes[m.group(1)] = tool
+            elif it.get("kind") == "assistant":
+                m = _PLACEHOLDER_RE.match(str(it.get("views") or ""))
+                if m:
+                    views = m.group(1)
+    return {"writes": writes, "views": views}
+
+
 def _app_template_rows(tenants, dflt):
     """RFC-0119: one row per template an app of a tenant brought, seen only
     at that tenant (`tenant`), with the app it came from (`app`). An id the
@@ -14519,7 +14540,8 @@ def _app_template_rows(tenants, dflt):
                            "install": False}
                        for n, sp in (doc.get("needs") or {}).items()},
                 params=doc.get("params") or {}, offers="assistant", card=doc.get("card"),
-                free=not blocked, assistant_map=recipe_assistant_map(doc), shipped=False,
+                free=not blocked, assistant_map=recipe_assistant_map(doc), tick_map=recipe_tick_map(doc),
+                shipped=False,
                 steps=[{"id": x["id"], "type": x["type"]} for x in doc["steps"]],
                 released_for=[], releases={})
             out.append(row)
@@ -14557,6 +14579,7 @@ def tenant_recipe_view_write():
                     # RFC-0117 stage 2: which param fills which field of the
                     # assistant -- the portal pre-fills a template from a file
                     assistant_map=recipe_assistant_map(doc) if doc.get("offers") else {},
+                    tick_map=recipe_tick_map(doc),
                     shipped=tenant_recipe_path(rid).startswith(SHIPPED_RECIPE_DIR),
                     steps=[{"id": x["id"], "type": x["type"]} for x in doc["steps"]],
                     released_for=sorted(

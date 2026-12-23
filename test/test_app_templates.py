@@ -210,6 +210,50 @@ vals = {"darf_melden": "true", "darf_kommentieren": "false", "source_key": "rzt-
 row = tb.render_items([items(TPL)[2]], vals, "werkzeuge")[0]
 ok("eingesetzt: create_case true, comment_case false -- so geht es an die Einrichtungstür",
    row["writes"] == {"create_case": "true", "comment_case": "false"}, row)
+print("=== RFC-0158 D11: Ansichten der App im Chat, eine Frage, nie vorab gesetzt ===")
+PV = copy.deepcopy(TPL)
+PV["params"]["karten"] = {"kind": "bool", "label": "Karten zeigen"}
+items(PV)[4]["views"] = "{karten}"
+ok("die Frage nach den Ansichten: gültiges Rezept und App-Vorlage",
+   tr.recipe_problems(PV) == [] and at.template_problems(PV, "vorgaenge") == [],
+   (tr.recipe_problems(PV), at.template_problems(PV, "vorgaenge")))
+
+
+def baitv(change, word, label):
+    d = copy.deepcopy(PV)
+    change(d)
+    p = at.template_problems(d, "vorgaenge")
+    ok(f"KÖDER {label}: abgelehnt", any(word in x for x in p), p)
+
+
+baitv(lambda d: items(d)[4].update(views=True), "not ticked beforehand", "Ansichten fest eingeschaltet")
+baitv(lambda d: items(d)[4].update(views="true"), "not ticked beforehand", "Ansichten fest eingeschaltet (Text)")
+baitv(lambda d: d["params"]["karten"].update(default=True), "not ticked beforehand", "Häkchen vorab gesetzt")
+baitv(lambda d: d["params"]["karten"].update(shape=True), "not ticked beforehand", "Häkchen unter Anpassen versteckt")
+baitv(lambda d: d["params"]["karten"].update(kind="word"), "not ticked beforehand", "kein Häkchen")
+baitv(lambda d: items(d)[2]["writes"].update(create_case="{karten}"), "a parameter of its own",
+      "ein Häkchen für Karten und zum Schreiben")
+baitv(lambda d: items(d)[4].update(support_queue="hilfe"), "no queue", "Bereich einer anderen App")
+_n, asked, shaped = rv.wizard_parts(PV)
+vf = [f for f in asked if f.get("app_views")]
+ok("der Assistent fragt genau einmal, ohne Haken, nicht im Kasten „Darf schreiben“",
+   [f["name"] for f in vf] == ["karten"] and not vf[0]["checked"] and not vf[0].get("write_tool")
+   and "karten" not in {f["name"] for f in shaped}, (asked, shaped))
+ok("ohne diese Frage gibt es keinen Kasten", not any(f.get("app_views") for f in rv.wizard_parts(TPL)[1]))
+ok("ein leeres Formular heißt nein", rv.start_params(PV, {})["karten"] == "false"
+   and rv.start_params(PV, {"karten": "1"})["karten"] == "true")
+
+
+def drawn(v):
+    names = {n: "x" for n in PV["params"]} | {"karten": v, "chat_key": "c", "tools_key": "g", "source_key": "s"}
+    return tb.render_items([items(PV)[4]], names, "werkzeuge")[0]
+
+
+ok("angehakt: ein echtes true, wie das MCP-Gateway es verlangt", drawn("true").get("views") is True, drawn("true"))
+ok("nicht angehakt: das Feld fehlt, ein früher angelegter Assistent passt weiter", "views" not in drawn("false"), drawn("false"))
+lit = tb.render_items([{"kind": "assistant", "id": "a", "views": True}, {"kind": "profile", "id": "p", "views": ["hilfe"]}], {}, "s")
+ok("feste Angaben der Plattform-Vorlagen und die Sichten eines Profils bleiben", lit[0]["views"] is True and lit[1]["views"] == ["hilfe"], lit)
+
 INSTS = [("t-k-gw", "werkzeuge", "mcp-gateway"), ("t-k-src", "vorgaenge", "vorgaenge"),
          ("t-k-chat", "chat", "chat"), ("t-k-ai", "ki", "ai-gateway")]
 NEED_DOC = {"needs": {gw_need: {"app": "mcp-gateway", "min_version": "0.42.0"}}}
@@ -301,6 +345,18 @@ print("=== die Sicht fürs Portal ===")
 a.tenant_recipe_view_write()
 view = json.load(open(a.RECIPE_VIEW, encoding="utf-8"))
 row = next((r for r in view["recipes"] if r["id"] == "vorgaenge-ueberblick"), None)
+_n, asked_v, _s = rv.wizard_parts(row)
+ok("die Häkchen „Darf schreiben“ stehen auch in dem, was das Portal wirklich bekommt (bis 0.1.551 fehlten sie)",
+   {f["name"]: f.get("write_tool") for f in asked_v if f["kind"] == "bool"}
+   == {"darf_melden": "create_case", "darf_kommentieren": "comment_case"} and "items" not in json.dumps(row["steps"]), asked_v)
+cut = dict(PV, steps=[{"id": s["id"], "type": s["type"]} for s in PV["steps"]], tick_map=a.recipe_tick_map(PV))
+ok("die Frage nach den Ansichten auch, und Knoten und Portal lesen die Vorlage gleich",
+   [f["name"] for f in rv.wizard_parts(cut)[1] if f.get("app_views")] == ["karten"] and rv.tick_map(PV) == a.recipe_tick_map(PV),
+   a.recipe_tick_map(PV))
+zw = next(r for r in view["recipes"] if r["id"] == "zwilling")
+ok("die mitgelieferte Zwilling-Vorlage: drei schreibende Werkzeuge, drei Häkchen",
+   sorted(f["write_tool"] for f in rv.wizard_parts(zw)[1] if f.get("write_tool"))
+   == ["twin_add_period", "twin_set_group", "twin_set_status"], zw.get("tick_map"))
 ok("eine Zeile mit Mandant, App und frei",
    row and row["tenant"] == "kunde" and row["app"]["name"] == "Vorgänge"
    and row["free"] is True and row["offers"] == "assistant" and not row["problem"], row)

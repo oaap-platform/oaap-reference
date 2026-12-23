@@ -197,7 +197,8 @@ def fields(recipe, preview=None, prefill=None, instances=None):
                 cap = _prose_max(spec) if spec.get("kind") == "prose" else VALUE_MAX
                 used[n] = v.replace(chr(13) + chr(10), chr(10)).strip()[:cap]
     out = []
-    writes = _write_params(recipe)
+    ticks = recipe.get("tick_map") or tick_map(recipe)
+    writes, views = ticks.get("writes") or {}, ticks.get("views") or ""
     states = need_state(recipe, instances) if instances is not None else {}
     for n, spec in (recipe.get("needs") or {}).items():
         st = states.get(n) or {}
@@ -239,8 +240,20 @@ def fields(recipe, preview=None, prefill=None, instances=None):
         if kind == "bool" and n in writes:
             f["write_tool"] = writes[n]
             f["asked"] = True
+        # RFC-0158 D11: Ansichten der App im Chat -- ein eigener Kasten, nie vorab gesetzt
+        if kind == "bool" and n == views:
+            f["app_views"] = True
+            f["asked"] = True
         out.append(f)
     return out
+
+
+def tick_map(recipe):
+    """{"writes": {param: tool}, "views": param}: wozu ein Haekchen der Vorlage gehoert.
+
+    Der Knoten schreibt das in die Sicht fuer das Portal, denn die nennt von den
+    Schritten nur Kennung und Art (0.1.552; bis dahin blieb „Darf schreiben“ unsichtbar)."""
+    return {"writes": _write_params(recipe), "views": _views_param(recipe)}
 
 
 def _write_params(recipe):
@@ -254,6 +267,17 @@ def _write_params(recipe):
                     if m:
                         out[m.group(1)] = tool
     return out
+
+
+def _views_param(recipe):
+    """Der Parameter, der die Ansichten der App im Chat einschaltet, oder '' (RFC-0158 D11)."""
+    for st in (recipe or {}).get("steps") or []:
+        for it in (st.get("items") or []) if isinstance(st, dict) else []:
+            if isinstance(it, dict) and it.get("kind") == "assistant":
+                m = re.fullmatch(r"\{([a-z][a-z0-9_]*)\}", str(it.get("views") or ""))
+                if m:
+                    return m.group(1)
+    return ""
 
 
 def _prose_max(spec):

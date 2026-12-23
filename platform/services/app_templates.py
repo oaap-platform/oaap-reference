@@ -226,9 +226,22 @@ def template_problems(doc, app_id):
             if it.get("kind") == "assistant":
                 if it.get("view") not in views:
                     out.append(f"step '{_sid}': the assistant uses the template's own view")
-                if it.get("views") or it.get("support_queue"):
+                if it.get("support_queue"):
                     out.append(f"step '{_sid}': the assistant of an app's template has one "
-                               "view and nothing else (views, support_queue)")
+                               "view and no queue of another app (support_queue)")
+                if "views" in it:
+                    # RFC-0158 D11: small pages of the app inside the chat -- a yes/no a
+                    # human answers, never ticked beforehand, never hidden or shared
+                    p = _placeholder(it.get("views"))
+                    spec = params.get(p) if p else None
+                    if not (isinstance(spec, dict) and spec.get("kind") == "bool"
+                            and str(spec.get("default", "false")).lower() == "false"
+                            and spec.get("shape") is not True):
+                        out.append(f"step '{_sid}': views is a parameter of kind bool that is "
+                                   "not ticked beforehand -- the tenant admin decides whether "
+                                   "the chat shows the app's views (RFC-0158 D11)")
+                    elif json.dumps(doc.get("steps"), ensure_ascii=False).count("{" + p + "}") > 1:
+                        out.append(f"step '{_sid}': views has a parameter of its own")
                 # RFC-0119 3a: the chat offers a view's prompts as /name only to an
                 # assistant with commands: true -- allowed exactly when its view has them
                 if "commands" in it and not (it.get("commands") is True

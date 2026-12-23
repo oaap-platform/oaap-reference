@@ -20085,7 +20085,18 @@ Mandanten <strong>{{ label }}</strong>.</p>
       {% elif f.install %}fehlt sie, wird sie installiert{% else %}muss es im Mandanten geben{% endif %}</td></tr>
   {% endfor %}
 </table>
-{% for f in asked if not f.write_tool %}{{ widget(f) }}{% endfor %}
+{% for f in asked if not f.write_tool and not f.app_views %}{{ widget(f) }}{% endfor %}
+{% for f in asked if f.app_views %}
+<div class="card">
+<h3>Ansichten der App im Chat</h3>
+<p><label><input type="checkbox" id="f-{{ f.name }}" name="{{ f.name }}" value="1" {% if f.checked %}checked{% endif %}>
+<strong>{{ f.label }}</strong></label></p>
+<p class="muted">Die App darf dann im Gespräch eigene kleine Seiten zeigen, zum Beispiel Karten mit Bild und Knöpfen.
+Sie laufen abgeschottet, ohne Zugriff auf Deine Anmeldung und ohne Netz; bevor ein Knopf eine Webadresse öffnet, fragt der Chat.
+Ohne Haken antwortet der Assistent nur mit Text. Ändern lässt es sich später im Chat am Assistenten
+(„Ansichten der Werkzeuge zeigen“).</p>
+</div>
+{% endfor %}
 {% set wtools = asked|selectattr('write_tool')|list %}
 {% if wtools %}
 <div class="card warn">
