@@ -7215,6 +7215,7 @@ def people_act(uid, action):
         u = _people_mine(users, src, uid)
         if not u:
             return {"error": "not a person this app invited"}, 404
+        sub = u["idp"]["subject"]
         try:
             if action == "resend":
                 st_now = people_kc.status_of(realm.read(sub, src),

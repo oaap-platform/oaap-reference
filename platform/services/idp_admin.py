@@ -893,9 +893,26 @@ def _keycloak_space_body(space, title=""):
         "loginWithEmailAllowed": True,
         "duplicateEmailsAllowed": False,
         "sslRequired": "external",
+        **KEYCLOAK_LOGIN_GUARD,
         **KEYCLOAK_LANGUAGE,
     }
 
+
+# CS 1304: Keycloak makes a realm WITHOUT a lock after failed logins, and the
+# gateway's brake (RFC-0010) counts per sender, not per account: 200 wrong
+# passwords in 15 seconds, and the right one still worked. Never permanent --
+# otherwise a stranger locks a club out by typing. Set when OAAP makes a
+# realm, never written again: a later choice in the console stays. The app
+# `keycloak` 0.3.0 carries the same values for every realm it serves,
+# `master` included, which this credential may not write.
+KEYCLOAK_LOGIN_GUARD = {"bruteForceProtected": True,
+                        "permanentLockout": False,
+                        "failureFactor": 10,
+                        "waitIncrementSeconds": 60,
+                        "maxFailureWaitSeconds": 900,
+                        "maxDeltaTimeSeconds": 43200,
+                        "quickLoginCheckMilliSeconds": 1000,
+                        "minimumQuickLoginWaitSeconds": 60}
 
 # RFC-0072 D5: the login page and the mails a realm sends are German, with
 # English offered. A node default, set when OAAP makes a realm and again when

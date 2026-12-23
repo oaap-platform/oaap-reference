@@ -342,6 +342,9 @@ BODY = a.space_body("keycloak", "hbvp", "Handball Verein Probe")
 ok("der neue Realm ist an", BODY.get("enabled") is True)
 ok("Selbstregistrierung ist AUS -- das ist Schritt 6, nicht dieser",
    BODY.get("registrationAllowed") is False, BODY)
+ok("... and with the lock after failed logins on, never for good (CS 1304)",
+   BODY.get("bruteForceProtected") is True and BODY.get("permanentLockout") is False
+   and 0 < BODY.get("failureFactor", 0) <= 10, BODY)
 CBODY = a.client_body("keycloak", "oaap-node", URIS)
 ok("der Client ist vertraulich", CBODY.get("publicClient") is False)
 ok("... und das ist die Voraussetzung des ganzen Weges",
