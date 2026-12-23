@@ -61,6 +61,7 @@ reg["instances"] = {
     "delta": {"app_id": "delta", "version": "0.1.0", "channel": "production", "tenant": other,
               "source": {"kind": "git", "url": "u"}},
 }
+START = json.dumps(reg)          # section 8 asks the first state again
 m.save_registry(reg)
 m.resolve_tenant = lambda t: t
 LISTS = [({"id": "oaap.platform", "trust": "platform"}, 0,
@@ -252,6 +253,32 @@ code, out = m._run_verb(["bulk", "start", "update", "--as", "anna"])[:2]
 newest = m.bulk_load(spawned[0]) if spawned else {}
 ok("7 --as an active server_admin: started in her name",
    code == 0 and spawned and newest.get("by") == "anna", (code, out, newest))
+
+# 8. narrowed to apps or one tenant (0.1.546)
+def plan(only, role="server_admin", t=None):
+    return [s["name"] for s in m.bulk_plan("update", role, t, lists=LISTS, only=only)[0]]
+
+
+m.save_registry(json.loads(START))
+ok("8 only one app: its instances and nothing else",
+   plan(m.bulk_only(["beta"])) == ["beta"], plan(m.bulk_only(["beta"])))
+ok("8 the way over the test instance holds in a narrowed run too",
+   plan(m.bulk_only(["alpha"])) == ["alpha-test"], plan(m.bulk_only(["alpha"])))
+ok("8 only one tenant", plan({"apps": [], "tenant": other}) == ["delta"])
+ok("8 narrowing never widens what a tenant_admin may see",
+   plan({"apps": ["beta", "delta"], "tenant": ""}, "tenant_admin", other) == ["delta"]
+   and plan({"apps": [], "tenant": tid}, "tenant_admin", other) == [])
+ok("8 nothing named = nothing narrowed", m.bulk_only([], "") is None)
+for a, t in ((["tippfehler"], ""), ([], "gibtsnicht")):
+    try:
+        m.bulk_only(a, t)
+        ok(f"8 unknown {a or t}: refused", False)
+    except m.BulkRefused as e:
+        ok(f"8 unknown {a or t}: refused, not 'nothing to do'", True)
+code, out = m._run_verb(["bulk", "start", "update", "--as", "anna", "--app", "tippfehler"])[:2]
+ok("8 the CLI refuses an unknown app", code != 0 and "tippfehler" in str(out), (code, out))
+code, out = m._run_verb(["bulk", "stop", "x", "--app", "beta"])[:2]
+ok("8 --app with stop: refused", code != 0 and "plan and start" in str(out), (code, out))
 
 print()
 print("ALL PASS (0 failing)" if not fails else f"FAIL ({fails} failing)")

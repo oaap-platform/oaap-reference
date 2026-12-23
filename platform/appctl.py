@@ -49435,12 +49435,35 @@ class BulkRefused(Exception):
     pass
 
 
-def _bulk_visible(reg, act_role, act_tenant):
+def bulk_only(apps=(), tenant=""):
+    """A narrower run (0.1.546): only these apps, only this tenant. Names
+    that do not exist here are refused -- a typo must not read as "nothing
+    to do". Returns None when nothing was narrowed."""
+    apps, tenant = [str(a) for a in (apps or [])], str(tenant or "").strip()
+    if not apps and not tenant:
+        return None
+    have = {i.get("app_id") for i in load_registry()["instances"].values()}
+    missing = sorted(set(apps) - have)
+    if missing:
+        raise BulkRefused(f"no instance of '{', '.join(missing)}' on this node")
+    tid = ""
+    if tenant:
+        tid, _t = tenant_by_label(tenant.lower())
+        if not tid:
+            raise BulkRefused(f"no tenant with the label '{tenant}'")
+    return {"apps": sorted(set(apps)), "tenant": tid}
+
+
+def _bulk_visible(reg, act_role, act_tenant, only=None):
     out = {}
     for k, i in reg["instances"].items():
         if is_rehearsal(i) or not i.get("app_id"):
             continue
         if act_role != "server_admin" and resolve_tenant(i.get("tenant")) != act_tenant:
+            continue
+        # `only` narrows what the role may see, it never widens it.
+        if only and ((only["apps"] and i["app_id"] not in only["apps"])
+                     or (only["tenant"] and resolve_tenant(i.get("tenant")) != only["tenant"])):
             continue
         out[k] = i
     return out
@@ -49485,13 +49508,13 @@ def _bulk_listed(app_id, prefer, lists):
     return str(hits[0][1].get("version") or ""), hits[0][0]["id"]
 
 
-def bulk_plan(kind, act_role, act_tenant, lists=None, facts=None):
+def bulk_plan(kind, act_role, act_tenant, lists=None, facts=None, only=None):
     """The steps a bulk run of `kind` would take, test instances first.
     Returns (steps, notes): notes are sentences about what is left out."""
     if kind not in BULK_KINDS:
         raise BulkRefused(f"unknown kind '{kind}'")
     reg = load_registry()
-    vis = _bulk_visible(reg, act_role, act_tenant)
+    vis = _bulk_visible(reg, act_role, act_tenant, only)
     steps, notes = [], []
     if kind == "update":
         lists = _bulk_store_lists() if lists is None else lists
@@ -49621,7 +49644,7 @@ def _bulk_spawn(jid):
 BULK_SPAWN = _bulk_spawn
 
 
-def bulk_job(req, act_role, act_tenant, actor):
+def bulk_job(req, act_role, act_tenant, actor, only=None):
     """The worker's 'bulk' action -> (ok, sentence, detail)."""
     op, kind = str(req.get("op") or ""), str(req.get("kind") or "")
     if act_role not in ("server_admin", "tenant_admin"):
@@ -49635,7 +49658,7 @@ def bulk_job(req, act_role, act_tenant, actor):
             if cur:
                 return False, (f"a bulk run is already going ({cur['id']}) -- one at "
                                "a time"), {"job": cur["id"]}
-            steps, notes = bulk_plan(kind, act_role, act_tenant)
+            steps, notes = bulk_plan(kind, act_role, act_tenant, only=only)
             if not steps:
                 return False, "nothing to do", {"notes": notes}
             jid = datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + kind
@@ -49780,8 +49803,19 @@ def cmd_bulk(args):
     """`oaap app bulk plan <kind> | start <kind> | run <id> | stop <id> | list`."""
     # root: checked in main() like every writing command
     verb, rest = args.verb, args.rest
+    only = None
+    if getattr(args, "bulk_app", None) or getattr(args, "bulk_tenant", ""):
+        if verb not in ("plan", "start"):
+            die("--app and --tenant belong to plan and start")
+        try:
+            only = bulk_only(args.bulk_app, args.bulk_tenant)
+        except BulkRefused as e:
+            die(str(e))
     if verb == "plan" and rest:
-        steps, notes = bulk_plan(rest[0], "server_admin", None)
+        try:
+            steps, notes = bulk_plan(rest[0], "server_admin", None, only=only)
+        except BulkRefused as e:
+            die(str(e))
         for st in steps:
             print(f"  {st['name'] + (' [' + st['tenant'] + ']' if st['tenant'] else ''):<32} "
                   f"{st['channel']:<10} {st['from']} -> {st['to']}")
@@ -49803,7 +49837,8 @@ def cmd_bulk(args):
                   if x.get("username") == who), None)
         if not u or u.get("active") is False or "server_admin" not in (u.get("roles") or []):
             die(f"'{who}' is not an active server_admin of this node's portal")
-        ok, msg, _d = bulk_job({"op": "start", "kind": rest[0]}, "server_admin", None, who)
+        ok, msg, _d = bulk_job({"op": "start", "kind": rest[0]}, "server_admin", None, who,
+                              only=only)
         print(msg) if ok else die(msg)
     elif verb == "run" and rest:
         bulk_run(rest[0])
@@ -49818,7 +49853,8 @@ def cmd_bulk(args):
                 print(f"{j['id']}  {j['state']:<8} {done}/{len(j['steps'])}  {j.get('by', '')}"
                       + (f"  -- {j['reason']}" if j.get("reason") else ""))
     else:
-        die("usage: oaap app bulk plan|start <update|promote|rebuild> | run|stop <id> | list")
+        die("usage: oaap app bulk plan|start <update|promote|rebuild> [--app ID] [--tenant LABEL]"
+            " | run|stop <id> | list")
 
 
 def cmd_process_deploys(_args):
@@ -56128,6 +56164,11 @@ def build_parser():
                      help="for start: the portal user (an active server_admin) in "
                           "whose name every step runs -- the node takes a step only "
                           "from a signed-in person, never from 'root'")
+    pbk.add_argument("--app", dest="bulk_app", action="append", default=[], metavar="ID",
+                     help="for plan and start: only instances of this app (its id; "
+                          "may be given more than once)")
+    pbk.add_argument("--tenant", dest="bulk_tenant", default="", metavar="LABEL",
+                     help="for plan and start: only instances of this tenant")
     pbk.set_defaults(fn=cmd_bulk)
     psb = sub.add_parser("standby",
                          help="put an instance to sleep: containers stopped, "
@@ -57405,6 +57446,9 @@ WRAPPER_OWN = {
     "setup-token": ("sudo oaap setup-token", True,
                     "URL and one-time token to create the first admin, "
                     "until setup is done"),
+    "menu": ("sudo oaap menu [number ...]", True,
+             "text menu for the common tasks: state, updates, apps, backup; "
+             "numbers jump straight to a place, 0 = back, q = quit"),
     "update": ("sudo oaap update [--check]", True,
                "update the platform from Git (--check: only say whether "
                "there is a newer version)"),
