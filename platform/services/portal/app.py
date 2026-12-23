@@ -21353,7 +21353,7 @@ MESSAGES_BODY = """
     <p><label>Antwort an (optional) <input name="reply_to" type="email" value="{{ box.reply_to if box else '' }}"></label></p>
     <p><label>Login <input name="user" value="{{ box.user if box else '' }}" autocomplete="off"></label>
       <label>Passwort <input name="password" type="password" autocomplete="new-password"
-        placeholder="{{ 'gesetzt — leer lassen = unverändert' if box and box.secret else '' }}"></label></p>
+        placeholder="{{ 'gesetzt — leer lassen = unverändert, bei anderem Server neu eingeben' if box and box.secret else '' }}"></label></p>
     <p class="muted">Speichern meldet sich zuerst probeweise am Server an. Nur was dort
       funktioniert, wird gespeichert und {% if f.is_node %}in die Realms eingetragen, die das
       Postfach des Knotens benutzen{% else %}in euren Realm eingetragen{% endif %}. Das Passwort

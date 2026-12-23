@@ -2460,7 +2460,7 @@ def mail_set(target, sender, sender_name="", user="", secret="", reply_to="",
     `tid` None is the node's mailbox (server_admin, RFC-0072 D6); any other
     tenant's is its own (stage 2, D10: the public-address check applies).
     `keep_secret` keeps a stored password when none is typed (the portal's
-    "leave empty = unchanged"). `check_login` logs in first (D11) and stores
+    "leave empty = unchanged"), but only for the same mail server. `check_login` logs in first (D11) and stores
     nothing when that fails."""
     tid = tid or default_tenant_id()
     is_node = tid == default_tenant_id()
@@ -2486,6 +2486,12 @@ def mail_set(target, sender, sender_name="", user="", secret="", reply_to="",
         if not secret and keep_secret:
             old_rec = (load_destinations().get(tid) or {}).get(MAIL_DEST) or {}
             if (old_rec.get("auth") or {}).get("user") == user:
+                # the login check sends it: a stored password goes only to the
+                # server it was typed for (0.1.550)
+                was = (old_rec.get("target") or {}).get("direct") or ""
+                if parse_mail_target(was)[1].lower() != host.lower():
+                    raise DestinationRefused("the mail server is another one: type the password "
+                                             "again (the stored one belongs to the old server)")
                 secret = (load_dest_secrets().get(tid) or {}).get(MAIL_DEST, "")
         bad = mail_secret_refusal(secret)
         if bad:

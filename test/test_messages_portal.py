@@ -78,6 +78,15 @@ a.mail_set("smtps://1.1.1.1:465", "post@verein.example", "TV Verein",
            user="info@verein.example", secret="", tid=tv, check_login=True, keep_secret=True)
 ok("leer gelassenes Passwort bleibt (gleicher Login)",
    a.mailbox_of(tv)[0]["password"] == "richtig" and a.mailbox_of(tv)[0]["from"] == "post@verein.example")
+LOGINS.clear()
+try:
+    a.mail_set("smtps://9.9.9.9:465", "post@verein.example", user="info@verein.example",
+               secret="", tid=tv, check_login=True, keep_secret=True)
+    refused = ""
+except a.DestinationRefused as exc:
+    refused = str(exc)
+ok("anderer Mailserver ohne Passwort: abgelehnt, das alte geht nicht einmal zur Probe dorthin (0.1.550)",
+   "another one" in refused and not LOGINS and a.mailbox_of(tv)[0]["host"] == "1.1.1.1", (refused, LOGINS))
 try:
     a.mail_set("smtps://10.0.0.9:465", "x@verein.example", tid=tv)
     refused = ""
