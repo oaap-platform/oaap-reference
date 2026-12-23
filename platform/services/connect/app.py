@@ -791,6 +791,10 @@ class Node:
         (2.8.5). Returns (status, headers, body)."""
         if self.http is None:
             self.http = aiohttp.ClientSession(
+                # No cookie jar: identity renews a terminal's session with
+                # Set-Cookie, and a jar would send it along for the next
+                # visitor, who has none (CS 1285).
+                cookie_jar=aiohttp.DummyCookieJar(),
                 timeout=aiohttp.ClientTimeout(total=10), auto_decompress=False)
         async with self.http.get(IDENTITY + path, headers=headers, params=params,
                                  allow_redirects=False) as r:
@@ -1205,12 +1209,53 @@ class Node:
         self.audit("access.forward.connected", rec.get("tenant", ""),
                    subject=rec.get("instance", ""), who=principal,
                    detail=f"{target.get('service') or host}:{port}")
+        guard = asyncio.ensure_future(
+            self._guard_forward(rec, principal, key, ip, ws, writer))
         try:
             await relay_ws_tcp(ws, reader, writer)
         finally:
+            guard.cancel()
             writer.close()
             log(f"forward {rec['id']}: {principal} closed")
         return ws
+
+    async def _guard_forward(self, rec, principal, key, ip, ws, writer):
+        """Ends an open forward when its right to exist ends (RFC-0044 §3):
+        the access was closed or ran out (looked up every few seconds), or
+        the holder's key no longer holds (asked like a laptop tunnel's,
+        Tunnel.recheck). Leaving the instance's network is not enough --
+        a second access keeps this process on it."""
+        asked = time.monotonic()
+        while True:
+            await asyncio.sleep(min(SWEEP_EVERY, RECHECK_EVERY))
+            now = access_by_id(rec["id"])
+            why = ""
+            if not now or now.get("shape") != "forward" or now.get("holder") != principal:
+                why = "this access was closed"
+            elif access_expired(now):
+                why = "this access has expired"
+            elif time.monotonic() - asked >= RECHECK_EVERY:
+                asked = time.monotonic()
+                try:
+                    status, headers, _ = await self.identity(
+                        "/verify", {"Authorization": "Bearer " + key, "X-Forwarded-For": ip},
+                        params={"tenant": rec.get("tenant", "")})
+                except (aiohttp.ClientError, asyncio.TimeoutError):
+                    continue        # identity being down is not a revocation
+                if status in (401, 403) or (status == 204
+                                            and headers.get("X-OAAP-User", "") != principal):
+                    why = "the key no longer holds"
+            if not why:
+                continue
+            log(f"forward {rec['id']}: {why} -- ending the open connection")
+            # Mark the socket closed first, so the relay cannot end it with
+            # an ordinary code; then cut the TCP side at once instead of
+            # waiting for the laptop's goodbye.
+            bye = asyncio.ensure_future(ws.close(code=4001, message=why.encode()))
+            await asyncio.sleep(0)
+            writer.transport.abort()
+            await bye
+            return
 
 
 def text(status, msg):
@@ -1573,7 +1618,11 @@ class Connector:
         delay = 1
         url = self.endpoint.rstrip("/") + "/connect/tunnel"
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=20)
+        # One session carries every caller to every target, so it keeps no
+        # cookies: a jar hands one person's login at the target to the next
+        # caller (CS 1285, the same finding as in handle_propagate).
         async with aiohttp.ClientSession(trust_env=True, timeout=timeout,
+                                         cookie_jar=aiohttp.DummyCookieJar(),
                                          auto_decompress=False) as http:
             while True:
                 try:

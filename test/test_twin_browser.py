@@ -211,9 +211,9 @@ ok("TWIN_INTERNAL liest INTERNAL_API_KEY, wie INTERNAL es tut",
    'os.environ.get("INTERNAL_API_KEY", "")' in SRC)
 call = body_of("_twin_call")
 ok("_twin_call trägt die verifizierte Person weiter -- User/Tenant/Rollen, "
-   "niemals aus der Anfrage selbst, sondern aus caller_name()/caller_"
-   "scope()/caller_roles()", call and "caller_name()" in call
-   and "caller_scope()[1]" in call and "caller_roles()" in call)
+   "niemals aus der Anfrage selbst, sondern aus caller_name()/_twin_"
+   "tenant()/caller_roles()", call and "caller_name()" in call
+   and "_twin_tenant()" in call and "caller_roles()" in call)
 
 print("\n=== Drei Wächter, drei Rollenmengen, keine Überlappung "
       "die nicht gewollt ist ===")

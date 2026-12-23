@@ -58,7 +58,8 @@ GATES = ("require_twin", "require_twin_write", "require_twin_admin", "require_tw
 found = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in GATES}
 ok("alle vier Tore gefunden", set(found) == set(GATES), sorted(found))
 ROLES = set()
-ns = {"caller_roles": lambda: set(ROLES)}
+# seit 0.1.514 fragt jedes Tor danach die Adresse; hier zählen nur die Rollen
+ns = {"caller_roles": lambda: set(ROLES), "_twin_place_denied": lambda: None}
 for name, node in found.items():
     exec(compile(ast.Module(body=[node], type_ignores=[]), PORTAL, "exec"), ns)
 

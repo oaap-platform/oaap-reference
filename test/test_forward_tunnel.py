@@ -19,6 +19,9 @@ Festgehalten werden die Regeln von §4, nicht das heutige Verhalten:
   anderen wird abgelehnt, ohne zu verraten, wem der Zugang gehört;
 - eine unbekannte, abgelaufene oder nicht-'forward'-Zugangs-Id wird mit
   einem eigenen Satz beantwortet (404/410), nie einfach 401;
+- eine OFFENE Verbindung endet, sobald der Zugang geschlossen wird oder
+  ablaeuft oder der Schluessel des Inhabers nicht mehr gilt (RFC-0044 §3,
+  CS 1285); andere Verbindungen laufen weiter;
 - jede erfolgreiche Verbindung steht im Mandantenprotokoll, mit der
   Person, nicht mit dem Ziel.
 
@@ -149,7 +152,8 @@ async def main():
     audit_path = os.path.join(audit_dir, "tenant-log.jsonl")
     env = dict(os.environ, CONNECT_APPS=apps, CONNECT_SECRETS=secrets, CONNECT_STATE=state,
               CONNECT_AUDIT=audit_path, CONNECT_PORT=str(cport),
-              CONNECT_IDENTITY=f"http://127.0.0.1:{iport}", PYTHONUNBUFFERED="1")
+              CONNECT_IDENTITY=f"http://127.0.0.1:{iport}", CONNECT_RECHECK="1",
+              PYTHONUNBUFFERED="1")
     logf = open(os.path.join(root, "stderr.txt"), "w")
     proc = subprocess.Popen([sys.executable, SERVICE], env=env, stdout=logf, stderr=subprocess.STDOUT)
 
@@ -254,6 +258,45 @@ async def main():
                 m2 = await ws2.receive(timeout=5)
                 ok("§4: zwei Verbindungen desselben Zugangs sind unabhaengig",
                    m1.data == b"eins" and m2.data == b"zwei", (m1.data, m2.data))
+
+            # --- eine offene Verbindung endet mit ihrem Recht (CS 1285) ---
+            def accesses(**more):
+                write_json(os.path.join(apps, "remote-access.json"), {"schema": "0.1", "accesses": {
+                    LIVE["id"]: LIVE, EXPIRED["id"]: EXPIRED, WIREGUARD["id"]: WIREGUARD, **more}})
+
+            async def opened(aid, key="oaapk_karin"):
+                ws = await http.ws_connect(base + "/connect/forward", params={"access": aid},
+                                           protocols=("oaap-forward.1",),
+                                           headers={"Authorization": "Bearer " + key})
+                await ws.send_bytes(b"da")
+                return ws, (await ws.receive(timeout=5)).data == b"da"
+
+            async def ended(ws):
+                try:
+                    m = await ws.receive(timeout=6)
+                except asyncio.TimeoutError:
+                    return False, "laeuft noch"
+                return m.type == aiohttp.WSMsgType.CLOSE and m.data == 4001, (m.type, m.data, m.extra)
+
+            second = {**LIVE, "id": "zweit001"}
+            brief = {**LIVE, "id": "kurz0001", "expires": iso(3 / 3600)}
+            uwes = {**LIVE, "id": "uwe00001", "holder": "uwe"}
+            accesses(zweit001=second, kurz0001=brief, uwe00001=uwes)
+            stays, a = await opened(LIVE["id"])
+            closes, b = await opened("zweit001")
+            runs_out, c = await opened("kurz0001")
+            revoked, d = await opened("uwe00001", "oaapk_uwe")
+            ok("vier Verbindungen offen", a and b and c and d)
+            accesses(kurz0001=brief, uwe00001=uwes)
+            ok("§3: Zugang geschlossen -- die offene Verbindung endet (4001)", *await ended(closes))
+            ok("§3: Zugang abgelaufen -- die offene Verbindung endet (4001)", *await ended(runs_out))
+            del KEYS["oaapk_uwe"]
+            ok("§3: Schluessel widerrufen -- die offene Verbindung endet (4001)", *await ended(revoked))
+            await stays.send_bytes(b"noch da")
+            ok("... und die Verbindung eines Zugangs, der noch gilt, laeuft weiter",
+               (await stays.receive(timeout=5)).data == b"noch da")
+            for w in (stays, closes, runs_out, revoked):
+                await w.close()
 
         # --- der echte Laptop-Client, als eigener Prozess ------------------
         CLIENT = os.path.join(HERE, "..", "platform", "services", "connect",

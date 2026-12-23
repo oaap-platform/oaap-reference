@@ -178,7 +178,9 @@ class Client:
         url = self.server + "/connect/tunnel"
         delay = 1
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=20)
+        # keeps no cookies: this one session carries every visitor (CS 1285)
         async with aiohttp.ClientSession(trust_env=True, timeout=timeout,
+                                         cookie_jar=aiohttp.DummyCookieJar(),
                                          auto_decompress=False) as http:
             while not self.ended.is_set():
                 try:
