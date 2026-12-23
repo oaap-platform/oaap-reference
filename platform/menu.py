@@ -498,7 +498,8 @@ class Node:
 FINE = (re.compile(r"^Host care \(measured"), re.compile(r"^Kernel: .*no reboot needed"),
         re.compile(r"^Auto-updates: on, last run "), re.compile(r"^Advisories: 0 open"),
         re.compile(r"^Updates: 0 waiting"), re.compile(r"^Gateway: listeners are plain TCP"),
-        re.compile(r"^App ports [0-9-]+: "))
+        re.compile(r"^App ports [0-9-]+: "),
+        re.compile(r"^Certificates: new in 7 days "))
 
 
 def brief(text, sleeping=()):

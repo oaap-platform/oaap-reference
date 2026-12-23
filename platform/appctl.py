@@ -151,6 +151,7 @@ import idle  # noqa: E402
 # platform -- kernel, automatic updates, the gateway's listeners. Pure
 # rules plus the two settings the platform writes; the acting is cmd_node.
 import host_care  # noqa: E402
+import edge_names  # noqa: E402  (0.1.549: which names get a certificate)
 # ... and what is known about what it runs (2.8, RFC-0070): Debian's
 # advisories against the installed packages. Read on the node only.
 import advisories  # noqa: E402
@@ -7260,6 +7261,7 @@ def cmd_migrate_networks(_args):
     # gateway after this update — it cannot reach them directly anymore.
     health_before = _read_file(os.path.join(CADDY_APPS_DIR, "_internal-health.caddy"))
     write_internal_health_caddy()
+    write_served_names()        # 0.1.549: also on a node where nothing reloads
     health_changed = _read_file(os.path.join(CADDY_APPS_DIR, "_internal-health.caddy")) != health_before
     # the destination listener (oaap.net.destinations 0.1) is written
     # from the networks as they are NOW -- after the isolation above
@@ -17655,6 +17657,12 @@ def _care_fresh(who="root", role="root", read_images=False):
                               # RFC-0139: while apt runs, the last count stands
                               updates_before=(host_care.read(APPS_DIR) or {}).get("updates"),
                               updates_rows=rows)
+    # oaap.core.gateway 0.2.38: new certificates, refusals, the nodes behind
+    write_served_names()
+    try:
+        facts["certificates"] = edge_names.facts(DATA_DIR, ext or "", load_edge())
+    except Exception as e:  # noqa: BLE001 -- a reading never breaks care
+        print(f"node care: certificates: {e}", file=sys.stderr)
     facts = _care_evaluate(facts, who=who, role=role)
     host_care.write(facts, APPS_DIR)
     try:
@@ -32054,7 +32062,8 @@ def write_edge_caddy():
                      f"https://*.*.{r['host']} {{")
         # Wildcard certificates need a DNS challenge we cannot do —
         # so certificates come on demand per requested name, approved
-        # by the portal (only names under a configured edge route).
+        # by the portal, which asks the node behind whether it serves the
+        # name (gateway spec 0.2.38, services/edge_names.py).
         lines.append("\ttls {")
         lines.append("\t\ton_demand")
         lines.append("\t}")
@@ -32135,6 +32144,16 @@ def reload_gateway():
     sweep_upstreams()       # whatever wrote the files (0.1.539)
     run(["docker", "exec", GATEWAY_CONTAINER, "caddy", "reload",
          "--config", "/etc/caddy/Caddyfile"])
+    write_served_names()    # after: what the gateway really runs with
+
+
+def write_served_names():
+    """The names this gateway serves, for the portal's answer to an edge
+    (oaap.core.gateway 0.2.38). Never the reason an operation fails."""
+    try:
+        edge_names.write_served(CADDY_APPS_DIR, APPS_DIR)
+    except OSError as e:
+        print(f"served names: {e}", file=sys.stderr)
 
 
 # ------------------------------------------- instance container & config

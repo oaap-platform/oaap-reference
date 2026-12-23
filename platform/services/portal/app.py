@@ -69,6 +69,7 @@ import stacks  # noqa: E402  (RFC-0122: guest stacks, shared with the host)
 # gateway listeners -- measured on the machine, read here. The module
 # renders the same facts for the CLI, so the two can never disagree.
 import host_care  # noqa: E402
+import edge_names  # noqa: E402  (0.1.549: which names get a certificate)
 # RFC-0080: the catalogue of message types, the same module the host routes with.
 import notify  # noqa: E402
 import connect_fresh  # noqa: E402  (0.1.286: a state.json left behind is no state)
@@ -6533,18 +6534,51 @@ def instance_auto_host(name, inst):
     return iv.auto_host(name, inst, load_tenants(), external_host())
 
 
+def _exposure_alive(domain):
+    """oaap.net.connector 2.8.7: the exposure zone. Exactly the name of an
+    exposure that is alive NOW -- not the zone, not any other name under
+    it, not one whose time just ran out. The service writes the state
+    within a second of a change; the certificate is asked for at the
+    first handshake, which is after the exposure exists."""
+    ext = external_host()
+    if ext and domain.endswith(".t." + ext):
+        import time as _time
+        now = _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime())
+        for e in ((_connect_data()[1] or {}).get("exposures") or {}).values():
+            if e.get("host") == domain and (e.get("expires") or "") > now:
+                return True
+    return False
+
+
+# A node behind the edge that did not answer is not asked again for this
+# long (per worker): a scanner must not hold the portal's workers in
+# timeouts while that node is away.
+EDGE_SILENT_FOR = 15
+_edge_silent = {}
+
+
+def _edge_ask(route, domain):
+    import time as _time
+    if _edge_silent.get(route["host"], 0) > _time.time():
+        return None, "silent"
+    answer, why = edge_names.ask_target(route, domain)
+    if why == "silent":
+        _edge_silent[route["host"]] = _time.time() + EDGE_SILENT_FOR
+    return answer, why
+
+
 @app.get("/edge/tls-ask")
 def edge_tls_ask():
-    """Approve on-demand TLS for edge-routed names (gateway spec, edge).
+    """May the gateway use or fetch a certificate for this name?
+    (oaap.core.gateway 0.2.38, edge section; the rule: edge_names.approve)
 
-    The edge terminates TLS for foreign platforms' hostnames, but their
-    app subdomains are unknown here and wildcard certificates are not
-    obtainable via HTTP challenge — so the gateway asks per requested
-    name at handshake time. Approved: a routed hostname or any name
-    below it. Only the gateway can reach this endpoint (internal
-    network; /edge/* is no declared client route).
+    For a name below an edge route the node behind is asked whether it
+    serves it. Only the gateway asks here, from inside; a request that came
+    through the gateway carries a verified person and is turned away.
     """
-    domain = (request.args.get("domain") or "").lower().strip(".")
+    if request.headers.get("X-OAAP-User"):
+        return "not a page", 404
+    domain = edge_names.clean(request.args.get("domain"))
     if not domain:
         return "missing domain", 400
     try:
@@ -6552,23 +6586,40 @@ def edge_tls_ask():
             routes = json.load(f).get("routes", [])
     except (OSError, ValueError):
         routes = []
-    for r in routes:
-        h = r.get("host", "")
-        if h and (domain == h or domain.endswith("." + h)):
-            return "ok", 200
-    # oaap.net.connector 2.8.7: the exposure zone. Exactly the name of an
-    # exposure that is alive NOW -- not the zone, not any other name under
-    # it, not one whose time just ran out. The service writes the state
-    # within a second of a change; the certificate is asked for at the
-    # first handshake, which is after the exposure exists.
-    ext = external_host()
-    if ext and domain.endswith(".t." + ext):
-        import time as _time
-        now = _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime())
-        for e in ((_connect_data()[1] or {}).get("exposures") or {}).values():
-            if e.get("host") == domain and (e.get("expires") or "") > now:
-                return "ok", 200
+    if edge_names.route_for(domain, routes):
+        held = edge_names.load_names(os.path.dirname(EDGE_FILE), edge_names.CERTS_FILE)
+        yes, why = edge_names.approve(domain, routes, held, _edge_ask)
+        return ("ok", 200) if yes else (why, 404)
+    if _exposure_alive(domain):
+        return "ok", 200
     return "not an edge-routed name", 404
+
+
+@app.get("/edge/serves")
+def edge_serves():
+    """The other end: does this node serve that name? Asked by the edge in
+    front of it and answered to nobody else -- which names exist here is
+    not for the rest of the network. The gateway writes the peer's address
+    (base Caddyfile); behind a login this is no page."""
+    if request.headers.get("X-OAAP-User"):
+        return "not a page", 404
+    try:
+        with open(EXTERNAL_FILE, encoding="utf-8") as f:
+            edge = json.load(f).get("edge", "")
+    except (OSError, ValueError):
+        edge = ""
+    if not edge_names.is_edge(request.headers.get("X-OAAP-Edge-Peer"), edge):
+        return {"error": "only for the edge of this node"}, 403
+    domain = edge_names.clean(request.args.get("domain"))
+    if not domain:
+        return {"serves": False}
+    if _exposure_alive(domain):
+        return {"serves": True}
+    names = edge_names.load_names(os.path.dirname(EXTERNAL_FILE), edge_names.SERVED_FILE)
+    if names is None:
+        # Not "no": this node cannot tell yet, and the edge must know that.
+        return {"error": "no list of names yet"}, 503
+    return {"serves": domain in names}
 
 
 # Whether an installed instance belongs on the launchpad is an RFC

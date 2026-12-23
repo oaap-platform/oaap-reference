@@ -2,8 +2,8 @@
 
 # On-demand TLS approval (gateway spec, edge section): certificates for
 # edge-routed foreign names are obtained per requested hostname at
-# handshake time; the portal approves only names under a configured
-# edge route. Harmless when no edge routes exist (never consulted).
+# handshake time; the portal approves only names the node behind the
+# edge route says it serves (0.2.38). Harmless when no edge routes exist (never consulted).
 {
 	on_demand_tls {
 		ask http://portal:8000/edge/tls-ask
@@ -126,6 +126,23 @@
 		request_header -X-OAAP-User-Assertion
 		request_header -X-OAAP-User-Idp
 		reverse_proxy portal:8000
+	}
+
+	# The edge in front of this node asks whether a name exists here, before
+	# it fetches a certificate (0.2.38). No session: the portal answers only
+	# the configured edge, and the address it compares is the one THIS
+	# gateway saw on the connection -- never one the sender wrote.
+	handle /edge/serves {
+		request_header -X-OAAP-User
+		request_header -X-OAAP-Roles
+		request_header -X-OAAP-User-Id
+		request_header -X-OAAP-Display-Name
+		request_header -X-OAAP-Email
+		request_header -X-OAAP-User-Assertion
+		request_header -X-OAAP-User-Idp
+		reverse_proxy portal:8000 {
+			header_up X-OAAP-Edge-Peer {http.request.remote.host}
+		}
 	}
 
 	# The tunnel (oaap.net.connector 0.1, RFC-0033 stage 2): inner nodes

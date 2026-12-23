@@ -54,6 +54,8 @@ import subprocess
 import time
 from datetime import date, datetime, timedelta, timezone
 
+import edge_names  # oaap.core.gateway 0.2.38: the certificate lines
+
 SCHEMA = "oaap.host-care/0.3"
 PLAN_SCHEMA = "oaap.reboot-plan/0.1"
 FILE_NAME = "host-care.json"
@@ -1834,6 +1836,7 @@ def status_lines(facts, now=None, de=False):
         out.append(("unknown", (f"Gateway: nicht messbar ({g.get('detail', '')})")
                     if de else f"Gateway: not measurable ({g.get('detail', '')})"))
     out.append(app_ports_line(facts, de))
+    out += edge_names.lines(facts.get("certificates"), de)
     a_s = age(facts, now)
     if a_s is not None and a_s > OLD_AFTER:
         days = int(a_s // 86400)

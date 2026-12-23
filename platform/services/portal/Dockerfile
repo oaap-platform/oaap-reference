@@ -29,6 +29,8 @@ COPY mobile_actions.py .
 # oaap.core.updates 2.6: the host's care state, read from the file the
 # node writes; the module renders the same facts the CLI renders.
 COPY host_care.py .
+# oaap.core.gateway 0.2.38: which names get a certificate, shared with the host
+COPY edge_names.py .
 # RFC-0079: generated values, shared with the host's build step
 COPY gen_values.py .
 # RFC-0080: the catalogue of message types, shared with the host

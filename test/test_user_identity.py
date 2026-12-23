@@ -156,7 +156,8 @@ stripped = [l.strip().removeprefix("request_header -")
 # gefragt. Die Zahl steht
 # hier, damit eine weitere Route diesen Test anfassen muss -- und dabei
 # jede Stelle mit allen fuenf Kopfzeilen.
-PUBLIC_ROUTES = 14
+# 15 since 0.1.549: /edge/serves, the edge's question (gateway 0.2.38)
+PUBLIC_ROUTES = 15
 ok(f"der feste Caddyfile strippt an {PUBLIC_ROUTES} Stellen",
    len(stripped) == PUBLIC_ROUTES * len(appctl.IDENTITY_HEADERS),
    f"{len(stripped)} Zeilen: {sorted(set(stripped))}")
