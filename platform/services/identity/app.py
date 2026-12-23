@@ -19,6 +19,7 @@ import re
 import sys
 import secrets
 import tempfile
+import threading
 import time
 import uuid
 from datetime import timedelta
@@ -1353,6 +1354,7 @@ def other_active_server_admin_exists(users, username):
 # (in-process memory would give every worker its own counter).
 THROTTLE_FILE = os.path.join(DATA_DIR, "login-throttle.json")
 _LOCK_THRESHOLD, _LOCK_WINDOW, _LOCK_SECONDS = 5, 300, 60
+_THROTTLE_MUTEX = threading.Lock()
 
 
 def _client_ip():
@@ -1375,17 +1377,59 @@ def _login_blocked(key):
     return len(hits) >= _LOCK_THRESHOLD and time.time() - hits[-1] < _LOCK_SECONDS
 
 
+@contextlib.contextmanager
+def _throttle_rw():
+    """The lock spans read, change and write (users_rw's reasoning): two
+    failures at the same moment must count as two. A no-op across
+    processes where fcntl is missing (a developer's Windows machine)."""
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+    fd = None
+    with _THROTTLE_MUTEX:
+        if fcntl is not None:
+            fd = os.open(THROTTLE_FILE + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+
+def _login_attempt(key):
+    """May this password be checked? If so the attempt is already counted
+    as a failure; a success clears it again (_login_succeeded).
+
+    Counting after the check let a burst through: every request sent at
+    the same moment read the same old count (measured 19-21 passwords
+    checked where the limit is 5). For passwords only -- an API key is no
+    guessable secret, and many correct calls arrive at once there."""
+    with _throttle_rw():
+        if _login_blocked(key):
+            return False
+        hits, table = _throttle_state(key)
+        table[key] = hits + [time.time()]
+        _save(THROTTLE_FILE, table)
+        return True
+
+
 def _login_failed(key):
-    hits, table = _throttle_state(key)
-    table[key] = hits + [time.time()]
-    _save(THROTTLE_FILE, table)
+    with _throttle_rw():
+        hits, table = _throttle_state(key)
+        table[key] = hits + [time.time()]
+        _save(THROTTLE_FILE, table)
 
 
 def _login_succeeded(key):
-    hits, table = _throttle_state(key)
-    if key in table:
-        del table[key]
-        _save(THROTTLE_FILE, table)
+    if key not in _load(THROTTLE_FILE, {}):
+        return          # the usual case on every key request: nothing to lock for
+    with _throttle_rw():
+        hits, table = _throttle_state(key)
+        if key in table:
+            del table[key]
+            _save(THROTTLE_FILE, table)
 
 
 # ----------------------------------------------------------- API keys
@@ -3804,7 +3848,7 @@ def login():
     # input like any other (RFC-0040 D5).
     target = _return_target(request.form.get("next", ""))
     throttle_key = f"{_client_ip()}|{username}"
-    if _login_blocked(throttle_key):
+    if not _login_attempt(throttle_key):
         return render_template_string(
             LOGIN_PAGE, error="Zu viele Fehlversuche — bitte eine Minute warten.",
             has_users=_has_people(users), provider=login_provider_label(),
@@ -3840,7 +3884,6 @@ def login():
         # on the same hostname; the path and query did not, which is
         # what turned every invitation link into a landing on "/".
         return redirect(_landing(target), code=303)
-    _login_failed(throttle_key)
     print(f"login failed: '{username}' from {_client_ip()}", flush=True)
     return render_template_string(
         LOGIN_PAGE, error="Benutzername oder Passwort ist falsch.",
@@ -7162,7 +7205,6 @@ def people_act(uid, action):
         u = _people_mine(users, src, uid)
         if not u:
             return {"error": "not a person this app invited"}, 404
-        sub = u["idp"]["subject"]
         try:
             if action == "resend":
                 st_now = people_kc.status_of(realm.read(sub, src),
