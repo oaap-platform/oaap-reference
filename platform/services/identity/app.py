@@ -4622,8 +4622,15 @@ def password_change():
     the flag and leave the handout's password standing.
     """
     target = _return_target(request.form.get("next", ""))
+    me = session_username() or ""
+    # The login's brake, here too: an open session must not become a place
+    # to guess the password behind it. Counted per user, not per address --
+    # who holds the session chooses the address, never the user. Unlike the
+    # login's, nobody without a session can trip it.
+    brake = f"password|{me}"
+    checked = bool(me) and _login_attempt(brake)
     with users_rw() as users:
-        u = find_user(users, session_username() or "")
+        u = find_user(users, me)
         if not u or not u["active"]:
             return login_redirect()
         forced = bool(u.get("must_change_password"))
@@ -4633,8 +4640,11 @@ def password_change():
                 PASSWORD_PAGE, error=msg, done=False, forced=forced,
                 next=target), status
 
+        if not checked:
+            return again("Zu viele Fehlversuche. Bitte eine Minute warten.", 429)
         if not check_password_hash(u["password_hash"], request.form.get("current", "")):
             return again("Das aktuelle Passwort stimmt nicht.", 403)
+        _login_succeeded(brake)
         new = request.form.get("new", "")
         if len(new) < PASSWORD_MIN:
             return again("Das neue Passwort braucht mindestens 8 Zeichen.", 400)

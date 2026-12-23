@@ -82,6 +82,42 @@ for _ in range(4):
 ok("fünfter Versuch richtig: hinein, Bremse leer", login("richtig", "203.0.113.9") == 303
    and "203.0.113.9|anna" not in json.load(open(m.THROTTLE_FILE)))
 
+# Dieselbe Bremse beim aktuellen Passwort (CS 1299): wer eine offene Sitzung hat, rät es nicht
+with open(m.USERS_FILE, encoding="utf-8") as f:
+    people = json.load(f)
+people.append(dict(people[0], id="2", username="bert"))
+with open(m.USERS_FILE, "w", encoding="utf-8") as f:
+    json.dump(people, f)
+
+
+def session(name):
+    c = m.app.test_client()
+    assert c.post("/auth/login", data={"username": name, "password": "richtig"},
+                  headers={"X-Forwarded-For": "203.0.113.20"}).status_code == 303
+    return c
+
+
+def change(c, current, ip="203.0.113.21", new="neues-pw-1"):
+    return c.post("/auth/password", data={"current": current, "new": new},
+                  headers={"X-Forwarded-For": ip}).status_code
+
+
+a, b = session("anna"), session("bert")
+got = [change(a, "falsch", f"203.0.113.{100 + i}") for i in range(12)]
+ok("Passwort ändern: fünf geprüft, dann 429, auch von wechselnden Adressen", got == [403] * 5 + [429] * 7, got)
+ok("gebremst auch mit dem richtigen", change(a, "richtig") == 429)
+ok("die Anmeldung und andere Benutzer bleiben frei", login("richtig", "203.0.113.22") == 303
+   and change(b, "richtig", new="kurz") == 400)
+got = [change(b, "richtig", new="kurz") for _ in range(8)]
+ok("zu kurzes neues Passwort zählt nicht als Raten", got == [400] * 8, got)
+table = json.load(open(m.THROTTLE_FILE))
+table["password|anna"] = [t - m._LOCK_SECONDS - 1 for t in table["password|anna"]]
+json.dump(table, open(m.THROTTLE_FILE, "w"))
+ok("nach der Minute geht es, und die Bremse ist leer", change(a, "richtig") == 200
+   and "password|anna" not in json.load(open(m.THROTTLE_FILE)))
+ok("ohne Sitzung: zur Anmeldung, nichts gezählt", change(m.app.test_client(), "x") in (302, 303)
+   and "password|" not in json.load(open(m.THROTTLE_FILE)))
+
 burst(20, lambda: m._login_failed("couple|203.0.113.7"))
 ok("zwanzig Fehlversuche zugleich zählen als zwanzig",
    len(json.load(open(m.THROTTLE_FILE))["couple|203.0.113.7"]) == 20)

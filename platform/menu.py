@@ -19,7 +19,7 @@ import sys
 BACK, QUIT = "0", "q"
 PAGE = 15
 RULE = "─"
-FOOT = " 0  Zurück    q  Beenden"
+FOOT = ((BACK, "Zurück"), (QUIT, "Beenden"))
 
 KINDS = {"update": "Alle Apps aktualisieren",
          "promote": "Alle getesteten übernehmen",
@@ -74,15 +74,16 @@ class Menu:
         self.say(text)
         self.say(RULE * min(self.width(), max(len(text), 30)))
 
-    def choose(self, title, entries, extra=()):
+    def keys(self, *entries):
+        """One key per line, all in one column, back and quit always last."""
+        for k, text in (*entries, *FOOT):
+            self.say(f" {k:<3} {text}")
+
+    def choose(self, title, entries):
         """entries: [(key, text)]. Returns the key, or None for back."""
         while True:
             self.title(title)
-            for k, text in entries:
-                self.say(f" {k:<2} {text}")
-            for line in extra:
-                self.say(line)
-            self.say(FOOT)
+            self.keys(*entries)
             a = self.ask().lower()
             if a == BACK:
                 return None
@@ -106,16 +107,14 @@ class Menu:
             more = len(shown) > start + PAGE
             hint = []
             if more:
-                hint.append(f"w  Weitere ({len(shown) - start - PAGE})")
-            if len(rows) > PAGE:
-                hint.append("Buchstaben eingeben: suchen")
+                hint.append(("w", f"Weitere ({len(shown) - start - PAGE})"))
             if len(shown) < len(rows) or start:
-                hint.append("a  Alle zeigen")
+                hint.append(("a", "Alle zeigen"))
+            self.keys(*hint)
+            if len(rows) > PAGE:
+                self.say("Suchen: mindestens zwei Buchstaben eingeben.")
             if many:
-                hint.append("mehrere: 1,3,5")
-            if hint:
-                self.say(" " + "    ".join(hint))
-            self.say(FOOT)
+                self.say("Mehrere auf einmal: zum Beispiel 1,3,5")
             a = self.ask()
             low = a.lower()
             if a == BACK:
@@ -168,7 +167,7 @@ class Menu:
         self.say("Ausgeführt wird:")
         self.say(f"   sudo {clean(shlex.join(argv))}")
         while True:
-            self.say(" j  Starten    0  Zurück    q  Beenden")
+            self.keys(("j", "Starten"))
             a = self.ask(jump=False).lower()
             if a == BACK:
                 self.say("Nichts geändert.")
@@ -178,14 +177,17 @@ class Menu:
             if a:
                 self.wrong(a)
         rc = self.run_cmd(argv)
-        self.say("Fertig." if rc == 0 else f"Nicht gelungen (Code {rc}), die Meldung steht darüber.")
+        if rc != 0:
+            self.say(f"Nicht gelungen (Code {rc}), die Meldung steht darüber.")
+        elif wait:                 # without: it only began, the next screen shows how it goes
+            self.say("Fertig.")
         if wait:
             self.wait()
         return rc
 
     def wait(self):
         self.jump = []
-        self.ask("Eingabetaste = weiter    q = Beenden ", jump=False)
+        self.ask("Weiter mit der Eingabetaste: ", jump=False)
 
     # ------------------------------------------------------------ menus
     def main(self):
@@ -308,10 +310,7 @@ class Menu:
                 self.say(clean(f"  {STATES.get(s.get('state'), s.get('state')):<12} {self.label(s)}"))
             if j.get("reason"):
                 self.say(clean(f"Grund: {j['reason']}"))
-            if live:
-                self.say(" Eingabetaste  Neu anzeigen    a  Anhalten")
-            self.say(" f  Frühere Läufe")
-            self.say(FOOT)
+            self.keys(*((("n", "Neu anzeigen"), ("a", "Anhalten")) if live else ()), ("f", "Frühere Läufe"))
             a = self.ask().lower()
             if a == BACK:
                 return None
@@ -320,7 +319,7 @@ class Menu:
                             "app", "bulk", "stop", j["id"])
             elif a == "f":
                 self.show("app", "bulk", "list")
-            elif a:
+            elif a and not (a == "n" and live):
                 self.wrong(a)
 
     def apps(self):
@@ -383,7 +382,7 @@ class Menu:
 
     def maintain(self, key):
         self.say("\nWelchen Satz sollen Besucher lesen? Eingabetaste = der übliche Satz.")
-        self.say(FOOT)
+        self.keys()
         text = clean(self.ask("Text: ", jump=False)).strip()
         if text == BACK:
             return

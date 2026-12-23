@@ -171,7 +171,7 @@ while todo:
         if e0 not in ("zurück", "neu"):
             bad.append(("0", path, e0))
     if len(path) < 5:
-        for k in ("1", "2", "3", "4", "5", "j", ""):
+        for k in ("1", "2", "3", "4", "5", "j", "n", ""):
             sig = (*path, k)
             c, t, e, _ = play(sig)
             state = (len(c), t[-260:])
@@ -179,6 +179,17 @@ while todo:
                 seen.add(state)
                 todo.append(sig)
 ok(f"q und 0 an jeder erreichten Stelle ({len(seen)})", not bad and len(seen) > 40, bad[:5])
+for keys, node, why in ((["2", "2", "1", "j"], Fake(job=JOB), "laufende Sammelaktion"), (["2", "2", "1"], Fake(), "Bestätigung"),
+                        (["3"], Fake(rows=[inst(f"app{i:02d}") for i in range(40)]), "lange Liste"), (["1"], Fake(), "Menü"),
+                        (["2", "2", "3"], Fake(), "mehrere wählen"), (["3", "1", "1", "4"], Fake(), "Texteingabe")):
+    t = play(keys, node=node)[1]
+    foot = [x for x in t.splitlines() if "Beenden" in x or "Zurück" in x]
+    ok(f"eine Taste je Zeile, eine Spalte: {why}", foot and set(foot) == {" 0   Zurück", " q   Beenden"}, set(foot))
+t = play(["2", "5"], node=Fake(job=JOB))[1]
+ok("laufende Sammelaktion: n, a, f untereinander",
+   " n   Neu anzeigen\n a   Anhalten\n f   Frühere Läufe\n 0   Zurück\n q   Beenden" in t, t[-300:])
+c, t, e, _ = play(["2", "2", "1", "j", "q"])
+ok("ein eben gestarteter Lauf heißt nicht „Fertig.“", c == [UPDATE_ALL] and "Fertig." not in t)
 src = open(os.path.join(PLATFORM, "menu.py"), encoding="utf-8").read()
 ok("kein Eintrag ist mit 0 oder q belegt", '("0",' not in src and '("q",' not in src)
 
