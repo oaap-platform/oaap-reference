@@ -24876,8 +24876,8 @@ def devices_separate(did):
 
 BULK_WORD = {"lock": "gesperrt", "unlock": "entsperrt", "delete": "gelöscht"}
 BULK_VERB = {"lock": "sperren", "unlock": "entsperren", "delete": "löschen"}
-BULK_TITLE = {"lock": "Benutzer sperren", "unlock": "Benutzer entsperren",
-              "delete": "Benutzer löschen"}
+USERS_BULK_TITLE = {"lock": "Benutzer sperren", "unlock": "Benutzer entsperren",
+                    "delete": "Benutzer löschen"}
 
 
 def _bulk_ask(do, names, dry):
@@ -24896,8 +24896,8 @@ def _bulk_ask(do, names, dry):
 
 def _bulk_page(do, rows, done=None, error=None, status=200):
     good = sum(1 for r in rows if r["ok"])
-    return page(USERS_BULK_BODY, BULK_TITLE[do], "users", status=status,
-                heading=BULK_TITLE[do], do=do, rows=rows, good=good, done=done,
+    return page(USERS_BULK_BODY, USERS_BULK_TITLE[do], "users", status=status,
+                heading=USERS_BULK_TITLE[do], do=do, rows=rows, good=good, done=done,
                 word=BULK_WORD[do], verb=BULK_VERB[do], error=error)
 
 
