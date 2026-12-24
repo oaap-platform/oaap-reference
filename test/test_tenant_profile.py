@@ -120,7 +120,7 @@ def fake_install(ns):
 
 a._store_lookup = fake_lookup
 a.cmd_install = fake_install
-a.fetch_store_list = lambda url: {"apps": [{"id": k, "package": {"git": "x"}} for k in CAT]}
+a.fetch_store_list = lambda url, *_a, **_k: {"apps": [{"id": k, "package": {"git": "x"}} for k in CAT]}
 a.load_sources = lambda: ([{"id": "plattform", "url": "u", "enabled": True,
                             "trust": "verified"}], None)
 drv = a._BuildDrivers("vx")
@@ -230,13 +230,13 @@ ok("die Ablehnung nennt den Grund in einem Satz",
                                           [{"id": "z", "type": "shell.run"}]})).get("message", ""))
 ok("ausserhalb des Profilordners liegt nichts", not os.path.exists(os.path.join(DATA, "x6.json"))
    and not [n for n in os.listdir(DATA) if n.startswith("x")])
-a.fetch_store_list = lambda url: None
+a.fetch_store_list = lambda url, *_a, **_k: None
 r = put(json.dumps(prof(id="offline")))
 ok("ist kein Katalog lesbar, wird ein Profil mit App abgelehnt statt ungeprueft abgelegt",
    not r.get("ok") and "catalogue" in r.get("message", "") and "offline.json" not in on_disk(), r)
 r = put(json.dumps({**prof(id="ohneapp"), "steps": [prof()["steps"][0]]}))
 ok("...ein Profil ganz ohne App braucht den Katalog nicht", r.get("ok"), r)
-a.fetch_store_list = lambda url: {"apps": [{"id": k, "package": {"git": "x"}} for k in CAT]}
+a.fetch_store_list = lambda url, *_a, **_k: {"apps": [{"id": k, "package": {"git": "x"}} for k in CAT]}
 
 r = put(json.dumps({**prof(id="verein-neu"), "title": "Neuer Titel"}))
 ok("gleiche id ersetzt das Profil und sagt es", r.get("ok") and "replaces" in r["message"]

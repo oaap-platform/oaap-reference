@@ -38,6 +38,7 @@ python3 test/test_data_twin.py
 python3 test/test_broker_profile.py  # Identity-Teil braucht flask
 python3 test/test_mqtt_apps.py       # MQTT für Apps (RFC-0162)
 python3 test/test_app_content.py     # Inhalte und Einrichtung aus einer App (RFC-0161)
+python3 test/test_build_context.py   # Leserechte beim Bauen einer App (Linux)
 python3 test/test_full_names.py      # Gateway nennt jeden Dienst mit vollem Namen (CS 1325)
 python3 test/test_event_relay.py     # Identity-Teil braucht flask
 

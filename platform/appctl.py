@@ -17521,6 +17521,53 @@ def rebuild_instance(name, who="root", role="server_admin", back=False, say=prin
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _tight_mode(path):
+    """The mode `path` lacks for a container that runs as an ordinary user,
+    or None. A symbolic link is nothing of the package's own: never followed,
+    never changed."""
+    st = os.lstat(path)
+    if stat.S_ISDIR(st.st_mode):
+        want = st.st_mode | 0o555
+    elif stat.S_ISREG(st.st_mode):
+        want = st.st_mode | (0o555 if st.st_mode & 0o100 else 0o444)
+    else:
+        return None
+    return stat.S_IMODE(want) if want != st.st_mode else None
+
+
+@contextlib.contextmanager
+def readable_context(ctx):
+    """The directory to build an app image from -- around EVERY
+    docker_build_cmd (install, store update, restore, rebuild).
+
+    COPY bakes the modes the files have on this node into the image. A
+    package fetched under a strict umask, or copied here with 0600, gives an
+    app that runs as its own user files it cannot read ("can't open file
+    '/srv/app.py': Permission denied", a restart loop; seen 2026-09-09 and
+    2026-11-11). Then, and only then, the build runs from a copy whose
+    entries everybody may read, as a plain checkout has them. The source
+    keeps its modes: it may be somebody's own folder. Bits are only added.
+    """
+    tight = [d for d, _dirs, files in os.walk(ctx)
+             if (d != ctx and _tight_mode(d) is not None)
+             or any(_tight_mode(os.path.join(d, n)) is not None for n in files)]
+    if not tight:
+        yield ctx
+        return
+    tmp = tempfile.mkdtemp(prefix="oaap-build-")
+    try:
+        copy = os.path.join(tmp, "ctx")
+        shutil.copytree(ctx, copy, symlinks=True)
+        for d, _dirs, files in os.walk(copy):
+            for p in [d] + [os.path.join(d, n) for n in files]:
+                mode = _tight_mode(p)
+                if mode is not None:
+                    os.chmod(p, mode)
+        yield copy
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def docker_build_cmd(tag, ctx):
     """The one `docker build` of an app image -- install, store update,
     restore and rebuild (two paths, one rule). A Dockerfile that upgrades
@@ -17591,7 +17638,8 @@ def _rebuild_steps(name, inst, reg, services, built, tmp, tid, who, role, say):
     for p in plan:
         if p["s"] in built:
             say(f"Building {p['target']} on {p['ref']} ...")
-            ok, why = _docker_ok(docker_build_cmd(p["target"], p["ctx"]))
+            with readable_context(p["ctx"]) as ctx:
+                ok, why = _docker_ok(docker_build_cmd(p["target"], ctx))
             if not ok:
                 _docker_ok(["docker", "tag", _prev_tag(name, p["svc"]), p["target"]])
                 _rebuild_record(name, {"at": _iso_now(), "state": "build-failed",
@@ -38755,7 +38803,8 @@ def _install_from_dir(pkg, args, source):
         if app["type"] == "native" or svc.get("build"):
             img = instance_image(name, sname if multi else "", app["version"])
             print(f"Building {img} on this node ...")
-            run(docker_build_cmd(img, os.path.join(pkg, svc.get("build", "."))))
+            with readable_context(os.path.join(pkg, svc.get("build", "."))) as ctx:
+                run(docker_build_cmd(img, ctx))
             build = svc.get("build", "")
             # RFC-0071 §3: the base this build used -- the node's local image
             # of the FROM reference, read right after the build.
@@ -55355,7 +55404,8 @@ def _deploy_from_registry(name, inst):
         for s in services:
             if is_built_image(s["image"]):
                 print(f"Building {s['image']} ...")
-                run(docker_build_cmd(s["image"], os.path.join(pkg, s.get("build") or ".")))
+                with readable_context(os.path.join(pkg, s.get("build") or ".")) as ctx:
+                    run(docker_build_cmd(s["image"], ctx))
                 s["base"] = images.base_record(os.path.join(pkg, s.get("build") or "."))
             else:
                 print(f"Pulling {s['image']} ...")
