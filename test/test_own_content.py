@@ -11,10 +11,13 @@
 
 Aufruf: python3 test/test_own_content.py
 """
+import base64
+import io
 import json
 import os
 import sys
 import tempfile
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.environ["OAAP_DATA_DIR"] = tempfile.mkdtemp(prefix="oaap-own-content-")
@@ -210,6 +213,95 @@ ok("… ohne Erlaubnis des Betreibers (kein Programm) und ohne eigenes Rezept",
 zu_viele = json.loads(json.dumps(job("content-read", id="werkstatt")[2]["content"]))
 zu_viele.update(id="zwei-auf-einmal", body={"v": 1, "assistants": ASSI["body"]["assistants"] * 2})
 ok("KÖDER zwei Assistenten in einer Vorlage", not job("content-upload", file=json.dumps(zu_viele))[0])
+
+print("=== Inhaltspaket (Stufe 3) ===")
+KOPF = {"package": "oaap.content-package/1", "id": "werkstatt", "version": "1.0.0", "title": "Werkstattpaket", "summary": "Flow und Prozess"}
+PFLOW = dict(json.loads(DATEI), id="p-boden", version="1.0.0", title="Paketboden")
+PROZ = {"content": oc.ac.FORMAT, "type": "case-process", "id": "p-ablauf", "version": "1.0.0", "title": "Ablauf",
+        "params": {"THEMA": {"kind": "text", "label": "Instanz der App"}}, "body": "<bpmn/>"}
+
+
+def zipped(files=None, kopf=None, top="", raw=()):
+    m = {"oaap-content.json": json.dumps(dict(KOPF, **(kopf or {}))), "content/01-flow.json": json.dumps(PFLOW),
+         "content/02-prozess.json": json.dumps(PROZ), "README.md": "x"}
+    m.update(files or {})
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z:
+        for k, t in m.items():
+            if t is not None:
+                z.writestr(top + k, t)
+        for i, t in raw:
+            z.writestr(i, t)
+    return b.getvalue()
+
+
+def lade(raw, **kw):
+    return job("content-upload", zip=base64.b64encode(raw).decode(), **dict(Z, **kw))
+
+
+VG = {"content_types": [{"type": "case-process", "title": "Prozess für Vorgänge", "runs_code": False}]}
+good, msg, _ = lade(zipped())
+ok("hochgeladen: zwei Inhalte und ein Paket", good and "2 Inhalten" in msg and {c["id"] for c in oc.listing(a.own_content_root("t-zwei"))}
+   == {"p-boden", "p-ablauf"}, msg)
+ok("dasselbe noch einmal: unverändert", "unverändert" in lade(zipped())[1])
+p = rv.own_packages(sicht(), "zwei", "tenant_admin")[0]
+ok("ohne empfangende App: nicht benutzbar, mit dem Namen der Art", not p["usable"] and "case-process" in p["why"], p)
+r = a.load_registry()
+r["instances"]["zwei-faelle"] = inst("t-zwei", "faelle", "vorgaenge", **VG)
+a.save_registry(r)
+v = sicht()
+p = rv.own_packages(v, "zwei", "tenant_admin")[0]
+ok("mit ihr: benutzbar, und nichts davon im anderen Mandanten", p["usable"] and p["recipe"] == "eigenpaket-werkstatt"
+   and not rv.own_packages(v, "eins", "server_admin"), p)
+rdoc = json.load(open(a.tenant_recipe_path("eigenpaket-werkstatt", "t-zwei"), encoding="utf-8"))
+ok("das Rezept macht der Knoten: je App ein Bedarf, je Inhalt ein Schritt, gleiche Werte einmal", tr.recipe_problems(rdoc) == []
+   and set(rdoc["needs"]) == {"ziel_node_red", "ziel_vorgaenge"} and set(rdoc["params"]) == {"thema", "grenze", "geaendert"}
+   and [s["items"][0]["id"] for s in rdoc["steps"]] == ["p-boden", "p-ablauf"], rdoc)
+PW = {"params": {"ziel_node_red": "nr", "ziel_vorgaenge": "faelle", "thema": "saal"}, "recipe": "eigenpaket-werkstatt"}
+TEN["t-zwei"]["tenant_admin_may"] = []
+good, msg, _ = job("run", **PW, **Z)
+ok("KÖDER eine der Arten ist ein Programm und nicht erlaubt: nichts geschah", not good and "Flow für Node-RED" in msg and not door, msg)
+ok("KÖDER die Freigabe des einzelnen Pakets gibt es nicht", not a.tenant_recipe_release("t-zwei", "recipe:eigenpaket-werkstatt", True)[0])
+TEN["t-zwei"]["tenant_admin_may"] = ["content:nodered-flow"]
+good, msg, ex = job("run", **PW, **Z)
+ok("erlaubt: beide Apps bekommen ihren Teil", good and set(door) == {("zwei-nr", "p-boden@eigen"), ("zwei-faelle", "p-ablauf@eigen")}
+   and door[("zwei-faelle", "p-ablauf@eigen")]["params"] == {"THEMA": "saal"}, (msg, door))
+lauf = ex.get("run")
+ok("KÖDER ein Inhalt eines Pakets geht nicht allein und wird nicht einzeln ersetzt", not job("content-delete", id="p-boden", **Z)[0]
+   and not job("content-upload", file=json.dumps(dict(PFLOW, version="9.0.0")), **Z)[0])
+good, msg, _ = lade(zipped({"content/01-flow.json": json.dumps(dict(PFLOW, title="Anders"))}, {"version": "1.1.0"}))
+ok("KÖDER ein geänderter Inhalt ohne höhere Fassung", not good and "Anders" in msg, msg)
+neu = zipped({"content/01-flow.json": json.dumps(dict(PFLOW, title="Anders", version="1.1.0")), "content/02-prozess.json": None}, {"version": "1.1.0"})
+ok("neue Fassung ersetzt das Ganze", lade(neu)[0] and {c["id"] for c in oc.listing(a.own_content_root("t-zwei"))} == {"p-boden"})
+ok("„neuer Stand vorhanden“ am Lauf", any("1.1.0" in (x.get("newer") or "") for x in rv.runs_for(sicht(), "zwei")))
+ok("KÖDER das alte Paket danach", not lade(zipped())[0])
+ok("zurücknehmen nimmt aus beiden Apps", job("rollback", run=lauf, **Z)[0] and not door, door)
+ok("löschen nimmt die Inhalte mit; im fremden Mandanten nicht", not job("package-delete", id="werkstatt")[0]
+   and job("package-delete", id="werkstatt", **Z)[0] and not oc.listing(a.own_content_root("t-zwei"))
+   and a.own_recipe_file("t-zwei", "eigenpaket-werkstatt") is None)
+ok("ein Ordner um alles ist erlaubt", oc.read_package(zipped(top="paket/"))[2] == "")
+job("content-upload", file=json.dumps(dict(PFLOW)), **Z)
+good, msg, _ = lade(zipped())
+ok("KÖDER die Kennung trägt schon ein eigener Inhalt: nichts vom Paket bleibt", not good and "p-boden" in msg
+   and {c["id"] for c in oc.listing(a.own_content_root("t-zwei"))} == {"p-boden"} and not oc.packages(a.own_content_root("t-zwei")), msg)
+job("content-delete", id="p-boden", **Z)
+LINK = zipfile.ZipInfo("content/09.json")
+LINK.external_attr = 0o120777 << 16
+for label, raw, want in (
+        ("mit eigenem Rezept", zipped({"setup/x.json": "{}"}), "gehört nicht"), ("Pfad nach außen", zipped({"content/../../x.json": "{}"}), "gehört nicht"),
+        ("Rückstrich", zipped({"content/..\\x.json": "{}"}), "gehört nicht"), ("Verknüpfung", zipped(raw=[(LINK, "/etc/passwd")]), "Verknüpfung"),
+        ("ohne Kopf", zipped({"oaap-content.json": None}), "fehlt"), ("kaputt", b"PK\x03\x04" + b"x" * 40, "nicht lesbar"),
+        ("Bombe", zipped({"content/03.json": "0" * (30 * 1024 * 1024)}), "größer"), ("kein Inhalt", zipped({"content/01-flow.json": None, "content/02-prozess.json": None}), "keinen Inhalt"),
+        ("Kennwort", zipped({"content/01-flow.json": json.dumps(PFLOW).replace("return null;", f"password='{KENNWORT}'")}), "Rechnen"),
+        ("gleicher Name, andere Vorgabe", zipped({"content/02-prozess.json": json.dumps(dict(PROZ, params={"THEMA": {"kind": "text", "label": "x", "default": "y"}}))}), "THEMA"),
+        ("doppelte Kennung", zipped({"content/03.json": json.dumps(PROZ)}), "zweimal"), ("lange Kennung", zipped(kopf={"id": "a" * 31}), "Kennung"),
+        ("fremdes Feld", zipped(kopf={"recipe": {}}), "recipe"), ("21 Inhalte", zipped({f"content/z{n}.json": "{}" for n in range(24)}), "höchstens")):
+    good, msg, _ = lade(raw)
+    ok(f"KÖDER Paket {label}", not good and want in msg and KENNWORT not in msg and not oc.packages(a.own_content_root("t-zwei")), msg)
+quelle = "".join(open(os.path.join(HERE, "..", "platform", f), encoding="utf-8").read()
+                 for f in ("appctl.py", "services/app_content.py", "services/own_content.py", "services/tenant_recipe.py",
+                           "services/portal/app.py", "services/portal/recipe_view.py"))
+ok("der Code der Plattform nennt keine der beiden Arten", '"nodered-flow"' not in quelle and "case-process" not in quelle)
 
 print("=== Grenzen ===")
 klein = {"content": oc.ac.FORMAT, "type": "nodered-flow", "version": "1.0.0", "title": "k", "body": {"label": "k"}}

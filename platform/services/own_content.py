@@ -11,14 +11,20 @@ Docker:
     listing(root) / load(root, cid) / delete(root, cid)
     recipe_id(cid) / recipe(doc, app_id, app_title)
                                 the one-step recipe that sets it up
+    read_package(raw)           an uploaded ZIP -> (package, contents, sentence) (stage 3)
+    put_package(...) / load_package(root, pid) / packages(root) / delete_package(root, pid)
+    package_recipe(pkg, parts)  one recipe for all contents of a package
 
 The file format, its limits and the check against secrets are those of an
 app's content (app_content); only the origin differs, and with it who may
 use it (section 7.3) -- that is judged in appctl.
 """
+import io
 import json
 import os
 import re
+import zipfile
+import zlib
 
 import app_content as ac
 import tenant_build as tb
@@ -34,6 +40,14 @@ CHANGED = "geaendert"
 # node and the values for it, and the template brings the rest
 WIZARD_TYPE = "assistant-template"
 WIZARD_MAX = 64 * 1024
+# stage 3: a content package, and the recipe the node makes for it
+PACK_FORMAT = "oaap.content-package/1"
+PACK_FILE = "oaap-content.json"
+PACK_INDEX = "packages.json"
+PACK_PREFIX = "eigenpaket-"
+PACK_ID_MAX = 41 - len(PACK_PREFIX)
+PACK_MAX_BYTES = 4 * 1024 * 1024
+PACK_ALLOWED = ("README.md", "LICENSE")
 _AT = re.compile(r"^body(?:\.nodes|\.configs|\.assistants)?\[([^\]]*)\]\.?(.*)$")
 
 
@@ -143,6 +157,9 @@ def put(root, doc, by, now, origin="", grow=False):
     next version is counted here. An upload brings its own version and only
     a higher one replaces what is there."""
     have, idx = load(root, doc["id"]), _index(root)
+    if (idx.get(doc["id"]) or {}).get("package"):
+        return None, (f"„{(have or doc)['title']}“ gehört zum Paket {idx[doc['id']]['package']} und ändert sich nur mit ihm. "
+                      "Bitte eine andere Kennung wählen.")
     if have:
         if have["type"] != doc["type"]:
             return None, f"Die Kennung {doc['id']} trägt schon ein Inhalt einer anderen Art. Bitte eine andere wählen."
@@ -163,6 +180,11 @@ def put(root, doc, by, now, origin="", grow=False):
     return doc, f"„{doc['title']}“ {doc['version']} ist gespeichert."
 
 
+def package_of(root, cid):
+    """The package a content came with, or ''."""
+    return str((_index(root).get(cid) or {}).get("package") or "")
+
+
 def delete(root, cid):
     doc = load(root, cid)
     idx = _index(root)
@@ -181,7 +203,8 @@ def listing(root):
     out = []
     for cid, m in sorted(_index(root).items()):
         doc = load(root, cid)
-        row = {"id": cid, "by": m.get("by", ""), "at": m.get("at", ""), "origin": m.get("origin", "")}
+        row = {"id": cid, "by": m.get("by", ""), "at": m.get("at", ""), "origin": m.get("origin", ""),
+               "package": m.get("package", "")}
         out.append(dict(row, doc=doc, type=(doc or {}).get("type", ""), version=(doc or {}).get("version", ""),
                         title=(doc or {}).get("title", cid), summary=(doc or {}).get("summary", "")))
     return out
@@ -197,8 +220,31 @@ def recipe(doc, app_id, app_title=""):
     so a run can be told apart from a changed content by its digest."""
     if doc["type"] == WIZARD_TYPE or not app_id:
         return None
-    params, given, taken = {}, {}, {NEED, NEED + "_key", CHANGED, "label", "tenant", "selection"}
-    for i, (name, sp) in enumerate(sorted((doc.get("params") or {}).items())):
+    return _recipe(recipe_id(doc["id"]), doc, [(NEED, "inhalt", doc)], {NEED: {"app": app_id, "label": app_title or app_id}})
+
+
+def package_recipe(pkg, parts):
+    """`parts`: [(content, app_id, app_title)] in the order of the package.
+    One need per app, one step per content; a value two contents name alike is
+    asked once (read_package saw to it that both mean the same). None when no
+    content is set up by a step or one has no app."""
+    needs, rows = {}, []
+    for doc, app_id, title in parts:
+        if doc["type"] == WIZARD_TYPE:
+            continue
+        need = "ziel_" + re.sub(r"[^a-z0-9]", "_", str(app_id))[:26]
+        if not app_id or needs.get(need, {}).get("app", app_id) != app_id:
+            return None
+        needs[need] = {"app": app_id, "label": title or app_id}
+        rows.append((need, f"inhalt-{len(rows) + 1}", doc))
+    return _recipe(PACK_PREFIX + pkg["id"], pkg, rows, needs) if rows else None
+
+
+def _recipe(rid, head, rows, needs):
+    taken = {CHANGED, "label", "tenant", "selection"} | set(needs) | {n + "_key" for n in needs}
+    params, names, steps = {}, {}, []
+    wanted = {n: sp for _need, _sid, doc in rows for n, sp in (doc.get("params") or {}).items()}
+    for i, (name, sp) in enumerate(sorted(wanted.items())):
         if sp["kind"] == "text" and sp.get("default") == "":
             continue                     # may stay empty: a recipe's text may not, so the content's default counts
         p = name.lower()
@@ -212,15 +258,192 @@ def recipe(doc, app_id, app_title=""):
             spec["default"] = sp["default"]
         elif sp["kind"] != "bool":
             spec["required"] = True
-        params[p], given[name] = spec, "{" + p + "}"
+        params[p], names[name] = spec, "{" + p + "}"
     params[CHANGED] = {"kind": "word", "default": "stop",
                        "label": "Wenn jemand das Eingerichtete von Hand geändert hat: stop (anhalten), keep (so lassen) "
                                 "oder beside (die neue Fassung ausgeschaltet daneben legen)"}
-    out = {"recipe": "oaap.tenant-recipe/1", "id": recipe_id(doc["id"]), "version": doc["version"],
-           "title": doc["title"], "needs": {NEED: {"app": app_id, "label": app_title or app_id}}, "params": params,
-           "steps": [{"id": "inhalt", "type": "app.setup", "name": "{" + NEED + "}",
-                      "items": [{"kind": "content", "type": doc["type"], "id": doc["id"], "params": given,
-                                 "changed": "{" + CHANGED + "}"}]}]}
-    if doc.get("summary"):
-        out["description"] = doc["summary"]
+    for need, sid, doc in rows:
+        steps.append({"id": sid, "type": "app.setup", "name": "{" + need + "}",
+                      "items": [{"kind": "content", "type": doc["type"], "id": doc["id"],
+                                 "params": {n: names[n] for n in sorted(doc.get("params") or {}) if n in names},
+                                 "changed": "{" + CHANGED + "}"}]})
+    out = {"recipe": "oaap.tenant-recipe/1", "id": rid, "version": head["version"], "title": head["title"],
+           "needs": needs, "params": params, "steps": steps}
+    if head.get("summary"):
+        out["description"] = head["summary"]
     return out
+
+
+# --- content packages (stage 3) ----------------------------------------------
+
+def is_package(raw):
+    return raw[:4] == b"PK\x03\x04"
+
+
+def _member(z, info, limit):
+    """At most `limit` bytes, whatever the entry says about its size."""
+    with z.open(info) as f:
+        data = f.read(limit + 1)
+    return data if len(data) <= limit else None
+
+
+def _pack_names(z):
+    """-> ({name inside the package: entry}, sentence)."""
+    infos = [i for i in z.infolist() if not i.is_dir()]
+    if len(infos) > ac.MAX_CONTENTS + 1 + len(PACK_ALLOWED):
+        return None, f"Ein Inhaltspaket hat höchstens {ac.MAX_CONTENTS} Inhalte."
+    names = [i.filename for i in infos]
+    top = names[0].split("/", 1)[0] + "/" if names else ""
+    root = top if PACK_FILE not in names and all(n.startswith(top) for n in names) else ""
+    out = {}
+    for i in infos:
+        n = i.filename[len(root):]
+        if i.flag_bits & 1 or (i.external_attr >> 28) == 0xA:
+            return None, "Verschlüsselte Dateien und Verknüpfungen nimmt ein Inhaltspaket nicht an."
+        if n in out:
+            return None, f"Die Datei {n[:80]} steht zweimal im Paket."
+        if n not in (PACK_FILE,) + PACK_ALLOWED and not re.match(r"^content/[A-Za-z0-9][A-Za-z0-9._-]{0,80}\.json$", n):
+            return None, (f"Die Datei „{n[:80]}“ gehört nicht in ein Inhaltspaket: {PACK_FILE}, content/<name>.json, "
+                          "README.md, LICENSE. Eine eigene Einrichtung bringt nur eine App mit.")
+        out[n] = i
+    return (out, "") if PACK_FILE in out else (None, f"Im Archiv fehlt {PACK_FILE}.")
+
+
+def read_package(raw):
+    """-> (package, [contents in order], sentence). Read in memory, nothing is
+    unpacked. The package is data; its bodies are judged by their receivers."""
+    no = lambda why: (None, [], why)                                                                  # noqa: E731
+    if len(raw) > PACK_MAX_BYTES:
+        return no(f"Das Paket ist größer als {PACK_MAX_BYTES // (1024 * 1024)} MB.")
+    docs = []
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            names, why = _pack_names(z)
+            if why:
+                return no(why)
+            head = _member(z, names[PACK_FILE], 64 * 1024)
+            pkg = json.loads((head or b"").decode("utf-8-sig"))
+            for n in sorted(x for x in names if x.startswith("content/")):
+                data = _member(z, names[n], ac.MAX_BYTES)
+                doc, why = read_file(data) if data is not None else (None, f"größer als {ac.MAX_BYTES // 1024} KB.")
+                if why:
+                    return no(f"{n}: {why}")
+                docs.append(doc)
+    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, EOFError, zlib.error):
+        return no("Das ZIP-Archiv ist nicht lesbar.")
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return no(f"{PACK_FILE} ist kein JSON in UTF-8.")
+    if not isinstance(pkg, dict) or pkg.get("package") != PACK_FORMAT:
+        return no(f"Das ist kein Inhaltspaket ({PACK_FORMAT}).")
+    extra = sorted(set(pkg) - {"package", "id", "version", "title", "summary"})
+    if extra:
+        return no(f"{PACK_FILE}: das Feld „{str(extra[0])[:40]}“ gibt es nicht.")
+    if not tb.ID_RE.match(str(pkg.get("id") or "")) or len(pkg["id"]) > PACK_ID_MAX:
+        return no(f"{PACK_FILE}: „id“ ist eine kurze klein geschriebene Kennung (höchstens {PACK_ID_MAX} Zeichen).")
+    if not tb.VERSION_RE.match(str(pkg.get("version") or "")):
+        return no(f"{PACK_FILE}: „version“ hat die Form 1.0.0.")
+    if not isinstance(pkg.get("title"), str) or not 1 <= len(pkg["title"].strip()) <= 120:
+        return no(f"{PACK_FILE}: „title“ hat 1 bis 120 Zeichen.")
+    if not isinstance(pkg.get("summary", ""), str) or len(pkg.get("summary", "")) > 400:
+        return no(f"{PACK_FILE}: „summary“ hat höchstens 400 Zeichen.")
+    if ac.secrets_in(pkg):
+        return no(f"In {PACK_FILE} steht ein Kennwort oder ein Schlüssel. Ein Inhalt trägt keine Geheimnisse.")
+    if not docs:
+        return no("Das Paket enthält keinen Inhalt (content/<name>.json).")
+    seen, values = set(), {}
+    for d in docs:
+        if d["id"] in seen:
+            return no(f"Die Kennung {d['id']} steht zweimal im Paket.")
+        seen.add(d["id"])
+        for n, sp in (d.get("params") or {}).items():
+            if values.setdefault(n, (sp["kind"], sp.get("default"))) != (sp["kind"], sp.get("default")):
+                return no(f"Der Wert {n} steht in zwei Inhalten mit verschiedener Art oder Vorgabe. "
+                          "Gleiche Namen meinen dasselbe; bitte einen umbenennen.")
+    if len(values) > 30:
+        return no("Ein Paket fragt höchstens 30 Werte.")
+    return dict({k: pkg[k] for k in ("id", "version")}, title=pkg["title"].strip(),
+                summary=pkg.get("summary", "").strip()), docs, ""
+
+
+def _packs(root):
+    try:
+        with open(os.path.join(root, PACK_INDEX), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def packages(root):
+    return [dict(p, id=pid) for pid, p in sorted(_packs(root).items())]
+
+
+def load_package(root, pid):
+    """-> (package, its contents in order); (None, []) when a part is gone."""
+    p = _packs(root).get(str(pid or ""))
+    if not isinstance(p, dict):
+        return None, []
+    docs = [load(root, c) for c in p.get("contents") or []]
+    return (dict(p, id=pid), docs) if docs and all(docs) else (None, [])
+
+
+def put_package(root, pkg, docs, by, now, origin=""):
+    """Store a package and its contents, all or nothing -> (package, sentence)."""
+    pid, idx, packs = pkg["id"], _index(root), _packs(root)
+    have, old = load_package(root, pid)
+    was = {d["id"]: d for d in old}
+    if have:
+        same = all(have.get(k) == pkg.get(k) for k in ("title", "summary")) and old == docs
+        if same and have["version"] == pkg["version"]:
+            return have, f"Das Paket „{have['title']}“ {have['version']} liegt schon unverändert da."
+        if _vkey(pkg["version"]) <= _vkey(have["version"]):
+            return None, (f"Das Paket „{have['title']}“ liegt schon in Fassung {have['version']} da. Ein geändertes Paket "
+                          "braucht eine höhere Fassung, oder das vorhandene wird vorher gelöscht.")
+    for d in docs:
+        if d["id"] in idx and idx[d["id"]].get("package") != pid:
+            return None, (f"Die Kennung {d['id']} trägt schon ein anderer eigener Inhalt. Bitte ihn vorher löschen "
+                          "oder das Paket mit anderen Kennungen bauen.")
+        w = was.get(d["id"])
+        if w and w["type"] != d["type"]:
+            return None, f"Der Inhalt {d['id']} hat in der neuen Fassung eine andere Art."
+        if w and w != d and _vkey(d["version"]) <= _vkey(w["version"]):
+            return None, f"Der Inhalt „{d['title']}“ ist geändert, trägt aber keine höhere Fassung als {w['version']}."
+    gone = [c for c, m in idx.items() if m.get("package") == pid and c not in {d["id"] for d in docs}]
+    if len(idx) - len(gone) + sum(d["id"] not in idx for d in docs) > MAX_OWN:
+        return None, f"Höchstens {MAX_OWN} eigene Inhalte je Mandant."
+    os.makedirs(root, mode=0o750, exist_ok=True)
+    for d in docs:
+        _write(os.path.join(root, d["id"] + ".json"), encode(d))
+        idx[d["id"]] = {"by": by, "at": now, "origin": origin, "package": pid}
+    for c in gone:
+        idx.pop(c)
+    packs[pid] = {"version": pkg["version"], "title": pkg["title"], "summary": pkg["summary"],
+                  "contents": [d["id"] for d in docs], "by": by, "at": now, "origin": origin}
+    _write(os.path.join(root, INDEX), json.dumps(idx, ensure_ascii=False, indent=1).encode("utf-8"))
+    _write(os.path.join(root, PACK_INDEX), json.dumps(packs, ensure_ascii=False, indent=1).encode("utf-8"))
+    for c in gone:
+        _unlink(os.path.join(root, c + ".json"))
+    return dict(packs[pid], id=pid), (f"Das Paket „{pkg['title']}“ {pkg['version']} ist gespeichert, mit {len(docs)} "
+                                      f"{'Inhalt' if len(docs) == 1 else 'Inhalten'}.")
+
+
+def _unlink(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def delete_package(root, pid):
+    packs, idx = _packs(root), _index(root)
+    p = packs.pop(str(pid or ""), None)
+    if p is None:
+        return None
+    mine = [c for c, m in idx.items() if m.get("package") == pid]
+    for c in mine:
+        idx.pop(c)
+    _write(os.path.join(root, PACK_INDEX), json.dumps(packs, ensure_ascii=False, indent=1).encode("utf-8"))
+    _write(os.path.join(root, INDEX), json.dumps(idx, ensure_ascii=False, indent=1).encode("utf-8"))
+    for c in mine:
+        _unlink(os.path.join(root, c + ".json"))
+    return dict(p, id=pid, contents=mine)

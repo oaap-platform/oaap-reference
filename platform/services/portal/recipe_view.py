@@ -597,6 +597,28 @@ def own_contents(view, label, role):
     return out
 
 
+def own_packages(view, label, role):
+    """RFC-0161 Stufe 3: die hochgeladenen Inhaltspakete. Nutzbar, wenn jede Art darin es ist."""
+    out = []
+    for p in ((view or {}).get("own_packages") or {}).get(label) or []:
+        p = dict(p, usable=False, why="")
+        if p.get("problem"):
+            p["why"] = p["problem"]
+        elif all(c.get("wizard") for c in p.get("contents") or []):
+            p["why"] = "die Vorlagen stehen unter „Assistenten“"
+            p["wizard"] = True
+        elif p.get("lacking"):
+            p["why"] = "in diesem Mandanten nimmt noch keine App an: " + ", ".join(p["lacking"])
+        elif role != "server_admin" and not p.get("allowed"):
+            p["why"] = "enthält eigenen Programmcode; der Betreiber erlaubt diese Art einmal je Mandant"
+            p["ask"] = (f"Bitte erlaube unserem Mandanten eigene Inhalte der Art „{p.get('type_title')}“ ("
+                        + ", ".join(f"content:{t}" for t in p.get("refused_types") or []) + ").")
+        else:
+            p["usable"] = bool(p.get("recipe"))
+        out.append(p)
+    return out
+
+
 def own_assistants(view, label, role):
     """Die eigenen Vorlagen für Assistenten, je mit dem Weg wie „Aus Datei“."""
     out = []

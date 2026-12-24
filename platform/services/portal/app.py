@@ -19850,6 +19850,7 @@ RECIPE_VIEW_FILE = "/apps-registry/recipe-view.json"
 
 
 OWN_CONTENT_MAX = 1024 * 1024
+OWN_PACKAGE_MAX = 4 * 1024 * 1024
 
 
 def _recipe_view():
@@ -19975,6 +19976,26 @@ gibt Rezepte frei; brauchst Du eines, frag ihn.</p>{% endif %}
 </div>
 <div class="card" id="inhalte" style="overflow-x:auto;padding:.4rem 1.4rem">
 <h2>Eigene Inhalte</h2>
+{% if packs %}
+<h3>Inhaltspakete</h3>
+<table>
+  <tr><th>Paket</th><th>Herkunft</th><th></th></tr>
+  {% for p in packs %}
+  <tr>
+    <td><strong>{{ p.title }}</strong> <span class="muted">{{ p.version }} · {{ p.id }}</span>
+      {% if p.summary %}<br><span class="muted">{{ p.summary }}</span>{% endif %}
+      {% for c in p.contents %}<br><span class="muted">– {{ c.title }} {{ c.version }}, {{ c.type_title or c.type }}{% if c.runs_code %}, enthält eigenen Programmcode{% endif %}</span>{% endfor %}
+      {% if p.why %}<br><span class="{{ 'err' if p.problem else 'muted' }}">{{ p.why }}</span>{% endif %}
+      {% if p.wizard %} <a class="rowaction" href="/assistenten#eigene">Öffnen</a>{% endif %}
+      {% if p.ask %}<form method="post" action="/einrichten/anfrage"><input type="hidden" name="text" value="{{ p.ask }}"><button class="rowaction">Beim Betreiber anfragen</button></form>{% endif %}</td>
+    <td>{{ p.origin }}<br><span class="muted">{{ p.by }}, {{ p.at[:16]|replace('T', ' ') }}</span></td>
+    <td>{% if p.usable %}<a class="btn" href="/einrichten/rezept/{{ p.recipe }}">Was fehlt noch?</a>{% endif %}
+      <form method="post" action="/einrichten/inhalte/package-delete" style="display:inline" onsubmit="return confirm('Dieses Paket mit seinen Inhalten löschen? Was damit eingerichtet wurde, bleibt.')"><input type="hidden" name="id" value="{{ p.id }}"><button class="rowaction">Löschen</button></form></td>
+  </tr>
+  {% endfor %}
+</table>
+<h3>Einzelne Inhalte</h3>
+{% endif %}
 <p class="muted">Vorlagen, die Ihr selbst hochladet oder aus einer App speichert, zum Beispiel ein Flow aus
 Node-RED oder ein Assistent. Mit der Datei lassen sie sich in einem anderen Mandanten wieder hochladen.</p>
 {% if own %}
@@ -19990,7 +20011,7 @@ Node-RED oder ein Assistent. Mit der Datei lassen sie sich in einem anderen Mand
     <td>{{ c.origin }}<br><span class="muted">{{ c.by }}, {{ c.at[:16]|replace('T', ' ') }}</span></td>
     <td>{% if c.usable and c.recipe %}<a class="btn" href="/einrichten/rezept/{{ c.recipe }}">Was fehlt noch?</a>{% endif %}
       <form method="post" action="/einrichten/inhalte/content-read" style="display:inline"><input type="hidden" name="id" value="{{ c.id }}"><button class="rowaction">Datei holen</button></form>
-      <form method="post" action="/einrichten/inhalte/content-delete" style="display:inline" onsubmit="return confirm('Diesen Inhalt löschen? Was damit eingerichtet wurde, bleibt.')"><input type="hidden" name="id" value="{{ c.id }}"><button class="rowaction">Löschen</button></form></td>
+      {% if c.package %}<span class="muted">gehört zum Paket {{ c.package }}</span>{% else %}<form method="post" action="/einrichten/inhalte/content-delete" style="display:inline" onsubmit="return confirm('Diesen Inhalt löschen? Was damit eingerichtet wurde, bleibt.')"><input type="hidden" name="id" value="{{ c.id }}"><button class="rowaction">Löschen</button></form>{% endif %}</td>
   </tr>
   {% endfor %}
 </table>
@@ -20014,9 +20035,9 @@ Node-RED oder ein Assistent. Mit der Datei lassen sie sich in einem anderen Mand
 {% endif %}
 <h3>Hochladen</h3>
 <form method="post" action="/einrichten/inhalte/content-upload" enctype="multipart/form-data">
-  <input type="file" name="datei" accept="application/json,.json" aria-label="Inhaltsdatei" required>
+  <input type="file" name="datei" accept="application/json,.json,application/zip,.zip" aria-label="Inhaltsdatei oder Inhaltspaket" required>
   <button class="btn">Hochladen</button>
-  <span class="muted">Höchstens 1 MB. Eine Datei mit Kennwörtern oder Schlüsseln wird abgelehnt.</span>
+  <span class="muted">Eine Inhaltsdatei (.json, höchstens 1 MB) oder ein Inhaltspaket aus dem Marktplatz (.zip, höchstens 4 MB). Eine Datei mit Kennwörtern oder Schlüsseln wird abgelehnt.</span>
 </form>
 </div>
 <div class="card" id="anfragen" style="overflow-x:auto;padding:.4rem 1.4rem">
@@ -20201,6 +20222,7 @@ def recipe_page():
     return page(RECIPE_LIST_BODY, "Einrichten", "setup", label=label, role=role,
                 recipes=[r for r in recipe_view.recipes_for(rv, label, role) if not r.get("own")],
                 own=recipe_view.own_contents(rv, label, role),
+                packs=recipe_view.own_packages(rv, label, role),
                 pieces=[dict(p, value=recipe_view.piece_value(p)) for p in (job or {}).get("pieces") or []],
                 runs=recipe_view.runs_for(rv, label),
                 requests=recipe_view.requests_for(rv, label),
@@ -20236,19 +20258,23 @@ def own_content_page(op):
     args, bad = {"tenant": label}, ""
     if op == "content-upload":
         up = request.files.get("datei")
-        raw = up.read(OWN_CONTENT_MAX + 1) if up else b""
-        if not raw or len(raw) > OWN_CONTENT_MAX:
-            bad = "Die Datei ist größer als 1 MB." if raw else "Keine Datei gewählt."
-        try:
-            args["file"] = raw.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            bad = bad or "Die Datei ist kein JSON in UTF-8."
+        raw = up.read(OWN_PACKAGE_MAX + 1) if up else b""
+        pack = raw[:4] == b"PK\x03\x04"            # RFC-0161 Stufe 3; gelesen und geprüft wird es erst am Host
+        if not raw or len(raw) > (OWN_PACKAGE_MAX if pack else OWN_CONTENT_MAX):
+            bad = f"Die Datei ist größer als {4 if pack else 1} MB." if raw else "Keine Datei gewählt."
+        elif pack:
+            args["zip"] = base64.b64encode(raw).decode("ascii")
+        else:
+            try:
+                args["file"] = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                bad = "Die Datei ist weder ein JSON in UTF-8 noch ein Inhaltspaket (.zip)."
     elif op == "content-save":
         hit = recipe_view.piece_of(request.form.get("piece"))
         bad = "" if hit else "Bitte auswählen, was gespeichert werden soll."
         args.update(zip(("instance", "type", "piece"), hit or ()),
                     **{k: request.form.get(k, "").strip()[:400] for k in ("id", "title", "summary")})
-    elif op in ("content-read", "content-delete"):
+    elif op in ("content-read", "content-delete", "package-delete"):
         args["id"] = request.form.get("id", "")[:64]
     elif op != "content-pieces":
         return "Unbekannt.", 404

@@ -37,6 +37,7 @@ tiles yet; role `public` supported but discouraged.
 """
 
 import argparse
+import base64
 import contextlib
 import datetime
 import getpass
@@ -14381,12 +14382,45 @@ def _own_recipe_doc(tid, cid, types=None):
     return own_content.recipe(doc, app, k.get("title", "")), doc
 
 
+def _own_package_doc(tid, pid, types=None):
+    """RFC-0161 stage 3: -> (recipe for all contents, package, contents)."""
+    pkg, docs = own_content.load_package(own_content_root(tid), pid)
+    if not pkg:
+        return None, None, []
+    types = own_content_types(tid) if types is None else types
+    parts = []
+    for d in docs:
+        k = types.get(d["type"]) or {}
+        parts.append((d, k.get("app_id") or app_content.NAMED_TYPES.get(d["type"], ""), k.get("title", "")))
+    return own_content.package_recipe(pkg, parts), pkg, docs
+
+
+def is_own_recipe(rid):
+    return str(rid or "").startswith((own_content.PREFIX, own_content.PACK_PREFIX))
+
+
+def _own_package_row(tid, t, pkg, docs, types):
+    """A package as a person sees it: usable when every type in it is."""
+    rows = [_own_content_row(tid, t, d, types) for d in docs]
+    steps = [r for r in rows if not r["wizard"]]
+    return {"id": pkg["id"], "title": pkg["title"], "version": pkg["version"], "summary": pkg.get("summary", ""),
+            "by": pkg.get("by", ""), "at": pkg.get("at", ""), "origin": pkg.get("origin", ""),
+            "type_title": ", ".join(sorted({r["type_title"] for r in steps if not r["allowed"]})),
+            "runs_code": any(r["runs_code"] for r in steps), "allowed": all(r["allowed"] for r in steps),
+            "refused_types": sorted({r["type"] for r in steps if not r["allowed"]}),
+            "lacking": sorted({r["type_title"] for r in steps if not r["receivers"]}),
+            "receivers": ["ja"] if steps and all(r["receivers"] for r in steps) else [], "wizard": False, "contents": rows}
+
+
 def own_recipe_file(tid, rid):
-    """The generated recipe of an own content as a file, written again only
-    when it differs; None when there is no such content."""
-    if not str(rid).startswith(own_content.PREFIX):
+    """The generated recipe of an own content or package as a file, written
+    again only when it differs; None when there is no such content."""
+    if not is_own_recipe(rid):
         return None
-    doc, _c = _own_recipe_doc(tid, rid[len(own_content.PREFIX):])
+    if rid.startswith(own_content.PACK_PREFIX):
+        doc = _own_package_doc(tid, rid[len(own_content.PACK_PREFIX):])[0]
+    else:
+        doc = _own_recipe_doc(tid, rid[len(own_content.PREFIX):])[0]
     if doc is None:
         return None
     folder = os.path.join(own_content_root(tid), "recipes")
@@ -14408,11 +14442,16 @@ def own_recipe_meta(doc, tid):
     """The row of the own content when `doc` is, in content, the recipe the
     node generates for it now; else None."""
     rid = str((doc or {}).get("id") or "")
-    if not tid or not rid.startswith(own_content.PREFIX) or \
+    if not tid or not is_own_recipe(rid) or \
             os.path.isfile(os.path.join(RECIPE_DIR, rid + ".json")) or \
             os.path.isfile(os.path.join(SHIPPED_RECIPE_DIR, rid + ".json")):
         return None
     types = own_content_types(tid)
+    if rid.startswith(own_content.PACK_PREFIX):
+        have, pkg, docs = _own_package_doc(tid, rid[len(own_content.PACK_PREFIX):], types)
+        if have is None or have != doc:
+            return None
+        return _own_package_row(tid, load_tenants().get(tid) or {}, pkg, docs, types)
     have, content = _own_recipe_doc(tid, rid[len(own_content.PREFIX):], types)
     if have is None or have != doc:
         return None
@@ -14531,6 +14570,31 @@ def own_content_job(op, a, act_tenant, role, actor):
         ok, msg = own_content_save(tid, word("instance"), word("type"), word("piece"), word("id"), word("title"),
                                    word("summary"), actor)
         return ok, msg, {}
+    if op == "content-upload" and a.get("zip"):                       # stage 3
+        try:
+            raw = base64.b64decode(str(a["zip"]), validate=True)
+        except ValueError:
+            raw = b""
+        pkg, docs, why = own_content.read_package(raw)
+        kept, said = (None, why) if why else own_content.put_package(root, pkg, docs, actor, _iso_now(), "hochgeladen")
+        if kept is None:
+            return False, "Nicht gespeichert. " + said, {}
+        audit_tenant("tenant.content.save", tid, subject=f"package {kept['id']} {kept['version']}", who=actor,
+                     detail=", ".join(f"{d['id']} {d['version']} ({d['type']})" for d in docs)[:900])
+        tenant_recipe_view_write()
+        return True, said, {}
+    if op == "package-delete":
+        gone = own_content.delete_package(root, word("id"))
+        if not gone:
+            return False, "Dieses Paket gibt es nicht mehr.", {}
+        for rid in [own_content.PACK_PREFIX + gone["id"]] + [own_content.recipe_id(c) for c in gone["contents"]]:
+            try:
+                os.remove(os.path.join(root, "recipes", rid + ".json"))
+            except OSError:
+                pass
+        audit_tenant("tenant.content.delete", tid, subject=f"package {gone['id']} {gone['version']}", who=actor,
+                     detail="the files only; what was set up from them stays")
+        return True, f"Das Paket „{gone['title']}“ ist gelöscht. Was damit eingerichtet wurde, bleibt.", {}
     if op == "content-upload":
         doc, why = own_content.read_file(str(a.get("file") or ""))
         if why:
@@ -14542,6 +14606,8 @@ def own_content_job(op, a, act_tenant, role, actor):
         return (True, "Die Datei liegt bereit.", {"content": doc}) if doc else (
             False, "Diesen Inhalt gibt es nicht mehr.", {})
     if op == "content-delete":
+        if own_content.package_of(root, word("id")):
+            return False, "Dieser Inhalt gehört zu einem Paket und geht nur mit ihm.", {}
         gone = own_content.delete(root, word("id"))
         if not gone:
             return False, "Diesen Inhalt gibt es nicht mehr.", {}
@@ -14556,12 +14622,26 @@ def own_content_job(op, a, act_tenant, role, actor):
 
 
 OWN_CONTENT_OPS = ("content-pieces", "content-save", "content-upload", "content-read", "content-delete",
-                   "content-allow", "content-disallow")
+                   "package-delete", "content-allow", "content-disallow")
 
 
 def _own_content_view(tenants, dflt):
-    """-> (recipe rows, contents per tenant label, types that are programs)."""
-    recipes, contents, programs = [], {}, {}
+    """-> (recipe rows, contents per tenant label, types that are programs,
+    packages per tenant label)."""
+    recipes, contents, programs, packs = [], {}, {}, {}
+
+    def offer(label, rdoc, row, named):
+        if rdoc is None or tenant_recipe.recipe_problems(rdoc):
+            return False
+        recipes.append({
+            "id": rdoc["id"], "tenant": label, "own": True, "app": {}, "blocked": False, "problem": "",
+            "title": rdoc["title"], "version": rdoc["version"], "major": tenant_recipe.major_of(rdoc["version"]),
+            "description": rdoc.get("description", ""), "params": rdoc["params"], "offers": "", "card": None,
+            "needs": {n: {"app": sp["app"], "label": sp["label"], "install": False} for n, sp in rdoc["needs"].items()},
+            "free": row["allowed"], "contents": [dict(c, type=c["type_title"], missing=False) for c in named],
+            "assistant_map": {}, "tick_map": {}, "shipped": False,
+            "steps": [{"id": s["id"], "type": s["type"]} for s in rdoc["steps"]], "released_for": [], "releases": {}})
+        return True
     for tid, t in sorted(tenants.items()):
         label = t.get("label", "")
         if not label or t.get("former"):
@@ -14585,17 +14665,16 @@ def _own_content_view(tenants, dflt):
             rdoc, _c = _own_recipe_doc(tid, doc["id"], types)
             row["recipe"] = rdoc["id"] if rdoc and row["receivers"] else ""
             contents.setdefault(label, []).append(row)
-            if rdoc is None or tenant_recipe.recipe_problems(rdoc):
+            offer(label, rdoc, row, [row])
+        for p in own_content.packages(own_content_root(tid)):
+            rdoc, pkg, docs = _own_package_doc(tid, p["id"], types)
+            if pkg is None:
+                packs.setdefault(label, []).append(dict(p, contents=[], problem="ein Teil des Pakets fehlt"))
                 continue
-            recipes.append({
-                "id": rdoc["id"], "tenant": label, "own": True, "app": {}, "blocked": False, "problem": "",
-                "title": rdoc["title"], "version": rdoc["version"], "major": tenant_recipe.major_of(rdoc["version"]),
-                "description": rdoc.get("description", ""), "params": rdoc["params"], "offers": "", "card": None,
-                "needs": {n: {"app": sp["app"], "label": sp["label"], "install": False} for n, sp in rdoc["needs"].items()},
-                "free": row["allowed"], "contents": [dict(row, type=row["type_title"], missing=False)],
-                "assistant_map": {}, "tick_map": {}, "shipped": False,
-                "steps": [{"id": s["id"], "type": s["type"]} for s in rdoc["steps"]], "released_for": [], "releases": {}})
-    return recipes, contents, programs
+            row = _own_package_row(tid, t, pkg, docs, types)
+            row["recipe"] = rdoc["id"] if offer(label, rdoc, row, row["contents"]) and row["receivers"] else ""
+            packs.setdefault(label, []).append(row)
+    return recipes, contents, programs, packs
 
 
 def _run_origin(doc, tid, values):
@@ -14691,7 +14770,7 @@ def _recipe_tenant_gate(role, actor_tid, tid, t, doc):
                                    "tenant only")
     if tid == default_tenant_id():
         raise tenant_build.Refusal("the node's own tenant is the operator's")
-    if str(doc.get("id") or "").startswith(own_content.PREFIX):
+    if is_own_recipe(doc.get("id")):
         own = own_recipe_meta(doc, tid)
         if own is not None:
             # D6: the TYPE is what the operator allows, never the single file
@@ -15239,7 +15318,7 @@ def tenant_recipe_view_write():
                         if tenant_recipe.releases_of(t.get("tenant_admin_may"), rid)})
             recipes.append(row)
         recipes += _app_template_rows(tenants, dflt)
-        own_recipes, own_rows, own_types = _own_content_view(tenants, dflt)
+        own_recipes, own_rows, own_types, own_packs = _own_content_view(tenants, dflt)
         recipes += own_recipes
         runs = sorted(tenant_build.list_states(RECIPE_RUN_DIR),
                       key=lambda st: st.get("created", ""), reverse=True)
@@ -15259,7 +15338,7 @@ def tenant_recipe_view_write():
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"schema": "0.2", "written": _iso_now(), "tenants": tlist,
                        "recipes": recipes, "runs": runs[:RECIPE_VIEW_KEEP],
-                       "own_contents": own_rows, "content_types": own_types,
+                       "own_contents": own_rows, "own_packages": own_packs, "content_types": own_types,
                        "requests": requests_, "inbox": inbox_key,
                        "inbox_choices": sorted(
                            k for k, i in (load_registry().get("instances") or {}).items()
@@ -15286,7 +15365,7 @@ def tenant_recipe_release(tid, what, on, who="root", role="root"):
     if not m:
         return False, "a release is recipe:<id> or recipe:<id>@<major>"
     rid, major = m.group(1), m.group(2)
-    if on and rid.startswith(own_content.PREFIX) and own_recipe_file(tid, rid):
+    if on and is_own_recipe(rid) and own_recipe_file(tid, rid):
         return False, ("own content is allowed by its type, once per tenant: "
                        "oaap tenant allow <tenant> content:<type> (RFC-0161 D6)")
     tenants = load_tenants()
@@ -16288,7 +16367,7 @@ def cmd_tenant(args):
                 + ", ".join(f"{k} ({v})" for k, v in sorted(TENANT_ADMIN_MAY.items()))
                 + "; recipe:<id>[@<major>] (RFC-0109: release a setup recipe "
                 "for this tenant's tenant_admin); and content:<type>, e.g. "
-                "content:nodered-flow (RFC-0161: own content that is a program)")
+                "content:<type> (RFC-0161: own content that is a program)")
         ok, msg = tenant_set_admin_may(tid, what, args.action == "allow",
                                        who=os.environ.get("SUDO_USER") or getpass.getuser())
         if not ok:

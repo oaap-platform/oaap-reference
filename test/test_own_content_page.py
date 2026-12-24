@@ -9,6 +9,7 @@
 
 Braucht Flask. Aufruf: python3 test/test_own_content_page.py
 """
+import base64
 import io
 import json
 import os
@@ -128,6 +129,29 @@ for piece in ("", "x", '{"a":1}', '["a","b"]', '["a","b",3]'):
 ok("KÖDER eine unsinnige Auswahl kommt nicht in den Spool", len(Q) == n)
 c.post("/einrichten/inhalte/content-upload", headers=H, data={"datei": (io.BytesIO('{"ä": 1}'.encode()), "x.json")})
 ok("hochladen: der Text geht an den Host", Q[-1]["op"] == "content-upload" and Q[-1]["args"]["file"] == '{"ä": 1}', Q[-1])
+c.post("/einrichten/inhalte/content-upload", headers=H, data={"datei": (io.BytesIO(b"PK\x03\x04" + b"\xff" * 9), "p.zip")})
+ok("ein Inhaltspaket geht als base64 an den Host (Stufe 3)", base64.b64decode(Q[-1]["args"].get("zip", "")) == b"PK\x03\x04" + b"\xff" * 9
+   and "file" not in Q[-1]["args"], Q[-1])
+c.post("/einrichten/inhalte/package-delete", headers=H, data={"id": "werkstatt"})
+ok("ein Paket löschen: ein Auftrag im eigenen Mandanten", Q[-1]["op"] == "package-delete" and Q[-1]["args"].get("id") == "werkstatt"
+   and Q[-1]["tenant"] == "t-kunde" if "tenant" in Q[-1] else Q[-1]["args"].get("tenant") == "kunde", Q[-1])
+n = len(Q)
+c.post("/einrichten/inhalte/content-upload", headers=H, data={"datei": (io.BytesIO(b"PK\x03\x04" + b"x" * (4 * 1024 * 1024)), "p.zip")})
+ok("KÖDER ein Paket über 4 MB: nichts im Spool", len(Q) == n)
+PACK = {"id": "werkstatt", "title": "Paket <i>y</i>", "version": "1.0.0", "summary": "", "by": "kim", "at": "2026-12-24T18:00:00", "origin": "hochgeladen",
+        "type_title": "Flow für Node-RED", "runs_code": True, "allowed": False, "refused_types": ["nodered-flow"], "lacking": [], "receivers": ["ja"],
+        "wizard": False, "recipe": "eigenpaket-werkstatt", "contents": [dict(FLOW, package="werkstatt")]}
+VIEW["own_packages"] = {"kunde": [PACK, dict(PACK, id="kaputt", title="Kaputt", contents=[], problem="ein Teil des Pakets fehlt")],
+                        "pxx": [dict(PACK, title="GEHEIMNIS-PAKET")]}
+view()
+t = seite("/einrichten")
+ok("die Seite nennt das Paket, seine Inhalte und den Weg zum Betreiber", "Paket &lt;i&gt;y&lt;/i&gt;" in t and "content:nodered-flow" in t
+   and "/einrichten/rezept/eigenpaket-werkstatt" not in t and "ein Teil des Pakets fehlt" in t and "GEHEIMNIS-PAKET" not in t, t)
+PACK["allowed"], PACK["refused_types"] = True, []
+view()
+ok("… erlaubt: der Knopf führt zur Vorschau", "/einrichten/rezept/eigenpaket-werkstatt" in seite("/einrichten"))
+VIEW.pop("own_packages")
+view()
 n = len(Q)
 for raw in (b"", b"\xff\xfe", b"x" * (1024 * 1024 + 1)):
     c.post("/einrichten/inhalte/content-upload", headers=H, data={"datei": (io.BytesIO(raw), "x.json")})

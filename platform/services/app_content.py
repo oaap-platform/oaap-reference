@@ -29,9 +29,10 @@ TOP_KEYS = ("content", "type", "id", "version", "title", "summary", "params", "b
 PARAM_KINDS = ("text", "word", "bool")
 PARAM_KEYS = ("kind", "label", "default")
 CHANGED = ("stop", "keep", "beside")
-# section 5.2: these names are the spec's; any other type begins with its app's id
-NAMED_TYPES = {"nodered-flow": "node-red", "case-process": "vorgaenge",
-               "assistant-template": "mcp-gateway"}
+# section 5.2: {type: app}. These names are the spec's, any other type begins with its
+# app's id. Data and not code (stage 3): the platform knows no type by its name.
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "content-types.json"), encoding="utf-8") as _f:
+    NAMED_TYPES = json.load(_f)
 TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}$")
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,30}$")
 _ENV_REF = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
@@ -136,7 +137,7 @@ def problems(doc, app_id):
         if k not in TOP_KEYS:
             out.append(f"'{k}' is not a field of a content")
     if not TYPE_RE.match(str(doc.get("type") or "")):
-        out.append("'type' is a content type, e.g. nodered-flow")
+        out.append("'type' is a content type (lowercase letters, digits, dashes)")
     cid = str(doc.get("id") or "")
     if not tb.ID_RE.match(cid):
         out.append("'id' is a short lowercase word")
@@ -261,7 +262,7 @@ def item_problems(it, at="item"):
     out = [f"{at}: '{k}' is not a field of a content item" for k in it
            if k not in ("kind", "type", "id", "params", "changed")]
     if not TYPE_RE.match(str(it.get("type") or "")):
-        out.append(f"{at}: a content names its type, e.g. nodered-flow")
+        out.append(f"{at}: a content names its type")
     if not tb.ID_RE.match(str(it.get("id") or "")):
         out.append(f"{at}: a content is named by its id, not by a parameter")
     if "params" in it and not isinstance(it["params"], dict):
