@@ -84,8 +84,14 @@ STEP_TYPES = {
     # The value never appears in a note or the audit trail.
     # RFC-0079: `generate: true` instead of `value` -- the node produces the
     # value, of the kind the APP's manifest declares, and only into an empty
-    # key. Exactly one of the two.
-    "app.config":     (("name", "key"), ("value", "generate")),
+    # key.
+    # RFC-0161: `address_of: "<instance>/path"` instead -- the public address
+    # of another instance of the tenant, read when the step runs (it may have
+    # been installed two steps earlier). Exactly one of the three.
+    "app.config":     (("name", "key"), ("value", "generate", "address_of")),
+    # RFC-0162 section 4.2: rights per instance a recipe asks for, as text:
+    # "mqtt-read <instance>[/part], mqtt-write <instance>[/part]".
+    "instance.rights": (("name", "grants"), ()),
     # RFC-0056 inside a build: the group the tenant's own administrator
     # belongs in, in the tenant's realm (a group, never a person).
     "idp.admin_group": ((), ()),
@@ -543,9 +549,11 @@ def profile_problems(doc):
             # text is not caught by the type check above (text is allowed
             # everywhere else); the KIND belongs to the manifest, never here
             out.append(f"{where} ('{sid}'): generate is true or absent")
-        if typ == "app.config" and ("value" in st) == ("generate" in st):
+        if typ == "app.config" and sum(k in st for k in ("value", "generate", "address_of")) != 1:
             out.append(f"{where} ('{sid}', app.config) needs exactly one of "
-                       "'value' and 'generate'")
+                       "'value', 'generate' and 'address_of'")
+        if typ == "instance.rights" and "grants" in st:
+            out += [f"{where} ('{sid}'): {x}" for x in rights_of_text(st.get("grants"))[1]]
         if typ == "manual" and st.get("done_when") not in DONE_WHEN:
             out.append(f"{where} ('{sid}'): done_when is one of "
                        + ", ".join(DONE_WHEN))
@@ -758,6 +766,47 @@ def batch_dates(spec, started, today=None):
     return ends.isoformat(), out[0], out[1]
 
 
+RIGHTS_MAX = 10
+RIGHT_KINDS = ("mqtt-read", "mqtt-write")
+
+
+def rights_of_text(text):
+    """instance.rights: "mqtt-read halle, mqtt-write halle/+/x" ->
+    ([(kind, what)], problems). What a name may be, the platform's grant says."""
+    out, bad = [], []
+    parts = [p.split() for p in str(text or "").split(",") if p.strip()]
+    if not parts or len(parts) > RIGHTS_MAX:
+        bad.append(f"grants names 1 to {RIGHTS_MAX} rights")
+    for p in parts:
+        if len(p) != 2 or p[0] not in RIGHT_KINDS:
+            bad.append(f"'{' '.join(p)}': a right is " + " or ".join(RIGHT_KINDS)
+                       + " and one instance or part of its tree")
+            continue
+        out.append((p[0], p[1]))
+    return out, bad
+
+
+PANEL_MAX = 16 * 1024
+
+
+def _panel_problems(at, v):
+    """An assistant's `panel` (RFC-0160) passes as it is: it is a tree, and its
+    sentences ("Rüste für Auftrag {auftrag}") hold the chat's own braces. The
+    gateway judges it; here only that it is data, small and without secrets."""
+    def leaves(x):
+        if isinstance(x, dict):
+            for k, y in x.items():
+                if str(k).lower() in SECRET_WORDS:
+                    yield k
+                yield from leaves(y)
+        elif isinstance(x, list):
+            for y in x:
+                yield from leaves(y)
+    if not isinstance(v, dict) or len(json.dumps(v, ensure_ascii=False).encode()) > PANEL_MAX:
+        return [f"{at}: 'panel' is an object of at most {PANEL_MAX // 1024} KB"]
+    return [f"{at}: a profile never holds a secret ('panel.{k}')" for k in leaves(v)][:1]
+
+
 def _setup_items_problems(where, sid, items, params):
     """An app.setup's items: a list of objects with a text `kind` and `id`;
     values are text (parameters allowed), true/false, or lists of text --
@@ -778,6 +827,9 @@ def _setup_items_problems(where, sid, items, params):
         for k, v in it.items():
             if k.lower() in SECRET_WORDS:
                 out.append(f"{at}: a profile never holds a secret ('{k}')")
+                continue
+            if k == "panel" and it.get("kind") == "assistant":
+                out += _panel_problems(at, v)
                 continue
             texts = v if isinstance(v, list) else [v]
             if isinstance(v, list) and all(isinstance(x, dict) for x in v) and v:
@@ -829,7 +881,9 @@ def render_items(items, values, sid):
     for it in items or []:
         row = {}
         for k, v in it.items():
-            if isinstance(v, str):
+            if k == "panel" and it.get("kind") == "assistant":
+                row[k] = v
+            elif isinstance(v, str):
                 r = _render_text(v, values, sid, f"'{k}'")
                 if r is not None:
                     row[k] = r
@@ -1558,6 +1612,7 @@ def rollback(state, profile, drivers, root, now=iso_now):
         if args is None:
             return _stop(state, rec, "failed", bad, root, drivers, now)
         ctx["step"] = rec
+        kept = []
         for item in list(reversed(rec["made"])):
             res, bad = _safe(drivers.undo, rec["type"], args, [item], ctx)
             if res is None or not res[0]:
@@ -1568,7 +1623,10 @@ def rollback(state, profile, drivers, root, now=iso_now):
             _save(root, state, drivers)
             _audit(drivers, _event(state, "rollback"), rec["id"], "ok",
                    _sentence(res[1]))
-        rec["state"], rec["note"] = "pending", "zurückgebaut"
+            if " bleibt: " in str(res[1]):   # a person changed it: say so
+                kept.append(_sentence(res[1]))
+        rec["state"] = "pending"
+        rec["note"] = "; ".join(["zurückgebaut"] + kept)
         _save(root, state, drivers)
     state["state"] = "rolled-back"
     state.pop("rolling_back", None)

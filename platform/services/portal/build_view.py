@@ -32,6 +32,7 @@ STEP_TYPE = {
     "app.install": "Anwendung installieren",
     "authz.setup": "Rollen, Pakete und Gruppen aus den Vorlagen einrichten",
     "app.config": "Konfigurationswert einer Instanz setzen",
+    "instance.rights": "Rechte je Instanz vergeben",
     "destination.ensure": "Destination anlegen und zuordnen",
     "app.setup": "In einer App einrichten (Einrichtungstür)",
     "manual": "Ein Mensch erledigt das",

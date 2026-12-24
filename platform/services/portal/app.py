@@ -19034,16 +19034,18 @@ braucht eine neue Freigabe.</p>
   {% for r in recipes %}
   <tr>
     <td><strong>{{ r.title or r.id }}</strong><br><span class="muted">{{ r.id }}</span>
+      {% if r.tenant %}<br><span class="muted">von der App {{ r.app.name or r.app.id }} in {{ r.tenant }}</span>{% endif %}
+      {% for c in r.contents or [] %}<br><span class="muted">bringt mit: {{ c.title }} {{ c.version }} ({{ c.type }}{% if c.runs_code %}, enthält eigenen Programmcode{% endif %}){% if c.summary %} – {{ c.summary }}{% endif %}</span>{% if c.missing %} <span class="err">fehlt im Paket</span>{% endif %}{% endfor %}
       {% if r.problem %}<br><span class="err">abgelehnt: {{ r.problem }}</span>{% endif %}</td>
     <td>{{ r.version }}</td>
     <td>{{ r.released_text }}</td>
     <td>{% if not r.problem and recipe_tenants %}
       <form method="post" action="/aufbau/rezepte/freigabe" style="display:inline">
         <input type="hidden" name="recipe" value="{{ r.id }}">
-        <select name="tenant" aria-label="Mandant">{% for t in recipe_tenants %}
+        {% if r.tenant %}<input type="hidden" name="tenant" value="{{ r.tenant }}">{% else %}<select name="tenant" aria-label="Mandant">{% for t in recipe_tenants %}
           <option value="{{ t.label }}">{{ t.label }}{% if t.name %} – {{ t.name }}{% endif %}</option>{% endfor %}
-        </select>
-        <button class="btn" name="op" value="release">Freigeben</button>
+        </select>{% endif %}
+        <button class="btn" name="op" value="release">Freigeben{% if r.tenant %} für {{ r.tenant }}{% endif %}</button>
         <button class="rowaction" name="op" value="unrelease">Zurücknehmen</button>
       </form>{% endif %}</td>
   </tr>
@@ -19324,8 +19326,10 @@ def build_page():
     return page(BUILD_LIST_BODY, "Aufbau", "build",
                 rows=build_view.rows(view), profiles=build_view.profiles(view),
                 pending=build_view.pending_count(_request_view()),
+                # an app's assistant template is free (RFC-0119); its setup
+                # recipe is released here, for its tenant only (RFC-0161)
                 recipes=[dict(r, released_text=recipe_view.released_text(r))
-                         for r in rv.get("recipes") or []],
+                         for r in rv.get("recipes") or [] if not (r.get("tenant") and r.get("offers"))],
                 recipe_tenants=rv.get("tenants") or [],
                 recipe_requests=recipe_view.open_requests(rv),
                 recipe_inbox=rv.get("inbox") or "",
@@ -19895,6 +19899,8 @@ Mensch angelegt hat, wird überschrieben.</p>
     <td><strong>{{ r.title or r.id }}</strong> <span class="muted">{{ r.version }}</span>
       {% if r.problem %}<br><span class="err">abgelehnt: {{ r.problem }}</span>{% endif %}
       {% if r.description %}<br><span class="muted">{{ r.description[:240] }}{% if r.description|length > 240 %} …{% endif %}</span>{% endif %}
+      {% if r.tenant and not r.offers %}<br><span class="muted">von der App {{ r.app.name or r.app.id }}</span>{% endif %}
+      {% for c in r.contents or [] %}<br><span class="muted">bringt mit: {{ c.title }} {{ c.version }} ({{ c.type }}{% if c.runs_code %}, enthält eigenen Programmcode{% endif %}){% if c.summary %} – {{ c.summary }}{% endif %}</span>{% if c.missing %} <span class="err">fehlt im Paket</span>{% endif %}{% endfor %}
       {% if role == 'server_admin' and r.runnable and not r.released_here %}<br><span class="muted">Für diesen Mandanten nicht freigegeben – nur der Betreiber führt es aus.</span>{% endif %}</td>
     <td>{% for n, nd in (r.needs or {}).items() %}{{ nd.label }}{% if not loop.last %}, {% endif %}{% endfor %}</td>
     <td>{% if r.runnable %}<a class="btn" href="/einrichten/rezept/{{ r.id }}">Was fehlt noch?</a>{% endif %}</td>
@@ -19911,7 +19917,9 @@ gibt Rezepte frei; brauchst Du eines, frag ihn.</p>{% endif %}
   <tr><th>Rezept</th><th>Zustand</th><th>Gestartet</th><th></th></tr>
   {% for r in runs %}
   <tr class="rowlink">
-    <td><a class="rowaction" href="/einrichten/lauf/{{ r.id }}">{{ r.title or r.recipe }}</a>{% if r.version %} <span class="muted">{{ r.version }}</span>{% endif %}</td>
+    <td><a class="rowaction" href="/einrichten/lauf/{{ r.id }}">{{ r.title or r.recipe }}</a>{% if r.version %} <span class="muted">{{ r.version }}</span>{% endif %}
+      {% if r.gone %}<br><span class="muted">Vorlage nicht mehr da – die App wurde entfernt; was eingerichtet ist, bleibt</span>{% endif %}
+      {% if r.newer %}<br><span class="muted">neuer Stand vorhanden: {{ r.newer }} – mit „Was fehlt noch?“ übernehmen</span>{% endif %}</td>
     <td><span class="badge {{ '' if r.tone == 'ok' else 'off' if r.tone == 'off' else 'todo' }}">{{ r.state }}</span></td>
     <td>{{ r.created }}<br><span class="muted">{{ r.by }}</span></td>
     <td><a class="rowaction" href="/einrichten/lauf/{{ r.id }}">Ansehen</a></td>
@@ -20079,7 +20087,9 @@ RECIPE_RUN_BODY = """
 <div class="card">
 <h2>Rückgängig</h2>
 <p class="muted">Nimmt zurück, was <strong>dieser</strong> Lauf angelegt hat, in umgekehrter
-Reihenfolge. Was ein Mensch seitdem geändert hat, bleibt; Instanzen werden nie gelöscht.</p>
+Reihenfolge. Was ein Mensch seitdem geändert hat, bleibt. Eine Instanz, die dieser Lauf
+installiert hat, wird entfernt; ihre Daten bleiben auf dem Knoten, und wer sie unter
+demselben Namen neu installiert, hat sie wieder. Instanzen, die es vorher gab, bleiben.</p>
 <form method="post" action="/einrichten/lauf/{{ b.id }}/rollback">
   <label><input type="checkbox" name="confirm" value="1"> Ja, diesen Lauf zurücknehmen</label>
   <button class="btn">Rückgängig</button>
@@ -20100,7 +20110,7 @@ def recipe_page():
                 recipes=recipe_view.recipes_for(rv, label, role),
                 runs=recipe_view.runs_for(rv, label),
                 requests=recipe_view.requests_for(rv, label),
-                requestable=recipe_view.requestable(rv), inbox=rv.get("inbox") or "",
+                requestable=recipe_view.requestable(rv, label), inbox=rv.get("inbox") or "",
                 job=_recipe_job(tid, role, request.args.get("job", "")),
                 error=request.args.get("err"))
 
@@ -20171,7 +20181,7 @@ def recipe_request_page():
     if not _same_origin():
         return "Zugriff verweigert: fremde Herkunft.", 403
     tid, label, role = sc
-    got, why = recipe_view.request_form(request.form, _recipe_view())
+    got, why = recipe_view.request_form(request.form, _recipe_view(), label)
     if got is None:
         return redirect("/einrichten?err=" + quote(why + " Nichts wurde gesendet.") + "#anfragen")
     rid, values, text = got

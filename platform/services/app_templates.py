@@ -251,7 +251,74 @@ def template_problems(doc, app_id):
     return out
 
 
-def _check(raw, app_id):
+# RFC-0161 section 7.2: what an app's setup recipe may do beside setting up the
+# gateways -- everything that touches another app. Never free: the operator
+# releases it per tenant.
+SETUP_STEPS = ("app.setup", "app.config", "instance.rights", "manual", "backup.check")
+
+
+def setup_recipe_problems(doc, app_id):
+    """Why this setup recipe may not come from the app `app_id` -> sentences.
+
+    It may install the apps it needs (after the release), open the app's OWN
+    topic tree to another instance, hand its OWN contents to a receiver, set
+    a plain configuration value, and build a view, a profile and an assistant
+    under the rules of an assistant template (section 4.3 of RFC-0119)."""
+    if not isinstance(doc, dict):
+        return ["not a recipe"]
+    out = []
+    rid = str(doc.get("id") or "")
+    if "offers" in doc:
+        out.append("a setup recipe offers no assistant template (offers) -- that is "
+                   "assistant_templates")
+    if not rid.startswith(app_id + "-") or len(rid) <= len(app_id) + 1:
+        out.append(f"the id must begin with '{app_id}-' (RFC-0161 section 4)")
+    if not tenant_recipe.major_of(doc.get("version")):
+        out.append("a setup recipe of an app has a version from 1.0.0 -- the release names its "
+                   "major version")
+    needs = doc.get("needs") if isinstance(doc.get("needs"), dict) else {}
+    own = needs.get(APP_NEED)
+    if not isinstance(own, dict) or own.get("app") != app_id or own.get("install"):
+        out.append(f"the need '{APP_NEED}' must name the app itself ({app_id}), without install")
+    gateways = {n for n, sp in needs.items() if isinstance(sp, dict)
+                and sp.get("app") in (GATEWAY_APP, MODELS_APP)}
+    mine = []
+    for st in doc.get("steps") or []:
+        if not isinstance(st, dict):
+            continue
+        sid, typ = st.get("id", ""), st.get("type")
+        if typ not in SETUP_STEPS:
+            out.append(f"step '{sid}': '{typ}' is not a step of an app's setup recipe")
+        elif typ == "app.setup" and _placeholder(st.get("name")) in gateways:
+            mine.append(st)
+        elif typ == "app.setup":
+            if _placeholder(st.get("name")) not in needs:
+                out.append(f"step '{sid}': the app is one of the recipe's needs")
+            for it in st.get("items") or []:
+                if not isinstance(it, dict):
+                    continue
+                if it.get("kind") != "content":
+                    out.append(f"step '{sid}': an app's setup recipe hands other apps contents only, "
+                               f"not '{it.get('kind')}'")
+                elif not str(it.get("id") or "").startswith(app_id + "-"):
+                    out.append(f"step '{sid}': the content '{it.get('id')}' is not this app's")
+        elif typ == "app.config":
+            if _placeholder(st.get("name")) != APP_NEED or "generate" in st:
+                out.append(f"step '{sid}': an app's setup recipe sets plain values of the app itself only")
+        elif typ == "instance.rights":
+            for _kind, what in tb.rights_of_text(st.get("grants"))[0]:
+                if what.split("/")[0] != "{" + APP_NEED + "}":
+                    out.append(f"step '{sid}': an app's setup recipe opens its own topic tree only "
+                               f"({{{APP_NEED}}})")
+    if mine:
+        part = dict(doc, offers="assistant", steps=mine, needs={
+            n: {k: v for k, v in sp.items() if k != "install"} for n, sp in needs.items()
+            if isinstance(sp, dict) and (n == APP_NEED or n in gateways or sp.get("app") == CHAT_APP)})
+        out += template_problems(part, app_id)
+    return list(dict.fromkeys(out))
+
+
+def _check(raw, app_id, rules=None):
     """-> (doc, '') or (None, reason)."""
     if len(raw) > tb.MAX_PROFILE_BYTES:
         return None, f"larger than {tb.MAX_PROFILE_BYTES // 1024} KB"
@@ -261,14 +328,14 @@ def _check(raw, app_id):
         return None, "not valid JSON"
     problems = tenant_recipe.recipe_problems(doc) if isinstance(doc, dict) else ["not a recipe"]
     if not problems:
-        problems = template_problems(doc, app_id)
+        problems = (rules or template_problems)(doc, app_id)
     if problems:
         return None, "; ".join(problems[:3]) + (f" (and {len(problems) - 3} more)"
                                                 if len(problems) > 3 else "")
     return doc, ""
 
 
-def extract(pkg, folder, app_id, dest):
+def extract(pkg, folder, app_id, dest, rules=None):
     """Copy the valid templates of `pkg/folder` into `dest` (created) ->
     (published [{id, version, title}], dropped [{file, reason}])."""
     published, dropped = [], []
@@ -293,7 +360,7 @@ def extract(pkg, folder, app_id, dest):
         except OSError as exc:
             dropped.append({"file": n, "reason": type(exc).__name__})
             continue
-        doc, why = _check(raw, app_id)
+        doc, why = _check(raw, app_id, rules)
         if doc is None:
             dropped.append({"file": n, "reason": why})
             continue

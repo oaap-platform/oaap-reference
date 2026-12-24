@@ -110,6 +110,7 @@ import bindings  # noqa: E402
 # RFC-0094: the documentation an app brings -- pure rules, tested on paper.
 import docs_publish  # noqa: E402
 # RFC-0119: the assistant templates an app brings -- pure rules, tested on paper.
+import app_content  # noqa: E402 -- manifest 0.38 content (RFC-0161)
 import app_templates  # noqa: E402
 import app_apis  # noqa: E402 -- manifest 0.30 apis (RFC-0147 §11)
 import displays  # noqa: E402 -- manifest 0.36 display (RFC-0159 §14)
@@ -7427,7 +7428,7 @@ def _read_file(path):
 # node already in the field, or every extension to the format becomes a
 # flag day for the whole fleet.
 MANIFEST_MAJOR = 0
-MANIFEST_MINOR = 37     # 0.37 adds mqtt and instance_rights.mqtt (a topic tree of one's own on the node's broker, RFC-0162, runtime 2.54); 0.36 adds display (one address of the app for a screen without a person, RFC-0159 §14, runtime 2.32.10); 0.35 adds backup.covered (the app learns until when its data is in an archive, RFC-0076 §5, data.backup 2.10); 0.34 adds mcp_catalog.roles (the app opens its catalog to the gateway's principal, RFC-0073 §16 D15a, runtime 2.32.8); 0.33 adds front (the app may be its tenant's front, RFC-0115 §18); 0.32 adds apis[].when (an API only where the instance configuration matches, V5 15.12.); 0.31 adds services.<s>.calls (calls without a person through a destination app:<instance>, RFC-0146 §15, runtime 2.52); 0.30 adds 'apis' (an app's own API as an offering, RFC-0147 §11, runtime 2.51); 0.29 adds routes[].may_be_public (RFC-0146 §14, runtime 2.50); 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
+MANIFEST_MINOR = 38     # 0.38 adds content, content_types and setup_recipes (what an app brings for other apps, and the recipe that sets it up, RFC-0161, runtime 2.55); 0.37 adds mqtt and instance_rights.mqtt (a topic tree of one's own on the node's broker, RFC-0162, runtime 2.54); 0.36 adds display (one address of the app for a screen without a person, RFC-0159 §14, runtime 2.32.10); 0.35 adds backup.covered (the app learns until when its data is in an archive, RFC-0076 §5, data.backup 2.10); 0.34 adds mcp_catalog.roles (the app opens its catalog to the gateway's principal, RFC-0073 §16 D15a, runtime 2.32.8); 0.33 adds front (the app may be its tenant's front, RFC-0115 §18); 0.32 adds apis[].when (an API only where the instance configuration matches, V5 15.12.); 0.31 adds services.<s>.calls (calls without a person through a destination app:<instance>, RFC-0146 §15, runtime 2.52); 0.30 adds 'apis' (an app's own API as an offering, RFC-0147 §11, runtime 2.51); 0.29 adds routes[].may_be_public (RFC-0146 §14, runtime 2.50); 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
                         # 0.3 adds data_model/contributes/consumes
                         # (RFC-0031 Schritt 2, oaap.data.model 0.1);
                         # 0.4 adds launchpad.group/embeddable
@@ -11821,6 +11822,8 @@ class _BuildDrivers:
         self.sleep = sleep or time.sleep
         # RFC-0117 stage 2: '<id>@<major>' of the recipe this run follows
         self.recipe = ""
+        # RFC-0161: {id, key} of the instance whose contents this run hands on
+        self.origin = {}
 
     # the engine's three calls ------------------------------------------
     def check(self, typ, a, ctx):
@@ -12397,7 +12400,28 @@ class _BuildDrivers:
                       if e["key"] == a["key"]), None)
         return key, inst, entry
 
+    def _address_of(self, a):
+        """RFC-0161: `address_of: "<instance>/path"` -> (address, refusal),
+        read now: the instance may have been installed two steps earlier."""
+        name, _s, path = str(a["address_of"]).partition("/")
+        key = self._instance_key(name)
+        if not key:
+            return "", f"noch keine Instanz '{name}' in diesem Mandanten"
+        inst = load_registry()["instances"].get(key) or {}
+        base = instance_names_env(key, inst).split(",")[0]
+        if not base:
+            lan = lan_address()
+            if not inst.get("port") or not lan:
+                return "", f"'{name}' hat keine Adresse, die ein Bildschirm öffnen kann"
+            base = f"http://{lan}:{inst['port']}"
+        return base.rstrip("/") + ("/" + path if path else ""), ""
+
     def _check_app_config(self, a, ctx):
+        if "address_of" in a:
+            addr, why = self._address_of(a)
+            if why:
+                return ABSENT_, why
+            a = dict({k: v for k, v in a.items() if k != "address_of"}, value=addr)
         if "value" not in a and a.get("generate") is not True:
             # "{param}" with no value drops the argument: nothing was asked
             return PRESENT_, f"kein Wert für {a['key']} gewünscht"
@@ -12422,6 +12446,11 @@ class _BuildDrivers:
         return ABSENT_, f"{a['key']} hat noch einen anderen Wert"
 
     def _do_app_config(self, a, ctx):
+        if "address_of" in a:
+            addr, why = self._address_of(a)
+            if why:
+                return False, why, []
+            a = dict({k: v for k, v in a.items() if k != "address_of"}, value=addr)
         key, inst, entry = self._config_entry(a)
         if not key:
             return False, (f"keine Instanz '{a['name']}' in diesem Mandanten -- "
@@ -12770,7 +12799,115 @@ class _BuildDrivers:
             return PRESENT_, "die Kette hält: " + "; ".join(lines[:6])
         return ABSENT_, "die Kette hält noch nicht: " + "; ".join(lines)
 
+    # instance.rights (RFC-0162 section 4.2, runtime 2.55) ----------------
+    def _rights_wanted(self, a):
+        """(key, [(kind, what by registry key)], refusal)."""
+        key = self._instance_key(a["name"])
+        if not key:
+            return "", [], f"noch keine Instanz '{a['name']}' in diesem Mandanten"
+        rows, bad = tenant_build.rights_of_text(a["grants"])
+        if bad:
+            return key, [], "; ".join(bad)
+        out = []
+        for kind, what in rows:
+            local, _s, part = what.partition("/")
+            other = self._instance_key(local)
+            if not other:
+                return "", [], f"noch keine Instanz '{local}' in diesem Mandanten"
+            out.append((kind, other + ("/" + part if part else "")))
+        return key, out, ""
+
+    def _rights_missing(self, key, rows):
+        have = granted_of(load_registry()["instances"].get(key) or {})["mqtt"]
+        return [(k, w) for k, w in rows
+                if {"access": mqtt_apps.KINDS[k], "what": w} not in have]
+
+    def _check_instance_rights(self, a, ctx):
+        key, rows, why = self._rights_wanted(a)
+        if not key:
+            return ABSENT_, why
+        if why:
+            return CONFLICT_, why
+        reg = load_registry()
+        inst = reg["instances"].get(key) or {}
+        if "mqtt" not in (inst.get("instance_rights") or []):
+            return CONFLICT_, f"'{a['name']}' nimmt keine MQTT-Rechte je Instanz (ältere Fassung?)"
+        for _k, what in rows:
+            why = mqtt_target_error(reg, key, inst, what)
+            if why:
+                return CONFLICT_, why
+        missing = self._rights_missing(key, rows)
+        if missing and not has_profile("broker"):
+            return CONFLICT_, "dieser Knoten hat keinen MQTT-Broker; der Betreiber schaltet ihn ein"
+        if missing:
+            return ABSENT_, f"'{a['name']}' bekommt: " + ", ".join(f"{k} {w}" for k, w in missing)
+        return PRESENT_, f"'{a['name']}' hat alle Rechte"
+
+    def _do_instance_rights(self, a, ctx):
+        key, rows, why = self._rights_wanted(a)
+        if why:
+            return False, why, []
+        made = []
+        for kind, what in self._rights_missing(key, rows):
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    instance_rights_change(key, "grant", kind, what, who=self.who, role=self.role)
+            except SystemExit:
+                return False, LAST_DIE or "das Recht wurde abgelehnt", made
+            made.append(f"right:{key}:{kind}:{what}")
+        return True, ", ".join(x.split(":", 2)[2].replace(":", " ") for x in made) or "nichts zu tun", made
+
+    def _undo_instance_rights(self, a, item, ctx):
+        _p, key, kind, what = (item.split(":", 3) + ["", "", ""])[:4]
+        if key not in load_registry()["instances"]:
+            return True, f"die Instanz '{key}' ist schon entfernt"
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                _l, changed = instance_rights_change(key, "revoke", kind, what,
+                                                     who=self.who, role=self.role)
+        except SystemExit:
+            return False, LAST_DIE or "das Recht ließ sich nicht zurücknehmen"
+        return True, f"{kind} {what} " + ("zurückgenommen" if changed else "war schon weg")
+
     # app.setup (RFC-0104 D2) ---------------------------------------------
+    def _contents(self, inst, name, items):
+        """RFC-0161: a recipe names a content, the node puts the content of
+        the recipe's own origin in its place -> (requests, refusal). Each
+        content travels alone: it may be a megabyte."""
+        plain, single = [], []
+        for it in items:
+            if it.get("kind") != "content":
+                plain.append(it)
+                continue
+            if not self.origin.get("id"):
+                return None, f"der Inhalt {it.get('id')} hat keine Herkunft: nur die Einrichtung einer App bringt Inhalte mit"
+            tid, _t = self._tenant()
+            doc = app_content.load(app_content_root(tid), self.origin["id"], it.get("id"))
+            if doc is None:
+                return None, f"den Inhalt {it.get('id')} bringt '{self.origin.get('key')}' nicht mit"
+            if doc["type"] != it.get("type"):
+                return None, f"der Inhalt {doc['id']} ist vom Typ {doc['type']}, nicht {it.get('type')}"
+            if doc["type"] not in {x.get("type") for x in (inst or {}).get("content_types") or []}:
+                return None, f"'{name}' nimmt keine Inhalte vom Typ {doc['type']} an"
+            row, why = app_content.door_item(doc, self.origin["id"], it.get("params"), it.get("changed") or "")
+            if why:
+                return None, why
+            single.append([row])
+        return ([plain] if plain else []) + single, ""
+
+    def _setup_all(self, key, inst, name, items, dry):
+        """-> (results, refusal, conflict): refusal of the door or the node."""
+        parts, why = self._contents(inst, name, items)
+        if why:
+            return [], why, True
+        results = []
+        for part in parts:
+            doc, why = self._setup(key, inst, "POST", {"v": 1, "dry": dry, "items": part})
+            if why:
+                return results, why, False
+            results += doc.get("results") or []
+        return results, "", False
+
     def _setup_target(self, name):
         """(key, inst, refusal) for an instance of this build with a door."""
         key = self._instance_key(name)
@@ -12804,11 +12941,10 @@ class _BuildDrivers:
             return ABSENT_, why
         if why:
             return CONFLICT_, why
-        doc, why = self._setup(key, inst, "POST",
-                               {"v": 1, "dry": True, "items": a["items"]})
+        results, why, stop = self._setup_all(key, inst, a["name"], a["items"], True)
         if why:
-            return ABSENT_, why
-        bad, todo = self._setup_verdict(doc.get("results") or [])
+            return (CONFLICT_ if stop else ABSENT_), why
+        bad, todo = self._setup_verdict(results)
         if bad:
             return CONFLICT_, self._setup_say(bad)
         if todo:
@@ -12819,13 +12955,11 @@ class _BuildDrivers:
         key, inst, why = self._setup_target(a["name"])
         if why:
             return False, why, []
-        doc, why = self._setup(key, inst, "POST",
-                               {"v": 1, "dry": False, "items": a["items"]})
-        if why:
-            return False, why, []
-        results = doc.get("results") or []
+        results, why, _stop = self._setup_all(key, inst, a["name"], a["items"], False)
         made = [f"setup:{key}:{r.get('kind')}:{r.get('id')}"
                 for r in results if r.get("result") == "made"]
+        if why:
+            return False, why, made
         bad, _todo = self._setup_verdict(results)
         if bad:
             return False, self._setup_say(bad), made
@@ -14082,7 +14216,8 @@ def tenant_recipe_path(rid, tid=None):
     own = os.path.join(RECIPE_DIR, rid + ".json")
     shipped = os.path.join(SHIPPED_RECIPE_DIR, rid + ".json")
     if tid and not os.path.isfile(own) and not os.path.isfile(shipped):
-        from_app = app_templates.find(app_templates_root(tid), rid)
+        from_app = (app_templates.find(app_templates_root(tid), rid)
+                    or app_templates.find(app_recipes_root(tid), rid))   # RFC-0161
         if from_app:
             return from_app
     if not os.path.isfile(shipped):
@@ -14173,6 +14308,41 @@ def app_template_meta(doc, tid):
     return meta
 
 
+def app_recipe_meta(doc, tid):
+    """The meta row when `doc` is, in content, a SETUP recipe an app of
+    tenant `tid` brought (RFC-0161 section 7.2); else None. Never free."""
+    rid = str((doc or {}).get("id") or "")
+    if not tid or not tenant_build.ID_RE.match(rid) or \
+            os.path.isfile(os.path.join(RECIPE_DIR, rid + ".json")) or \
+            os.path.isfile(os.path.join(SHIPPED_RECIPE_DIR, rid + ".json")) or \
+            app_templates.find(app_templates_root(tid), rid):
+        return None
+    root = app_recipes_root(tid)
+    meta = app_templates.meta_of(root, rid)
+    if not meta:
+        return None
+    try:
+        have, _d, _r = tenant_recipe.read_recipe_file(app_templates.find(root, rid))
+    except tenant_build.Refusal:
+        return None
+    if have != doc or app_templates.setup_recipe_problems(doc, meta.get("app_id", "")):
+        return None
+    return meta
+
+
+def _recipe_origin(meta, tid, values):
+    """Where a run's contents come from: the instance the person chose as
+    `source` -> {id, key}. Two halls in a tenant bring the same recipe; the
+    flow belongs to the hall it is set up for. {} for a recipe of no app."""
+    if meta is None:
+        return {}
+    key = instance_key(tid, str(values.get(app_templates.APP_NEED) or ""))
+    inst = tenant_instances(load_registry(), tid).get(key) or {}
+    if inst.get("app_id") != meta.get("app_id") or not inst.get("id"):
+        return {}
+    return {"id": inst["id"], "key": key}
+
+
 def _profile_recipe_expander(doc, pins=None):
     """RFC-0109 D9: recipe.apply in a profile -> the recipe's steps. With
     `pins` (a build's state) by digest from the recipe history first, so a
@@ -14246,7 +14416,7 @@ def _recipe_tenant_gate(role, actor_tid, tid, t, doc):
                                    "tenant only")
     if tid == default_tenant_id():
         raise tenant_build.Refusal("the node's own tenant is the operator's")
-    meta = app_template_meta(doc, tid)
+    meta = app_template_meta(doc, tid) or app_recipe_meta(doc, tid)
     if meta is not None and (meta.get("app_id") in set(t.get("app_templates_blocked") or [])
                              or app_templates_blocked(tid, meta.get("app_id"))):
         raise tenant_build.Refusal(
@@ -14424,7 +14594,7 @@ def _recipe_prepare(rid, label, given, role, doc=None, digest=None,
                             "die App wird erst installiert -- der Wert wird "
                             "genommen, wie er ist")
     own_lights = {}
-    is_app_tpl = app_template_meta(doc, tid) is not None
+    is_app_tpl = (app_template_meta(doc, tid) or app_recipe_meta(doc, tid)) is not None
     if is_app_tpl or (
             doc == shipped_recipe_doc(rid) and any(
                 isinstance(it, dict) and it.get("kind") == "server_light"
@@ -14480,6 +14650,8 @@ def tenant_recipe_preview(rid, label, given, who, role, drivers=None,
             if k not in tenant_recipe.need_names(doc)})
     drivers = drivers or _BuildDrivers(values["label"], who, role)
     drivers.recipe = setup_recipe_ref(doc["id"], doc.get("version"))
+    tid = tenant_by_label(values["label"], include_former=False)[0]
+    drivers.origin = _recipe_origin(app_recipe_meta(doc, tid), tid, values)
     rows = tenant_recipe.preview(profile, values, drivers, _recipe_ctx(values, doc["id"]))
     return dict(base, rows=rows, params={k: v for k, v in values.items()
                                          if k not in ("label", "tenant")
@@ -14500,6 +14672,9 @@ def tenant_recipe_run(rid, label, given, who, role, drivers=None,
             f"({held['state']}); continue it or roll it back first")
     drivers = drivers or _BuildDrivers(values["label"], who, role)
     drivers.recipe = setup_recipe_ref(doc["id"], doc.get("version"))
+    run_tid = tenant_by_label(values["label"], include_former=False)[0]
+    from_app = app_recipe_meta(doc, run_tid)
+    drivers.origin = _recipe_origin(from_app, run_tid, values)
     blockers = tenant_recipe.preview_blockers(
         tenant_recipe.preview(profile, values, drivers, _recipe_ctx(values, doc["id"])))
     if blockers:
@@ -14509,10 +14684,14 @@ def tenant_recipe_run(rid, label, given, who, role, drivers=None,
     state = tenant_recipe.new_run_state(doc, digest, values, chosen, who)
     # RFC-0119 stage 2: the run keeps the app its template came from, so the
     # page Assistenten can still say "Vorlage nicht mehr da" after a removal
-    meta = app_template_meta(doc, tenant_by_label(values["label"], include_former=False)[0])
+    meta = app_template_meta(doc, run_tid) or from_app
     if meta is not None:
         state["app"] = {"id": meta.get("app_id", ""), "name": meta.get("app_name", ""),
                         "instance": meta.get("name", "")}
+    if drivers.origin:
+        state["app"].update(instance=values[app_templates.APP_NEED], origin=drivers.origin,
+                            contents={c["id"]: c["version"] for c in _recipe_contents(
+                                doc, run_tid, {"instance_id": drivers.origin["id"]})})
     # An id names a second; a second run in the same second (found by the
     # test: a run right after one that found everything present) must not
     # overwrite the first run's state, or its rollback is lost.
@@ -14535,6 +14714,7 @@ def tenant_recipe_run(rid, label, given, who, role, drivers=None,
 
 def _recipe_drive(state, profile, drivers):
     drivers.recipe = setup_recipe_ref(state.get("recipe", ""), state.get("version"))
+    drivers.origin = (state.get("app") or {}).get("origin") or {}
     try:
         with tenant_build.RunLock(RECIPE_RUN_DIR, state["id"]):
             return tenant_build.run(state, profile, drivers, RECIPE_RUN_DIR)
@@ -14655,6 +14835,25 @@ def recipe_tick_map(doc):
     return {"writes": writes, "views": views}
 
 
+def _recipe_contents(doc, tid, meta):
+    """What the release page names (RFC-0161 section 7.3): each content of an
+    app's recipe, and whether its type is a program -- as a receiver of this
+    tenant declares it; one nobody here takes yet counts as one."""
+    types = {x["type"]: x for i in tenant_instances(load_registry(), tid).values()
+             for x in i.get("content_types") or []}
+    out = []
+    for st in doc.get("steps") or []:
+        for it in st.get("items") or []:
+            if isinstance(it, dict) and it.get("kind") == "content":
+                c = app_content.load(app_content_root(tid), meta.get("instance_id"), it.get("id")) or {}
+                k = types.get(it.get("type")) or {}
+                out.append({"id": it.get("id"), "title": c.get("title") or it.get("id"),
+                            "type": k.get("title") or it.get("type"), "version": c.get("version", ""),
+                            "summary": c.get("summary", ""), "missing": not c,
+                            "runs_code": k.get("runs_code", True)})
+    return out
+
+
 def _app_template_rows(tenants, dflt):
     """RFC-0119: one row per template an app of a tenant brought, seen only
     at that tenant (`tenant`), with the app it came from (`app`). An id the
@@ -14664,7 +14863,13 @@ def _app_template_rows(tenants, dflt):
         label = t.get("label", "")
         if tid == dflt or not label or t.get("former"):
             continue
-        for rid, path, meta in app_templates.listing(app_templates_root(tid)):
+        found = [(x, app_templates.template_problems, False)
+                 for x in app_templates.listing(app_templates_root(tid))]
+        had = {x[0][0] for x in found}
+        # RFC-0161 section 7.2: its setup recipes -- never free, released per tenant
+        found += [(x, app_templates.setup_recipe_problems, True)
+                  for x in app_templates.listing(app_recipes_root(tid)) if x[0] not in had]
+        for (rid, path, meta), rules, setup in found:
             if os.path.isfile(os.path.join(RECIPE_DIR, rid + ".json")) or \
                     os.path.isfile(os.path.join(SHIPPED_RECIPE_DIR, rid + ".json")):
                 continue
@@ -14675,7 +14880,7 @@ def _app_template_rows(tenants, dflt):
             row = {"id": rid, "tenant": label, "app": app, "blocked": blocked}
             try:
                 doc, dg, _raw = tenant_recipe.read_recipe_file(path)
-                bad = app_templates.template_problems(doc, app["id"])
+                bad = rules(doc, app["id"])
                 if bad:
                     raise tenant_build.Refusal("; ".join(bad[:3]))
             except tenant_build.Refusal as exc:
@@ -14687,13 +14892,18 @@ def _app_template_rows(tenants, dflt):
                 major=tenant_recipe.major_of(ver),
                 description=str(doc.get("description") or "")[:1200],
                 needs={n: {"app": sp.get("app"), "label": sp.get("label") or n,
-                           "install": False}
+                           "install": sp.get("install") is True}
                        for n, sp in (doc.get("needs") or {}).items()},
-                params=doc.get("params") or {}, offers="assistant", card=doc.get("card"),
-                free=not blocked, assistant_map=recipe_assistant_map(doc), tick_map=recipe_tick_map(doc),
+                params=doc.get("params") or {}, offers="" if setup else "assistant",
+                card=doc.get("card"), free=not blocked and not setup,
+                contents=_recipe_contents(doc, tid, meta) if setup else [],
+                assistant_map=recipe_assistant_map(doc), tick_map=recipe_tick_map(doc),
                 shipped=False,
                 steps=[{"id": x["id"], "type": x["type"]} for x in doc["steps"]],
-                released_for=[], releases={})
+                released_for=[label] if tenant_recipe.released(
+                    t.get("tenant_admin_may"), rid, ver) else [],
+                releases={label: [m for _r, m in tenant_recipe.releases_of(
+                    t.get("tenant_admin_may"), rid)]})
             out.append(row)
     return out
 
@@ -14797,7 +15007,7 @@ def tenant_recipe_release(tid, what, on, who="root", role="root"):
     if major is None:
         if on:
             try:
-                doc, _d, _r = tenant_recipe.read_recipe_file(tenant_recipe_path(rid))
+                doc, _d, _r = tenant_recipe.read_recipe_file(tenant_recipe_path(rid, tid))
             except tenant_build.Refusal as exc:
                 return False, f"the recipe '{rid}' cannot be released: {exc}"
             words = {tenant_recipe.release_word(rid, doc.get("version"))}
@@ -19945,6 +20155,8 @@ def validate_manifest(m):
         errs.extend(instance_rights_errors(m))
         # Manifest 0.37 (runtime 2.54, RFC-0162): a topic tree of its own.
         errs.extend(mqtt_apps.manifest_errors(m))
+        # Manifest 0.38 (runtime 2.55, RFC-0161): contents and setup recipes.
+        errs.extend(app_content.declaration_errors(m))
         # Manifest 0.21 (oaap.events.bus 0.1, RFC-0127): the events the app
         # publishes and wants. Here without the package (every schema
         # stands in as an empty object); install checks the files too
@@ -25343,6 +25555,86 @@ def app_templates_publish_instance(name, inst, pkg):
                      x["file"] for x in dropped)))
     tenant_recipe_view_write()
     return meta
+
+
+def app_content_root(tid):
+    """RFC-0161: the contents a tenant's apps bring, one folder per instance."""
+    return os.path.join(tenant_dir(tid), "app-content")
+
+
+def app_recipes_root(tid):
+    """RFC-0161 section 7.2: the setup recipes a tenant's apps bring. Apart
+    from the assistant templates: those are free, these never are."""
+    return os.path.join(tenant_dir(tid), "app-recipes")
+
+
+def app_content_publish_instance(name, inst, pkg):
+    """Copy the contents and the setup recipes out of the unpacked package
+    (RFC-0161); drop what an earlier version left. -> [meta]."""
+    tid, iid = resolve_tenant(inst.get("tenant")), inst.get("id")
+    if not tid or not iid:
+        return []
+    app_id, out = str(inst.get("app_id") or ""), []
+
+    def contents(pkg_, folder, app, dest):
+        return app_content.extract(pkg_, folder, app, dest)
+
+    def recipes(pkg_, folder, app, dest):
+        return app_templates.extract(pkg_, folder, app, dest,
+                                     rules=app_templates.setup_recipe_problems)
+
+    for field, root, take, meta_file, rows, word in (
+            ("content", app_content_root(tid), contents, app_content.META, "contents", "Content"),
+            ("setup_recipes", app_recipes_root(tid), recipes, app_templates.META, "templates",
+             "Setup recipe")):
+        base, folder = os.path.join(root, iid), inst.get(field) or ""
+        if not folder or is_rehearsal(inst):
+            shutil.rmtree(base, ignore_errors=True)
+            continue
+        os.makedirs(root, mode=0o755, exist_ok=True)
+        tmp, old = os.path.join(root, f".{iid}.new"), base + ".old"
+        shutil.rmtree(tmp, ignore_errors=True)
+        published, dropped = take(pkg, folder, app_id, tmp)
+        os.makedirs(tmp, mode=0o755, exist_ok=True)
+        meta = {"v": 1, "instance": name, "name": instance_name(name, inst), "instance_id": iid,
+                "app_id": app_id, "app_name": inst.get("app_name") or app_id,
+                "version": inst.get("version", ""), "published": _iso_now(),
+                rows: published, "dropped": dropped}
+        app_templates.write_json(os.path.join(tmp, meta_file), meta)
+        os.chmod(tmp, 0o755)
+        shutil.rmtree(old, ignore_errors=True)
+        if os.path.isdir(base):
+            os.replace(base, old)
+        os.replace(tmp, base)
+        shutil.rmtree(old, ignore_errors=True)
+        for x in published:
+            print(f"{word} '{x['id']}' {x['version']} handed to the tenant (RFC-0161).")
+        for x in dropped:
+            print(f"WARNING: {word.lower()} '{x['file']}' not handed over: {x['reason']}")
+        audit_tenant(f"instance.{field}", tid, subject=instance_name(name, inst),
+                     detail=f"{meta['version']} · "
+                     + (", ".join(f"{x['id']} {x['version']}" for x in published) or "none")
+                     + ("" if not dropped else " · dropped: " + ", ".join(x["file"] for x in dropped)))
+        out.append(meta)
+    tenant_recipe_view_write()
+    return out
+
+
+def app_content_retire_instance(name, inst):
+    """The files leave with the app; what was set up from them stays (D10)."""
+    tid, iid = resolve_tenant((inst or {}).get("tenant")), (inst or {}).get("id")
+    if not tid or not iid:
+        return
+    had = False
+    for root in (app_content_root(tid), app_recipes_root(tid)):
+        base = os.path.join(root, iid)
+        if os.path.isdir(base):
+            shutil.rmtree(base, ignore_errors=True)
+            had = True
+    if had:
+        audit_tenant("instance.content", tid, subject=instance_name(name, inst),
+                     detail="removed with the instance; what was set up from it stays")
+        tenant_recipe_view_write()
 
 
 APP_APIS_DIR = os.path.join(APPS_DIR, "app-apis")   # the portal reads /apps-registry/app-apis
@@ -38926,6 +39218,11 @@ def _install_from_dir(pkg, args, source):
         "docs_sources": docs_publish.docs_sources_wanted(m),
         # Manifest 0.20 (RFC-0119): the folder of its assistant templates.
         "assistant_templates": app_templates.folder_of(m),
+        # Manifest 0.38 (RFC-0161): contents for other apps, the recipe that
+        # sets them up, and the content types this app takes at its door.
+        "content": app_content.folder_of(m, "content"),
+        "setup_recipes": app_content.folder_of(m, "setup_recipes"),
+        "content_types": app_content.types_of(m),
         # Manifest 0.30 (RFC-0147 §11): the app's own API -- prefixes a
         # subscription key may reach, and the OpenAPI the portal shows.
         "apis": app_apis.apis_of(m, env),
@@ -39183,6 +39480,11 @@ def _install_from_dir(pkg, args, source):
         app_templates_publish_instance(name, reg["instances"][name], pkg)
     except Exception as e:                      # noqa: BLE001
         print(f"WARNING: the assistant templates of '{name}' were not handed over: {e}")
+    # RFC-0161: and its contents and setup recipes. Never fails the install.
+    try:
+        app_content_publish_instance(name, reg["instances"][name], pkg)
+    except Exception as e:                      # noqa: BLE001
+        print(f"WARNING: the contents of '{name}' were not handed over: {e}")
     # RFC-0147 §11: and the descriptions of its APIs. Never fails the install.
     try:
         app_apis_publish_instance(name, reg["instances"][name], pkg)
@@ -39331,6 +39633,10 @@ def remove_instance(reg, name, purge):
     except Exception as e:                      # noqa: BLE001
         print(f"WARNING: the assistant templates of '{name}' were not removed: {e}",
               file=sys.stderr)
+    try:
+        app_content_retire_instance(name, inst)
+    except Exception as e:                      # noqa: BLE001
+        print(f"WARNING: the contents of '{name}' were not removed: {e}", file=sys.stderr)
     # drop the instance's own network (disconnects the gateway first)
     remove_app_network(name)
     site = os.path.join(CADDY_APPS_DIR, f"{name}.caddy")

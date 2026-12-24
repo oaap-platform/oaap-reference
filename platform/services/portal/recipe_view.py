@@ -60,15 +60,34 @@ def find_recipe(view, rid, label, role):
 def runs_for(view, label):
     """Die Läufe dieses Mandanten für die Liste, neueste zuerst."""
     out = []
+    here = {r.get("id"): r for r in (view or {}).get("recipes") or [] if r.get("tenant") == label}
     for st in (view or {}).get("runs") or []:
         if st.get("label") != label:
             continue
         text, tone = build_view.state_label(st.get("state"))
+        gone, newer = _setup_mark(st, here.get(st.get("recipe")))
         out.append({"id": st.get("id", ""), "recipe": st.get("recipe", ""),
                     "title": st.get("title", ""), "state": text, "tone": tone,
                     "by": st.get("by", ""), "created": build_view._when(st.get("created")),
-                    "version": build_view.version_text(st.get("version"))})
+                    "version": build_view.version_text(st.get("version")),
+                    "gone": gone, "newer": newer})
     return out
+
+
+def _setup_mark(st, row):
+    """RFC-0161 §8: (App weg, neuer Stand) zu einem fertigen Lauf der
+    Einrichtung einer App. Beides ändert nichts von selbst."""
+    app = st.get("app") or {}
+    if not app.get("origin") or st.get("state") != "done":
+        return False, ""
+    if row is None:
+        return True, ""
+    was = app.get("contents") or {}
+    new = [f"{c.get('title')} {c.get('version')}" for c in row.get("contents") or []
+           if c.get("id") in was and _vkey(c.get("version")) > _vkey(was[c["id"]])]
+    if not new and _vkey(row.get("version")) > _vkey(st.get("version")):
+        new = [f"Einrichtung {row.get('version')}"]
+    return False, ", ".join(new)
 
 
 def find_run(view, run_id, label):
@@ -478,6 +497,8 @@ def template_runs(view, label):
     for row in runs_for(view, label):
         st = raw.get(row["id"]) or {}
         app = st.get("app") or {}
+        if app.get("origin"):
+            continue                  # RFC-0161: eine Einrichtung, kein Assistent aus Vorlage
         if row["recipe"] not in here and not app:
             continue
         row = dict(row, app=app.get("name", ""), mark="", mark_tone="")
@@ -534,18 +555,22 @@ def find_open_request(view, rid):
                  if r.get("id") == rid and r.get("open")), None)
 
 
-def requestable(view):
+def requestable(view, label=""):
     """Die Rezepte des Knotens, die man anfragen kann -- auch nicht
-    freigegebene: genau dafür ist die Anfrage da. Nur Kennung und Titel."""
+    freigegebene: genau dafür ist die Anfrage da. Nur Kennung und Titel.
+    Was eine App eines ANDEREN Mandanten mitbrachte, steht hier nicht (RFC-0119
+    D2; bis 0.1.555 verriet die Liste, welche Apps es nebenan gibt), und eine
+    freie Vorlage des eigenen braucht keine Anfrage."""
     return [{"id": r["id"], "title": r.get("title") or r["id"]}
-            for r in (view or {}).get("recipes") or [] if not r.get("problem")]
+            for r in (view or {}).get("recipes") or [] if not r.get("problem")
+            and (not r.get("tenant") or (r["tenant"] == label and not r.get("free")))]
 
 
-def request_form(form, view):
+def request_form(form, view, label=""):
     """(recipe, values, text) aus dem Formular, oder ein Satz, warum nicht.
     Der Host prüft alles noch einmal (Mandant aus dem Datensatz)."""
     rid = str(form.get("recipe") or "").strip()
-    if rid and rid not in {r["id"] for r in requestable(view)}:
+    if rid and rid not in {r["id"] for r in requestable(view, label)}:
         return None, "Dieses Rezept gibt es auf dem Knoten nicht."
     text = str(form.get("text") or "").strip()
     if len(text) > TEXT_MAX:

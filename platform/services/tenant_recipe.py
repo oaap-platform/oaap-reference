@@ -31,6 +31,7 @@ Rules that carry the design:
 import json
 import re
 
+import app_content
 import tenant_build as tb
 
 RECIPE_FORMAT = "oaap.tenant-recipe/1"
@@ -39,7 +40,7 @@ TOP_KEYS = ("recipe", "id", "version", "title", "description", "needs",
 # what a recipe may do -- the profile's vocabulary minus everything that
 # makes or shapes the tenant; app.install comes only from `needs`
 STEP_TYPES = ("app.config", "destination.ensure", "app.setup", "manual",
-              "backup.check", "idp.claim", "destination.bind")
+              "backup.check", "idp.claim", "destination.bind", "instance.rights")
 PARAM_KINDS = ("text", "word", "bool", "color", "setup_item", "light", "prose")
 # RFC-0117: a recipe can OFFER an assistant -- then it is a template on the
 # portal page "Assistenten", with a card and the params a person may shape
@@ -184,6 +185,9 @@ def recipe_problems(doc):
         if not isinstance(st, dict):
             continue                      # said by the profile check below
         typ = st.get("type")
+        for it in (st.get("items") or []) if typ == "app.setup" and isinstance(st.get("items"), list) else []:
+            if isinstance(it, dict) and it.get("kind") == "content":
+                out += app_content.item_problems(it, f"step {i + 1} ('{st.get('id', '')}')")
         if typ == "app.install":
             out.append(f"step {i + 1}: a recipe installs an app only through "
                        "its 'needs' (install: true), never in a step")
@@ -708,7 +712,9 @@ def tenant_admin_scope_problems(plan, config_is_secret=None):
         # moment he says "this tenant may connect its own SAP system" -- an
         # attribute in its own realm, a bind in its own tenant
         if typ in ("app.setup", "manual", "backup.check", "app.install",
-                   "idp.claim", "destination.bind"):
+                   "idp.claim", "destination.bind",
+                   # RFC-0162: the tenant_admin grants these in the portal too
+                   "instance.rights"):
             continue
         if typ == "app.config":
             key = str(a.get("key") or "")
@@ -774,7 +780,9 @@ def _pairs(text, what):
     return out, bad
 
 
-def _subst(value, mapping, missing):
+def _subst(value, mapping, missing, key=""):
+    if key == "panel":
+        return value          # the chat's own braces (RFC-0160), see tenant_build
     if isinstance(value, str):
         def one(m):
             if m.group(1) in mapping:
@@ -785,7 +793,7 @@ def _subst(value, mapping, missing):
     if isinstance(value, list):
         return [_subst(v, mapping, missing) for v in value]
     if isinstance(value, dict):
-        return {k: _subst(v, mapping, missing) for k, v in value.items()}
+        return {k: _subst(v, mapping, missing, k) for k, v in value.items()}
     return value
 
 
