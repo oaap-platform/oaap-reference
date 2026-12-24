@@ -787,9 +787,12 @@ def rights_of_text(text):
 
 
 PANEL_MAX = 16 * 1024
+# fields of an `assistant` item that pass as they are, judged by the gateway:
+# `panel` (RFC-0160) and `context`, the place it wants to know (RFC-0164)
+ASSISTANT_TREES = ("panel", "context")
 
 
-def _panel_problems(at, v):
+def _panel_problems(at, v, name="panel"):
     """An assistant's `panel` (RFC-0160) passes as it is: it is a tree, and its
     sentences ("Rüste für Auftrag {auftrag}") hold the chat's own braces. The
     gateway judges it; here only that it is data, small and without secrets."""
@@ -803,8 +806,8 @@ def _panel_problems(at, v):
             for y in x:
                 yield from leaves(y)
     if not isinstance(v, dict) or len(json.dumps(v, ensure_ascii=False).encode()) > PANEL_MAX:
-        return [f"{at}: 'panel' is an object of at most {PANEL_MAX // 1024} KB"]
-    return [f"{at}: a profile never holds a secret ('panel.{k}')" for k in leaves(v)][:1]
+        return [f"{at}: '{name}' is an object of at most {PANEL_MAX // 1024} KB"]
+    return [f"{at}: a profile never holds a secret ('{name}.{k}')" for k in leaves(v)][:1]
 
 
 def _setup_items_problems(where, sid, items, params):
@@ -828,8 +831,8 @@ def _setup_items_problems(where, sid, items, params):
             if k.lower() in SECRET_WORDS:
                 out.append(f"{at}: a profile never holds a secret ('{k}')")
                 continue
-            if k == "panel" and it.get("kind") == "assistant":
-                out += _panel_problems(at, v)
+            if k in ASSISTANT_TREES and it.get("kind") == "assistant":
+                out += _panel_problems(at, v, k)
                 continue
             texts = v if isinstance(v, list) else [v]
             if isinstance(v, list) and all(isinstance(x, dict) for x in v) and v:
@@ -881,7 +884,7 @@ def render_items(items, values, sid):
     for it in items or []:
         row = {}
         for k, v in it.items():
-            if k == "panel" and it.get("kind") == "assistant":
+            if k in ASSISTANT_TREES and it.get("kind") == "assistant":
                 row[k] = v
             elif isinstance(v, str):
                 r = _render_text(v, values, sid, f"'{k}'")
