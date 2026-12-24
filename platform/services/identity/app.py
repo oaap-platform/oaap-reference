@@ -2293,6 +2293,18 @@ def _face_context():
             "theme_style": Markup(place.card_style(face) if show else "")}
 
 
+def _machine_no_profile(u):
+    """RFC-0159 D17 (spec 2.7): a machine has no profile, or None.
+
+    A terminal's session is in the hands of whoever stands in front of it.
+    Until 0.1.552 that person could change the terminal's display name here
+    -- and apps show that name beside what is written there."""
+    if (u or {}).get("kind", "human") != "machine":
+        return None
+    return ("Dieses Gerät ist mit einem Maschinenkonto angemeldet. Anzeigename "
+            "und Passwort gibt es hier nur für Personen."), 403
+
+
 @app.get("/auth/profile")
 def profile_form():
     if not session_username():
@@ -2301,6 +2313,9 @@ def profile_form():
     u = find_user(users, session_username() or "")
     if not u or not u["active"]:
         return login_redirect()
+    refused = _machine_no_profile(u)
+    if refused:
+        return refused
     return render_template_string(
         PROFILE_PAGE, error=None, done=False,
         display_name=u.get("display_name") or "")
@@ -2321,6 +2336,9 @@ def profile_change():
         u = find_user(users, session_username() or "")
         if not u or not u["active"]:
             return login_redirect()
+        refused = _machine_no_profile(u)
+        if refused:
+            return refused
         if len(name) > DISPLAY_NAME_MAX:
             return render_template_string(
                 PROFILE_PAGE,
@@ -4606,6 +4624,9 @@ def password_form():
     if not session_username():
         return login_redirect()
     u = find_user(load_users(), session_username() or "")
+    refused = _machine_no_profile(u)
+    if refused:
+        return refused
     return render_template_string(
         PASSWORD_PAGE, error=None, done=False,
         forced=bool(u and u.get("must_change_password")),
@@ -4633,6 +4654,9 @@ def password_change():
         u = find_user(users, me)
         if not u or not u["active"]:
             return login_redirect()
+        refused = _machine_no_profile(u)
+        if refused:
+            return refused
         forced = bool(u.get("must_change_password"))
 
         def again(msg, status):

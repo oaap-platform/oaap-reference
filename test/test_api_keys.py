@@ -328,6 +328,25 @@ ok("und die Antwort sagt, wo es stattdessen beendet wird",
 ok("es laeuft danach weiter",
    t.get("/verify", query_string={"roles": "user"}).status_code == 204)
 
+# RFC-0159 D17: davor steht irgendwer. Der Name des Terminals steht in den
+# Apps neben den Eintraegen -- wer ihn aendern kann, unterschreibt fuer andere.
+def _name():
+    return m.find_user(m.load_users(), "terminal-3").get("display_name")
+
+
+_vorher = _name()
+ok("die Profilseite gibt es an einem Terminal nicht", t.get("/auth/profile").status_code == 403)
+r = t.post("/auth/profile", data={"display_name": "Joerg Mueller"})
+ok("und der Anzeigename laesst sich dort nicht aendern",
+   r.status_code == 403 and _name() == _vorher, (r.status_code, _name()))
+ok("die Passwortseite auch nicht", t.get("/auth/password").status_code == 403)
+r = t.post("/auth/password", data={"current": "", "new": "neues-passwort-1"})
+ok("und kein Passwort setzen", r.status_code == 403
+   and "Maschinenkonto" in r.get_data(as_text=True)
+   and not m.find_user(m.load_users(), "terminal-3").get("password_hash"), r.status_code)
+ok("das Terminal laeuft danach weiter",
+   t.get("/verify", query_string={"roles": "user"}).status_code == 204)
+
 m.revoke_key(term["id"])
 ok("den Schluessel zu entziehen beendet das Terminal sofort",
    t.get("/verify", query_string={"roles": "user"}).status_code == 303,
