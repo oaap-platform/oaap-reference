@@ -151,6 +151,20 @@ ok("KÖDER ein Recht, das es nicht gibt", tb.rights_of_text("read asset")[1] != 
 ok("KÖDER Geheimnis im Panel", tb._panel_problems("x", {"forms": [{"token": "a"}]}) != []
    and tb._panel_problems("x", {"t": "x" * 20000}) != [] and tb._panel_problems("x", {"satz": "Rüste {auftrag}"}) == [])
 
+print("=== ein Assistent, der einen Ort verlangt (RFC-0164) ===")
+KARTEN = load("setup", "halle-maschinenkarten.json")
+ok("das zweite Rezept der Halle ist gültig", tr.recipe_problems(KARTEN) == [] and at.setup_recipe_problems(KARTEN, "halle") == [],
+   tr.recipe_problems(KARTEN) + at.setup_recipe_problems(KARTEN, "halle"))
+ort = KARTEN["steps"][0]["items"][4]
+ok("context geht unverändert durch", tb.render_items([ort], {k: "x" for k in ("tools_key", "model")}, "s")[0]["context"] == ort["context"])
+alt = copy.deepcopy(KARTEN)
+alt["needs"]["tools"]["min_version"] = "0.63.0"
+ok("KÖDER ein Gateway, das context nicht kennt: abgelehnt", any("needs the MCP gateway 0.64.0" in x for x in at.setup_recipe_problems(alt, "halle")))
+ok("KÖDER Geheimnis oder Übergröße im context", any("context.token" in x for x in tb._setup_items_problems(
+    "step 1", "s", [dict(ort, context={"bind": {"x": {"token": "a"}}})], {"tools_key": {}, "model": {}}))
+   and tb._panel_problems("x", {"t": "x" * 20000}, "context") != [])
+ok("KÖDER context nur am Assistenten", tb._setup_items_problems("step 1", "s", [{"kind": "view", "id": "v", "context": {"a": {"b": "c"}}}], {}) != [])
+
 print("=== der Knoten kopiert je Mandant ===")
 tenants = a.load_tenants()
 tenants.update({"t-kunde": {"label": "kunde", "name": "Kunde"}, "t-pxx": {"label": "pxx", "name": "PXX"}})
