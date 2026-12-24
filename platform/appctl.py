@@ -112,6 +112,7 @@ import docs_publish  # noqa: E402
 # RFC-0119: the assistant templates an app brings -- pure rules, tested on paper.
 import app_templates  # noqa: E402
 import app_apis  # noqa: E402 -- manifest 0.30 apis (RFC-0147 §11)
+import displays  # noqa: E402 -- manifest 0.36 display (RFC-0159 §14)
 # RFC-0122: guest stacks -- the rules over Docker's own report.
 import stacks  # noqa: E402
 
@@ -7310,7 +7311,7 @@ def _read_file(path):
 # node already in the field, or every extension to the format becomes a
 # flag day for the whole fleet.
 MANIFEST_MAJOR = 0
-MANIFEST_MINOR = 35     # 0.35 adds backup.covered (the app learns until when its data is in an archive, RFC-0076 §5, data.backup 2.10); 0.34 adds mcp_catalog.roles (the app opens its catalog to the gateway's principal, RFC-0073 §16 D15a, runtime 2.32.8); 0.33 adds front (the app may be its tenant's front, RFC-0115 §18); 0.32 adds apis[].when (an API only where the instance configuration matches, V5 15.12.); 0.31 adds services.<s>.calls (calls without a person through a destination app:<instance>, RFC-0146 §15, runtime 2.52); 0.30 adds 'apis' (an app's own API as an offering, RFC-0147 §11, runtime 2.51); 0.29 adds routes[].may_be_public (RFC-0146 §14, runtime 2.50); 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
+MANIFEST_MINOR = 36     # 0.36 adds display (one address of the app for a screen without a person, RFC-0159 §14, runtime 2.32.10); 0.35 adds backup.covered (the app learns until when its data is in an archive, RFC-0076 §5, data.backup 2.10); 0.34 adds mcp_catalog.roles (the app opens its catalog to the gateway's principal, RFC-0073 §16 D15a, runtime 2.32.8); 0.33 adds front (the app may be its tenant's front, RFC-0115 §18); 0.32 adds apis[].when (an API only where the instance configuration matches, V5 15.12.); 0.31 adds services.<s>.calls (calls without a person through a destination app:<instance>, RFC-0146 §15, runtime 2.52); 0.30 adds 'apis' (an app's own API as an offering, RFC-0147 §11, runtime 2.51); 0.29 adds routes[].may_be_public (RFC-0146 §14, runtime 2.50); 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
                         # 0.3 adds data_model/contributes/consumes
                         # (RFC-0031 Schritt 2, oaap.data.model 0.1);
                         # 0.4 adds launchpad.group/embeddable
@@ -9240,6 +9241,38 @@ def cmd_migrate_stream_close(_args):
     if trust_changed:
         print("  Behind the edge, apps now see the scheme the visitor used "
               "(https), not the edge's plain hop.")
+
+
+def cmd_migrate_terminal_roles(_args):
+    """0.1.554 (RFC-0159 D15): a terminal's session holds the roles its KEY
+    and its principal carry -- until now the principal's alone. Say once
+    which terminals lose a role by that; nothing is changed here."""
+    told = os.path.join(DATA_DIR, "app", ".terminal-roles-told")
+    if os.path.exists(told):
+        return
+    out = _identity_exec(
+        "import json, app as m\n"
+        "us = {u['username']: u for u in m.load_users()}\n"
+        "rows = []\n"
+        "for k in m.load_keys():\n"
+        "    u = us.get(k['principal'])\n"
+        "    if not k.get('terminal') or k.get('revoked') or not u:\n"
+        "        continue\n"
+        "    if k.get('expires') and k['expires'] <= m._now_iso():\n"
+        "        continue\n"
+        "    lost = sorted(set(u['roles']) - set(k['roles']))\n"
+        "    if lost:\n"
+        "        rows.append([k['id'], k['principal'], k.get('label') or '', lost])\n"
+        "print(json.dumps(rows))\n")
+    rows = json.loads((out or "").strip().splitlines()[-1])
+    if rows:
+        print("")
+        print("Terminals now hold only the roles of their own key (RFC-0159 D15):")
+        for kid, who, label, lost in rows:
+            print(f"  {who} ({label or kid}): no longer {', '.join(lost)}. "
+                  "If it needs them, set the terminal up again.")
+    with open(told, "w", encoding="utf-8") as f:
+        f.write(f"{len(rows)}\n")
 
 
 def cmd_migrate_retained(_args):
@@ -19789,6 +19822,10 @@ def validate_manifest(m):
                 errs.append(err)
         # Manifest 0.30 (RFC-0147 §11): the app's own API as an offering.
         errs.extend(app_apis.declaration_errors(m))
+        # Manifest 0.36 (RFC-0159 §14.3): what a display may be given.
+        err = displays.declaration_error(m)
+        if err:
+            errs.append(err)
         # Manifest 0.20 (RFC-0119): the app's assistant templates.
         if "assistant_templates" in m:
             err = app_templates.declaration_error(m)
@@ -21481,6 +21518,24 @@ def instance_keys_retire(name, keep_authz=False):
         {"OAAP_T_INST": name, "OAAP_T_KEEP": "1" if keep_authz else "0"})
     _node_case_key_forget(name)
     return json.loads(out.strip().splitlines()[-1])
+
+
+def instance_terminals_retire(name):
+    """RFC-0159 §14: the displays of an instance, and the workplace
+    terminals limited to it, end with its key. Best effort and said aloud,
+    like the keys above; never part of a key renewal."""
+    try:
+        out = _identity_exec(
+            "import json, os, app as m\n"
+            "print(json.dumps(m.retire_instance_terminals(os.environ['OAAP_T_INST'])))\n",
+            {"OAAP_T_INST": name})
+        ended = json.loads(out.strip().splitlines()[-1])
+        if ended:
+            print(f"Signed off {len(ended)} screen(s) and terminal(s) of '{name}': "
+                  + ", ".join(ended) + ".")
+    except (Exception, SystemExit) as e:        # noqa: BLE001
+        print(f"WARNING: the screens of '{name}' could not be signed off: {e}. "
+              "End them in the portal under 'Zugänge'.", file=sys.stderr)
 
 
 def instance_keys_issue(name, tenant_id, app_id, which, administer=False, port=None):
@@ -24999,9 +25054,17 @@ def app_apis_publish_instance(name, inst, pkg):
 
 def _app_apis_lan_site(name, inst):
     """F8: the instance's LAN site was written before its record named the
-    `apis` prefixes; write it once more now that it does."""
-    if not (inst or {}).get("apis") or not inst.get("port"):
+    `apis` prefixes; write it once more now that it does. The same for
+    `display` (RFC-0159): its site header comes from the record, and a
+    version that dropped the block must lose the header again."""
+    if not (inst or {}).get("port") or not inst.get("routes"):
         return
+    if not inst.get("apis"):
+        have = _read_file(os.path.join(CADDY_APPS_DIR, f"{name}.caddy")) or ""
+        want = site_display_lines(name)
+        if want == [ln for ln in have.splitlines()
+                    if ln.strip().startswith(f"request_header {displays.SITE_HEADER} ")]:
+            return
     write_app_caddy(name, inst)
     reload_gateway()
 
@@ -27436,7 +27499,12 @@ IDENTITY_HEADERS = ("X-OAAP-User", "X-OAAP-Roles", "X-OAAP-User-Id",
                     # can match calls signed in at the realm to the person.
                     # Same list, so stripped, copied and kept out of the log
                     # like every other.
-                    "X-OAAP-User-Idp")
+                    "X-OAAP-User-Idp",
+                    # 0.1.554 (RFC-0159 P4, identity 2.19): "display:<key id>"
+                    # or "workplace:<key id>" when a terminal's session is
+                    # calling, empty for everybody else -- an app narrows
+                    # what a display gets by it.
+                    displays.HEADER)
 ASSERTION_HEADER = "X-OAAP-User-Assertion"
 
 _COPY_IDENTITY = "copy_headers " + " ".join(IDENTITY_HEADERS)
@@ -27478,7 +27546,9 @@ _COPY_DEVICE = _COPY_IDENTITY + " " + " ".join(DEVICE_DOOR_HEADERS)
 # there ends the right one of the browser's sign-ins. Set inside that
 # block only; an app never receives it.
 SITE_TENANT_HEADER = "X-OAAP-Site-Tenant"
-NOT_PLATFORM_HEADERS = ("X-OAAP-Groups", "X-OAAP-Tenant", SITE_TENANT_HEADER)
+# X-OAAP-Site-Display (RFC-0159 §14.5): the same, for pairing a screen.
+NOT_PLATFORM_HEADERS = ("X-OAAP-Groups", "X-OAAP-Tenant", SITE_TENANT_HEADER,
+                        displays.SITE_HEADER)
 
 
 def strip_not_platform(indent="\t"):
@@ -27738,8 +27808,22 @@ def api_prefixes_of(scope):
         _API_PREFIX_CACHE["map"] = {
             k: [a["path"] for a in (i.get("apis") or []) if isinstance(a, dict) and a.get("path")]
             for k, i in (reg.get("instances") or {}).items()}
+        _API_PREFIX_CACHE["display"] = {
+            k: displays.site_value(k, i.get("display"))
+            for k, i in (reg.get("instances") or {}).items() if not is_rehearsal(i)}
         _API_PREFIX_CACHE["stamp"] = stamp
     return _API_PREFIX_CACHE["map"].get(scope, [])
+
+
+def site_display_lines(scope, indent="\t\t"):
+    """RFC-0159 §14.5: identity learns on this instance's /auth/* that a
+    screen may be paired here, and to what. Nothing for an app without the
+    block -- then /auth/terminal says so. A rehearsal has no displays."""
+    if not scope:
+        return []
+    api_prefixes_of(scope)                    # reads the registry when it changed
+    v = (_API_PREFIX_CACHE.get("display") or {}).get(scope, "")
+    return [f'{indent}request_header {displays.SITE_HEADER} "{v}"'] if v else []
 
 
 def rehearsal_keys():
@@ -28443,6 +28527,7 @@ def site_body(routes, container, svc_port, groups=None, scope="", throttle=None,
     lines.append("\thandle /auth/* {")
     lines += strip_identity()
     lines += site_tenant_lines(tenant)
+    lines += site_display_lines(scope)
     lines.append("\t\treverse_proxy identity:8000")
     lines.append("\t}")
     lines += _platform_site_lines(routes, groups, scope, tenant, login_only)
@@ -28772,6 +28857,8 @@ def _portal_site_body():
     lines = []
     lines.append("\thandle /auth/* {")
     lines += strip_identity()
+    # no instance here, so nothing to pair a screen to (RFC-0159 §14.5)
+    lines.append(f"\t\trequest_header -{displays.SITE_HEADER}")
     lines.append("\t\treverse_proxy identity:8000")
     lines.append("\t}")
     lines.append("\thandle /setup* {")
@@ -38473,6 +38560,9 @@ def _install_from_dir(pkg, args, source):
         # Manifest 0.30 (RFC-0147 §11): the app's own API -- prefixes a
         # subscription key may reach, and the OpenAPI the portal shows.
         "apis": app_apis.apis_of(m, env),
+        # Manifest 0.36 (RFC-0159 §14.3): the prefix a display may be given
+        # an address below, and where a person picks it. {} without.
+        "display": displays.display_of(m),
         # Manifest 0.33 (RFC-0115 §18, D16): may this instance be its tenant's
         # front, and does it need the session there (D18)? {} when not.
         "front": front_wanted(m, env),
@@ -38888,6 +38978,7 @@ def remove_instance(reg, name, purge):
     reload_gateway()
     drop_token(name, "instance removed")
     grants_drop_for(name, "instance removed")
+    instance_terminals_retire(name)
     _authz_close_admin_door(name)
     tid = resolve_tenant(inst.get("tenant")) or ""
     local = instance_name(name, inst)
@@ -39109,6 +39200,8 @@ def rekey_instance(reg, old_key, new_key, grace):
     # principal goes, so a later instance under the old name shares nothing
     # with this one. Before 0.1.202 a rename left the twin refusing the
     # instance and the case key failing at its own door.
+    # A display holds the old key AND the old address: it is paired again.
+    instance_terminals_retire(old_key)
     env = load_env(new_key, inst)
     had = [v for v in INSTANCE_KEY_VARS if env.get(v)]
     if had:
@@ -41136,6 +41229,8 @@ def cmd_key(args):
         out = _identity_exec(
             "import json, os, app as m\n"
             "rec = m.revoke_key(os.environ['OAAP_K_ID'])\n"
+            "if rec and rec.get('display'):\n"
+            "    m._display_retire(rec, 'root', 'server_admin')\n"
             "print(json.dumps(m.public_key(rec) if rec else None))\n",
             {"OAAP_K_ID": args.name})
         rec = json.loads(out)
@@ -56376,6 +56471,10 @@ def build_parser():
                          help="internal: drop 'left behind' notes about data "
                               "an installed instance is using")
     pmr.set_defaults(fn=cmd_migrate_retained)
+    pmt = sub.add_parser("migrate-terminal-roles",
+                         help="internal: name the terminals that lose a role "
+                              "(RFC-0159 D15)")
+    pmt.set_defaults(fn=cmd_migrate_terminal_roles)
     pmi = sub.add_parser("migrate-identity-headers",
                          help="internal: carry RFC-0040's identity headers "
                               "into sites written before 0.1.107")

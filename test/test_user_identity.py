@@ -78,7 +78,9 @@ NEW = ("X-OAAP-User-Id", "X-OAAP-Display-Name", "X-OAAP-Email")
 # way out -- stripped and copied like the five, so it belongs on the list.
 ok("die Liste nennt die zwei alten, die drei neuen und die Zusicherung",
    appctl.IDENTITY_HEADERS == ("X-OAAP-User", "X-OAAP-Roles") + NEW
-   + ("X-OAAP-User-Assertion", "X-OAAP-User-Idp"),
+   + ("X-OAAP-User-Assertion", "X-OAAP-User-Idp",
+      # 0.1.554 (RFC-0159 P4): Art und Kennung eines Terminals
+      "X-OAAP-Terminal"),
    appctl.IDENTITY_HEADERS)
 
 appctl_src = read(PLATFORM_DIR, "appctl.py")
@@ -130,7 +132,9 @@ ok("der /auth/*-Block jeder Instanz entfernt alle fuenf",
 stripped = [l.strip().removeprefix("request_header -")
             for l in caddyfile.splitlines()
             if l.strip().startswith("request_header -X-OAAP-")
-            and l.strip() not in {f"request_header -{h}" for h in appctl.DEVICE_DOOR_HEADERS}]
+            and l.strip() not in {f"request_header -{h}" for h in appctl.DEVICE_DOOR_HEADERS}
+            # RFC-0159: die Kopplungszeile, test_displays.py prueft sie
+            and l.strip() not in {f"request_header -{h}" for h in appctl.NOT_PLATFORM_HEADERS}]
 # Sechs seit 0.1.129: /connect/tunnel (oaap.net.connector) ist die
 # sechste oeffentliche Route. Sieben seit 0.1.131: /connect/client, der
 # Laptop-Client der Freigaben (oaap.net.connector 2.8.5). Acht seit

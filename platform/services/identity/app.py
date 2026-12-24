@@ -70,6 +70,8 @@ import gate_openapi  # noqa: E402
 # appctl and the portal.
 import coupling  # noqa: E402
 import app_apis  # noqa: E402 -- RFC-0147 §11, an app's own API
+import displays  # noqa: E402 -- RFC-0159 §14, a screen that reaches one address
+import qr  # noqa: E402 -- the code such a screen shows
 # RFC-0142 stage 2: a phone paired to a person -- codes, device sessions,
 # the device key and the passkey (pure; this file keeps the store).
 import devices  # noqa: E402
@@ -276,10 +278,13 @@ def may_pass_maintenance(user, maint):
     return False
 
 
-def maintenance_response(maint):
+def maintenance_response(maint, screen=False):
     """503 with Retry-After: the page, or JSON for a machine caller. The
     sentence is the operator's own text, escaped; the page is the
-    platform's, never the app's."""
+    platform's, never the app's.
+
+    `screen`: a display (RFC-0159 §14.4) has nobody to press reload, so its
+    page asks again every minute and offers no sign-in."""
     from markupsafe import escape
     message = maint.get("message") or MAINTENANCE_DEFAULT
     accept = request.headers.get("Accept", "")
@@ -288,14 +293,16 @@ def maintenance_response(maint):
         return (json.dumps({"error": "maintenance", "message": message}), 503,
                 {**headers, "Content-Type": "application/json"})
     body = ("<!doctype html><html lang=\"de\"><head><meta charset=\"utf-8\">"
+            + ("<meta http-equiv=\"refresh\" content=\"60\">" if screen else "") +
             "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
             "<title>Wartung</title><style>body{font-family:system-ui,sans-serif;"
             "display:grid;place-items:center;min-height:100vh;margin:0;"
             "background:#f4f5f7;color:#1c2330}main{max-width:32rem;padding:2rem;"
             "text-align:center}h1{font-size:1.4rem}a{color:#555;font-size:.85rem}"
             "</style></head><body><main><h1>Wartungsarbeiten</h1><p>"
-            + str(escape(message)) + "</p><p><a href=\"/auth/login\">"
-            "Administrator? Anmelden</a></p></main></body></html>")
+            + str(escape(message)) + "</p>"
+            + ("" if screen else "<p><a href=\"/auth/login\">"
+               "Administrator? Anmelden</a></p>") + "</main></body></html>")
     return body, 503, {**headers, "Content-Type": "text/html; charset=utf-8"}
 
 
@@ -1075,7 +1082,7 @@ def user_idp(user):
     return _header_value(f"{issuer} {subject}")
 
 
-def identity_headers(user, instance=""):
+def identity_headers(user, instance="", terminal=""):
     """The trusted headers the gateway copies onto the app's request.
 
     ALWAYS all five, empty where there is no value, never a shorter
@@ -1103,6 +1110,9 @@ def identity_headers(user, instance=""):
         assertion.HEADER: user_assertion(user, instance),
         # 0.1.307: always present, empty where there is none (the overwrite rule).
         "X-OAAP-User-Idp": user_idp(user),
+        # 0.1.554 (RFC-0159 P4): the kind and key id of a terminal's session,
+        # empty for everybody else (the overwrite rule).
+        displays.HEADER: terminal,
     }
 
 
@@ -1443,6 +1453,32 @@ def _in_days_iso(days):
                          time.gmtime(time.time() + days * 86400))
 
 
+_KEYS_MUTEX = threading.Lock()
+
+
+@contextlib.contextmanager
+def _keys_lock():
+    """Held from the read to the write by everything that changes the keys
+    (0.1.554). `_touch_key` writes too, once an hour per key: without the
+    lock its older copy could undo a revocation of the same moment.
+    Inside users_rw() is fine; the other way round never."""
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+    with _KEYS_MUTEX:
+        fd = None
+        if fcntl is not None:
+            fd = os.open(KEYS_FILE + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            if fd is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+
 def load_keys():
     keys = _load(KEYS_FILE, [])
     for k in keys:
@@ -1475,11 +1511,13 @@ def public_key(k):
             "kind": k.get("kind") or "tenant", "node": k.get("node", ""),
             "grants": k.get("grants") or [],
             # RFC-0147 §11: the prefixes a subscription key reaches
-            "paths": k.get("paths") or []}
+            "paths": k.get("paths") or [],
+            # RFC-0159 §14: {place, view, origin} of a display, else None
+            "display": k.get("display")}
 
 
 def issue_key(users, principal, roles, instance, label, days, created_by,
-              terminal=False, secret_hash=None, paths=None):
+              terminal=False, secret_hash=None, paths=None, display=None, kid=None):
     """Mint one key. Returns (record, secret) -- the secret is the only
     time the caller ever sees it.
 
@@ -1518,11 +1556,6 @@ def issue_key(users, principal, roles, instance, label, days, created_by,
     if not 1 <= days <= KEY_MAX_DAYS:
         raise ValueError(f"Gueltigkeit: 1 bis {KEY_MAX_DAYS} Tage "
                          "(RFC-0027 D3 -- 'nie' gibt es nicht).")
-    keys = load_keys()
-    while True:
-        kid = secrets.token_hex(4)
-        if not any(k["id"] == kid for k in keys):
-            break
     if secret_hash is not None:
         secret_hash = str(secret_hash)
         if not KEY_HASH_RE.match(secret_hash):
@@ -1532,7 +1565,7 @@ def issue_key(users, principal, roles, instance, label, days, created_by,
     else:
         secret = secrets.token_urlsafe(32)
         secret_hash = generate_password_hash(secret)
-    rec = {"id": kid, "principal": principal, "tenant": u.get("tenant", ""),
+    rec = {"id": "", "principal": principal, "tenant": u.get("tenant", ""),
            "roles": sorted(wanted), "instance": (instance or "").strip(),
            "label": (label or "").strip(),
            "hash": secret_hash,
@@ -1548,9 +1581,21 @@ def issue_key(users, principal, roles, instance, label, days, created_by,
         if not rec["instance"] or app_apis.key_paths_error(paths):
             raise ValueError("Die Pfade eines Abos brauchen eine Instanz und die Form [{name, path}].")
         rec["paths"] = [{"name": x["name"], "path": x["path"]} for x in paths]
-    keys.append(rec)
-    _save(KEYS_FILE, keys)
+    if display:
+        rec["display"] = dict(display)
+    with _keys_lock():
+        keys = load_keys()
+        rec["id"] = kid = kid or _free_kid(keys)
+        keys.append(rec)
+        _save(KEYS_FILE, keys)
     return rec, (f"oaapk_{kid}_{secret}" if secret is not None else None)
+
+
+def _free_kid(keys):
+    while True:
+        kid = secrets.token_hex(4)
+        if not any(k["id"] == kid for k in keys):
+            return kid
 
 
 def issue_broker_key(kind, name, node, grants, label, days, created_by):
@@ -1592,21 +1637,19 @@ def issue_broker_key(kind, name, node, grants, label, days, created_by):
     if not 1 <= days <= KEY_MAX_DAYS:
         raise ValueError(f"Gueltigkeit: 1 bis {KEY_MAX_DAYS} Tage "
                          "(RFC-0027 D3 -- 'nie' gibt es nicht).")
-    keys = load_keys()
-    while True:
-        kid = secrets.token_hex(4)
-        if not any(k["id"] == kid for k in keys):
-            break
     secret = secrets.token_urlsafe(32)
-    rec = {"id": kid, "principal": f"{kind}:{name}", "tenant": "",
+    rec = {"id": "", "principal": f"{kind}:{name}", "tenant": "",
            "roles": [], "instance": "", "label": (label or "").strip(),
            "kind": kind, "node": rec_node, "grants": rec_grants,
            "hash": generate_password_hash(secret),
            "created": _now_iso(), "expires": _in_days_iso(days),
            "last_used": "", "created_by": created_by, "revoked": False,
            "terminal": False}
-    keys.append(rec)
-    _save(KEYS_FILE, keys)
+    with _keys_lock():
+        keys = load_keys()
+        rec["id"] = kid = _free_kid(keys)
+        keys.append(rec)
+        _save(KEYS_FILE, keys)
     return rec, f"oaapk_{kid}_{secret}"
 
 
@@ -1615,13 +1658,14 @@ def revoke_key(kid):
     credential you cannot withdraw within seconds is one you do not
     really control. The record is kept -- a revoked key that vanished
     would take its own history with it."""
-    keys = load_keys()
-    rec = next((k for k in keys if k["id"] == kid), None)
-    if rec is None:
-        return None
-    rec["revoked"] = True
-    rec["revoked_at"] = _now_iso()
-    _save(KEYS_FILE, keys)
+    with _keys_lock():
+        keys = load_keys()
+        rec = next((k for k in keys if k["id"] == kid), None)
+        if rec is None:
+            return None
+        rec["revoked"] = True
+        rec["revoked_at"] = _now_iso()
+        _save(KEYS_FILE, keys)
     return rec
 
 
@@ -1634,12 +1678,16 @@ def _touch_key(kid):
     the resolution is deliberately coarse.
     """
     now = _now_iso()
-    keys = load_keys()
-    rec = next((k for k in keys if k["id"] == kid), None)
+    rec = next((k for k in load_keys() if k["id"] == kid), None)
     if rec is None or rec["last_used"][:13] == now[:13]:
         return
-    rec["last_used"] = now
-    _save(KEYS_FILE, keys)
+    with _keys_lock():
+        keys = load_keys()
+        rec = next((k for k in keys if k["id"] == kid), None)
+        if rec is None or rec["last_used"][:13] == now[:13]:
+            return
+        rec["last_used"] = now
+        _save(KEYS_FILE, keys)
 
 
 def _key_refusal(code, detail, status=401):
@@ -1683,7 +1731,8 @@ def _by_key(token, instance, mqtt=False, uri=None):
     if _login_blocked(brakes[0]) or (_login_blocked(brakes[1]) and not live):
         return None, "key", _key_refusal("invalid_token",
                                          "too many failed attempts", 429)
-    if not live or not check_password_hash(rec["hash"], secret):
+    # a display's secret was thrown away at pairing; nobody can present it
+    if not live or rec.get("display") or not check_password_hash(rec["hash"], secret):
         for b in brakes:
             _login_failed(b)
         return None, "key", _key_refusal("invalid_token",
@@ -2000,8 +2049,8 @@ def app_clients_key():
     return {"key": public_key(rec), "secret": secret}, 201
 
 
-def _terminal_key_ok(kid):
-    """Is the key behind a terminal session still good?
+def _terminal_rec(kid):
+    """The live key record behind a terminal session, or None.
 
     Checked on EVERY request, not once at enrolment. Without this the
     cookie would outlive the credential it came from, and revoking a
@@ -2009,8 +2058,70 @@ def _terminal_key_ok(kid):
     rebooted it -- which is the same as not revoking it.
     """
     rec = next((k for k in load_keys() if k["id"] == kid), None)
-    return bool(rec and not rec["revoked"]
-                and (not rec.get("expires") or rec["expires"] > _now_iso()))
+    if rec and not rec["revoked"] \
+            and (not rec.get("expires") or rec["expires"] > _now_iso()):
+        return rec
+    return None
+
+
+def _terminal_roles(rec, user):
+    """RFC-0159 D15: a terminal holds the roles its key AND its principal
+    carry, by the same line as a key presented as a bearer."""
+    return sorted((set(rec["roles"]) & set(user["roles"])) - KEY_FORBIDDEN_ROLES)
+
+
+def _display_live():
+    """(key record, principal) of this browser's display session, or
+    (None, None) when it is none -- or none any more."""
+    kid = session.get("display_key")
+    rec = _terminal_rec(kid) if kid else None
+    if not rec or not rec.get("display") or not rec.get("instance") \
+            or len(rec.get("paths") or []) != 1:
+        return None, None
+    user = find_user(load_users(), rec["principal"])
+    if not user or not user["active"] or user.get("kind") != "machine":
+        return None, None
+    return rec, user
+
+
+def _screen_navigation():
+    """A screen loading a page, rather than its script. Fetch metadata where
+    the browser sends it; over plain http in a LAN it does not, and there a
+    GET that asks for HTML is the page."""
+    if request.headers.get("Sec-Fetch-Mode") or request.headers.get("Sec-Fetch-Dest"):
+        return is_navigation()
+    return "text/html" in request.headers.get("Accept", "")
+
+
+def _display_shut(rec, title, text):
+    """403 for a live display: a page with the way back, or a sentence."""
+    if not _screen_navigation():
+        return {"error": "display", "detail": text}, 403, {"Cache-Control": "no-store"}
+    d = rec["display"]
+    return render_template_string(
+        DISPLAY_PAGE, title=title, text=text,
+        back=d.get("origin", "") + rec["paths"][0]["path"]), 403, {"Cache-Control": "no-store"}
+
+
+def _by_display(instance):
+    """The session of a display (RFC-0159 §14.4 point 3), judged on every
+    /verify: a live key, ITS instance, and an address under ITS path. What
+    the gateway did not say -- no instance, no path -- is refused."""
+    rec, user = _display_live()
+    if rec is None:
+        if _screen_navigation():
+            return None, "session", redirect("/auth/terminal", code=303)
+        return None, "session", ({"error": "display_ended"}, 401,
+                                 {"Cache-Control": "no-store"})
+    path = app_apis.request_path(request.headers.get("X-Forwarded-Uri", ""))
+    if not instance or rec["instance"] != instance or not path \
+            or not app_apis.match(path, rec["paths"]):
+        return None, "session", _display_shut(
+            rec, "Hier geht es nicht weiter",
+            "Dieser Bildschirm zeigt nur seine eigene Ansicht.")
+    _touch_key(rec["id"])
+    g.terminal = displays.PREFIX + rec["id"]
+    return dict(user, roles=_terminal_roles(rec, user)), "session", None
 
 
 def _by_session():
@@ -2023,11 +2134,19 @@ def _by_session():
     if kid:
         username = _flat_username()
         user = find_user(load_users(), username) if username else None
+        rec = _terminal_rec(kid)
         if (not user or not user["active"]
                 or session.get("epoch") != user.get("session_epoch", 0)
-                or not _terminal_key_ok(kid)):
+                or not rec):
             session.clear()
             return None, "session", login_redirect()
+        # RFC-0159 M1: a limit holds on every request, as for a bearer
+        if rec.get("instance") and request.path == "/verify" \
+                and request.args.get("instance", "") != rec["instance"]:
+            return None, "session", (
+                "Dieses Terminal ist auf eine Anwendung begrenzt.", 403)
+        user = dict(user, roles=_terminal_roles(rec, user))
+        g.terminal = "workplace:" + kid
     else:
         tid, entry = _pick()
         if entry is None:
@@ -2101,6 +2220,10 @@ def resolve_principal(instance=""):
         # subscription key is judged against; anywhere else it is refused
         return _by_key(token, instance,
                        uri=_requested_uri() if request.path == "/verify" else None)
+    # RFC-0159 §14.4: a display exists at the gateway's check and nowhere
+    # else; every other page reads its session as nobody's.
+    if session.get("display_key") and request.path == "/verify":
+        return _by_display(instance)
     return _by_session()
 
 
@@ -2291,6 +2414,14 @@ def _face_context():
         tid, face, show = None, place.theme_of({}), False
     return {"face": face, "at_place": bool(tid), "show_face": show,
             "theme_style": Markup(place.card_style(face) if show else "")}
+
+
+DISPLAY_PAGE = _HEAD + "<title>{{ title }}</title>" + _CARD_STYLE + "{{ theme_style }}" \
+    + _MARK_SVG.join([
+        "<body><div class='card'>",
+        """<h1>{{ title }}</h1><p>{{ text }}</p>
+{% if back %}<p><a href="{{ back }}">Zurück zur Ansicht</a></p>{% endif %}
+</div></body></html>"""])
 
 
 def _machine_no_profile(u):
@@ -2916,7 +3047,7 @@ def verify():
     maint = maintenance_of(request.args.get("instance", ""))
     if maint is not None and not may_pass_maintenance(
             user if refusal is None else None, maint):
-        return maintenance_response(maint)
+        return maintenance_response(maint, screen=bool(session.get("display_key")))
     if refusal is not None:
         return refusal
     required = request.args.get("roles", "")
@@ -2945,7 +3076,8 @@ def verify():
             return _other_tenant_refusal(user)
     # Spec 2.11: an assertion says a PERSON is at the screen. A key is not
     # that, whoever it belongs to, so it gets the header empty.
-    hdrs = identity_headers(user, "" if _method == "key" else request.args.get("instance", ""))
+    hdrs = identity_headers(user, "" if _method == "key" else request.args.get("instance", ""),
+                            terminal=getattr(g, "terminal", "") if _method == "session" else "")
     # RFC-0142 §4a, stage 2b: a phone paired from another node's app. The
     # gateway's /m/api door copies this one header to the portal, which
     # answers CORS for exactly this origin -- no other caller has it.
@@ -4483,7 +4615,7 @@ TERMINAL_DONE = """
 <p>Es meldet sich <em>nicht</em> mehr ab. Beendet wird das im Portal unter
    Zugänge, indem der Schlüssel dieses Geräts entzogen wird — das wirkt
    sofort, auch wenn niemand am Gerät ist.</p>
-<p><a href="/">Weiter</a></p>
+{% if home %}<p><a href="{{ home }}">Weiter</a></p>{% endif %}
 </body>"""
 
 
@@ -4501,7 +4633,15 @@ def terminal_enrol():
     at the machine. It must never travel in a URL.
     """
     token = (request.form.get("key") or "").strip()
-    user, _method, refusal = _by_key(token, "")
+    # RFC-0159 M1: a key limited to an instance is judged against its own
+    # limit here; every request of the session then keeps to it. Only a key
+    # made for a terminal: a capability's or a subscription's never becomes
+    # a browser session.
+    m = KEY_TOKEN_RE.fullmatch(token)
+    rec = next((k for k in load_keys() if m and k["id"] == m.group(1)), {})
+    limit = rec.get("instance", "") if rec.get("terminal") and not rec.get("paths") \
+        and API_INSTANCE_RE.match(rec.get("instance", "")) else ""
+    user, _method, refusal = _by_key(token, limit)
     if refusal is not None:
         return refusal
     if user.get("kind") != "machine":
@@ -4517,7 +4657,342 @@ def terminal_enrol():
           detail="key " + session["terminal_key"])
     print(f"terminal enrolled: {user['username']} from {_client_ip()}",
           flush=True)
-    return render_template_string(TERMINAL_DONE, who=user["username"])
+    return render_template_string(TERMINAL_DONE, who=user["username"],
+                                  home=_terminal_home(request.form.get("home", ""), limit))
+
+
+def _terminal_home(url, limit):
+    """Where a new terminal goes first. One limited to an app cannot open
+    the portal, so the portal names the app's address -- used only when this
+    session's cookie reaches it."""
+    if not limit:
+        return "/"
+    try:
+        p = urlsplit(url)
+        host, own = (p.hostname or "").lower(), _forwarded_host()
+        ext, tenants = _external_host(), known_tenants()
+        scope = place.cookie_scope(own, ext, tenants)
+        if p.scheme in ("http", "https") and not p.username and (
+                host == own or (scope and place.cookie_scope(host, ext, tenants) == scope)):
+            return url
+    except Exception:            # noqa: BLE001 -- a bad address costs the link only
+        pass
+    return ""
+
+
+# ------------------------------------------- a display (RFC-0159 §14.4, §14.5)
+
+# While a display is live these end or replace its session, so they are
+# shut there (D14): whoever stands in front of it is not its owner.
+DISPLAY_CLOSED = ("/auth/login", "/auth/logout", "/auth/oidc/start", "/auth/oidc/callback")
+
+
+@app.before_request
+def _guard_display():
+    if not session.get("display_key"):
+        return None
+    if request.path not in DISPLAY_CLOSED \
+            and not (request.path == "/auth/terminal" and request.method == "POST"):
+        return None
+    rec, _user = _display_live()
+    if rec is None:
+        session.clear()          # ended: an ordinary browser again
+        return None
+    return _display_shut(rec, "Anmelden geht hier nicht",
+                         "Zum Arbeiten bitte das eigene Gerät benutzen.")
+
+
+SCREEN_PAGE = _HEAD + """<title>Bildschirm koppeln</title>""" + _CARD_STYLE + """
+<style>.card{width:min(30rem,94vw);text-align:center}.qr svg{width:min(20rem,70vw);height:auto}
+.digits{font-size:3.4rem;font-weight:700;letter-spacing:.35em;margin:.2rem 0 .2rem .35em}
+.code{font-size:1.3rem;letter-spacing:.15em;font-family:ui-monospace,monospace}
+.go{display:inline-block;padding:.8rem 1.4rem;border-radius:.4rem;background:var(--blue-600);
+color:var(--btn-text);text-decoration:none}</style>
+{{ theme_style }}<body><div class="card"><h1>Bildschirm koppeln</h1>
+{% if ended %}<p class="err">Dieser Bildschirm wurde abgemeldet.</p>{% endif %}
+{% if state == "none" %}
+<p>Unter dieser Adresse gibt es keine Ansicht für Bildschirme.</p>
+<p class="hint">Öffne <code>/auth/terminal</code> auf der Adresse der Anwendung, deren Ansicht hier
+stehen soll. Ein Arbeitsplatz-Terminal richtest du im Portal unter „Zugänge“ ein.</p>
+{% elif state == "signed_in" %}
+<p>Dieser Browser ist angemeldet als <strong>{{ names|join(", ") }}</strong>. Mit dem Koppeln enden
+diese Anmeldungen hier.</p><p><a class="go" href="/auth/terminal?go=1">Trotzdem koppeln</a></p>
+<p><a href="/">Zurück</a></p>
+{% elif state == "pause" %}
+<p>Es hat noch niemand gekoppelt.</p><p><a class="go" href="/auth/terminal?go=1&amp;neu=1">Neuen Code zeigen</a></p>
+{% elif state == "busy" %}
+<p class="err">Hier warten gerade zu viele Bildschirme auf das Koppeln. Bitte in fünf Minuten noch einmal.</p>
+{% else %}
+<div class="qr">{{ svg }}</div>
+<p>Mit dem Handy scannen, Ansicht wählen und dort diese Ziffern eintippen:</p>
+<p class="digits">{{ digits }}</p>
+<p class="hint">Ohne Kamera: im Portal unter „Zugänge“ → „Bildschirm koppeln“ den Code eingeben:<br>
+<span class="code">{{ code[:4] }}-{{ code[4:] }}</span></p>
+<p class="hint" id="s">Wartet auf das Koppeln …</p>
+<noscript><p class="err">Dieser Browser führt kein JavaScript aus und kann nicht gekoppelt werden.</p></noscript>
+<script>
+(function(){var s=document.getElementById("s");function again(){location.replace("/auth/terminal?go=1");}
+function ask(){fetch("/auth/terminal/poll",{method:"POST",headers:{Accept:"application/json"}})
+.then(function(r){return r.json();}).then(function(d){
+if(d.state==="paired"){s.textContent="Gekoppelt.";location.replace(d.next);}
+else if(d.state==="open"){setTimeout(ask,2000);}else{again();}})
+.catch(function(){s.textContent="Keine Verbindung, es wird weiter versucht …";setTimeout(ask,5000);});}
+setTimeout(ask,2000);setTimeout(again,{{ ttl }}000);})();
+</script>
+{% endif %}</div></body></html>"""
+
+
+def _screen_origin():
+    """The address this screen opened, port included, or ""."""
+    host = (request.headers.get("X-Forwarded-Host", "").split(",")[0].strip()
+            or request.host).lower()
+    o = f"{_forwarded_scheme()}://{host}"
+    return o if displays.ORIGIN_RE.match(o) else ""
+
+
+def _screen(state, status=200, **kw):
+    return (render_template_string(SCREEN_PAGE, state=state, **kw), status,
+            {"Cache-Control": "no-store"})
+
+
+@app.get("/auth/terminal")
+def screen_page():
+    """What a screen shows to be paired (RFC-0159 §14.5). Open to anybody
+    who reaches the node; an open pairing gives no access."""
+    ended = False
+    if session.get("display_key"):
+        rec, _user = _display_live()
+        if rec:                  # restarted on this address: back to its view
+            return redirect(rec["display"].get("origin", "") + rec["paths"][0]["path"], code=303)
+        session.clear()
+        ended = True
+    site = displays.site_parse(request.headers.get(displays.SITE_HEADER, ""))
+    # both headers are the gateway's, set in the same block: no tenant beside
+    # the instance means the default one (spec 2.5), an unknown one nobody
+    tenant = resolve_tenant(request.headers.get(SITE_TENANT_HEADER))
+    origin = _screen_origin()
+    if not site or tenant is None or not origin:
+        return _screen("none", ended=ended)
+    names = [session_username()] if session.get("terminal_key") else signed_in_names()
+    if names and request.args.get("go") != "1":
+        return _screen("signed_in", names=[n for n in names if n], ended=ended)
+    now = time.time()
+    old = str(session.get("pairing") or "")
+    since = session.get("pair_since") or 0
+    if not old or request.args.get("neu") == "1" or request.args.get("go") != "1":
+        since = now
+    if now - since > displays.SCREEN_WAIT:
+        _PAIRINGS.drop(old)
+        return _screen("pause", ended=ended)
+    try:
+        sid, code, digits = _PAIRINGS.start(site, tenant, origin, _client_ip(), now, old)
+    except displays.TooMany:
+        return _screen("busy", 429, ended=ended)
+    session["pairing"], session["pair_since"] = sid, since
+    svg = qr.svg(qr.encode(f"{origin}{site['choose']}?c={code}"), scale=6)
+    return _screen("open", svg=Markup(svg), code=code, digits=digits,
+                   ttl=displays.CODE_TTL, ended=ended)
+
+
+@app.post("/auth/terminal/poll")
+def screen_poll():
+    """The screen asks whether it is paired. The session goes to the browser
+    that holds the pairing's secret, once."""
+    state, kid = _PAIRINGS.collect(session.get("pairing"), time.time())
+    if state != "paired":
+        return {"state": state}, 200, {"Cache-Control": "no-store"}
+    session.clear()
+    session.permanent = True
+    session["display_key"] = kid
+    rec, _user = _display_live()
+    if rec is None:              # revoked between the two steps
+        session.clear()
+        return {"state": "gone"}, 200, {"Cache-Control": "no-store"}
+    return ({"state": "paired", "next": rec["paths"][0]["path"]}, 200,
+            {"Cache-Control": "no-store"})
+
+
+@app.get("/auth/terminal/state")
+def screen_state():
+    """Once a day from a display's own page: is it still one, until when --
+    and the cookie is written again, so it outlasts an extended key."""
+    rec, _user = _display_live()
+    if rec is None:
+        return {"error": "display_ended"}, 401, {"Cache-Control": "no-store"}
+    session.permanent = True
+    session.modified = True
+    return ({"state": "ok", "until": rec["expires"], "place": rec["display"].get("place", "")},
+            200, {"Cache-Control": "no-store"})
+
+
+NO_PAIRING = "Diesen Code gibt es nicht oder er ist abgelaufen. Der Bildschirm zeigt alle fünf Minuten einen neuen."
+
+
+def _pairing_for(body):
+    """(pairing, role, actor, None) for whoever may pair it, else (.., refusal).
+    Only an administrator of the instance's tenant (D11). A foreign code and
+    an unknown one get the same answer; guessing codes is braked per actor."""
+    actor_name = _actor(body)
+    role, actor_tenant, err = authority(actor_name)
+    if not role:
+        return None, "", actor_name, ({"error": err or "Nicht berechtigt."}, 403)
+    brake = "pairing|" + actor_name
+    if not _login_attempt(brake):
+        return None, role, actor_name, ({"error": "Zu viele Fehlversuche. Bitte eine Minute warten."}, 429)
+    row = _PAIRINGS.by_code(body.get("code"), time.time())
+    if row and role != "server_admin" and row["tenant"] != actor_tenant:
+        audit("display.refused", row["tenant"], row["instance"], result="denied",
+              who=actor_name, role=role, detail="administrator of another tenant")
+        row = None
+    if not row:
+        return None, role, actor_name, ({"error": NO_PAIRING}, 404)
+    _login_succeeded(brake)
+    return row, role, actor_name, None
+
+
+@app.get("/internal/displays/pairing")
+def display_pairing():
+    """Which instance does the screen with this code belong to?"""
+    row, _role, _who, refusal = _pairing_for(request.args)
+    return refusal or {"instance": row["instance"], "tenant": row["tenant"]}
+
+
+@app.post("/internal/displays/pair")
+def display_pair():
+    """„Koppeln“ (§14.5 step 6): the principal and the key of one screen."""
+    body = request.get_json(force=True, silent=True) or {}
+    row, role, actor_name, refusal = _pairing_for(body)
+    if refusal:
+        return refusal
+    tid = row["tenant"]
+    if str(body.get("instance") or "") != row["instance"]:
+        return {"error": "Der Bildschirm steht auf der Adresse einer anderen Anwendung."}, 400
+    # everything a person can mistype is checked BEFORE the digits count
+    view = str(body.get("view") or "")
+    why = displays.view_error(view, row["path"])
+    place_name = " ".join(str(body.get("place") or "").split())
+    if not why and not 1 <= len(place_name) <= displays.PLACE_MAX:
+        why = f"Wo steht der Bildschirm? 1 bis {displays.PLACE_MAX} Zeichen."
+    try:
+        days = int(str(body.get("days") or displays.DAYS_DEFAULT))
+        groups = _validated_groups([body["group"]] if body.get("group") else [])
+    except ValueError:
+        days, groups = 0, []
+    if not why and not 1 <= days <= displays.DAYS_MAX:
+        why = f"Gültigkeit: 1 bis {displays.DAYS_MAX} Tage."
+    if why:
+        return {"error": why, "again": True}, 400
+    claimed, left = _PAIRINGS.claim(body.get("code"), str(body.get("digits") or "").strip(), time.time())
+    if claimed is None:
+        audit("display.refused", tid, row["instance"], result="denied", who=actor_name, role=role,
+              detail=f"wrong digits for {view}" + ("" if left else ", pairing ended"))
+        if left:
+            return {"error": "Die Ziffern stimmen nicht. Noch "
+                    + ("ein Versuch." if left == 1 else f"{left} Versuche."), "again": True}, 400
+        return {"error": "Die Ziffern stimmten dreimal nicht. Der Bildschirm zeigt gleich einen "
+                         "neuen Code."}, 409
+    kid = ""
+    try:
+        with users_rw() as users:
+            new = _free_kid(load_keys())
+            principal = f"{displays.PREFIX}{row['instance']}.{new}"
+            users.append({"username": principal, "kind": "machine", "password_hash": "",
+                          "display_name": place_name, "roles": ["user"], "groups": groups,
+                          "tenant": tid, "active": True})
+            # the secret is made, hashed and thrown away: this key is never
+            # presented, only named by the screen's session
+            issue_key(users, principal, ["user"], row["instance"], place_name, days, actor_name,
+                      terminal=True, secret_hash=generate_password_hash(secrets.token_urlsafe(32)),
+                      paths=[{"name": "display", "path": view}], kid=new,
+                      display={"place": place_name, "origin": row["origin"],
+                               "title": " ".join(str(body.get("title") or "").split())[:80]})
+            save_users(users)
+            kid = new
+    finally:
+        _PAIRINGS.finish(claimed, kid)
+    audit("display.pair", tid, principal, who=actor_name, role=role,
+          detail=f"key {kid}, {view}, {place_name}, {days} days")
+    return {"ok": True, "key": public_key(next(k for k in load_keys() if k["id"] == kid))}, 201
+
+
+def _display_of(kid, body):
+    """(record, role, actor, None) of a display its administrator may change."""
+    actor_name = _actor(body)
+    role, actor_tenant, err = authority(actor_name)
+    if not role:
+        return None, "", actor_name, ({"error": err or "Nicht berechtigt."}, 403)
+    rec = next((k for k in load_keys() if k["id"] == kid and k.get("display")), None)
+    if rec is None or not _key_visible(role, actor_tenant, actor_name, rec):
+        return None, role, actor_name, ({"error": "Diesen Bildschirm gibt es hier nicht."}, 404)
+    return rec, role, actor_name, None
+
+
+@app.post("/internal/displays/<kid>/extend")
+def display_extend(kid):
+    """„Verlängern“ (D16): up to a year from now, without going there. Not
+    for one that has ended -- its screen has forgotten it."""
+    body = request.get_json(force=True, silent=True) or {}
+    rec, role, actor_name, refusal = _display_of(kid, body)
+    if refusal:
+        return refusal
+    try:
+        days = int(str(body.get("days") or displays.DAYS_DEFAULT))
+    except ValueError:
+        days = 0
+    if not 1 <= days <= displays.DAYS_MAX:
+        return {"error": f"Gültigkeit: 1 bis {displays.DAYS_MAX} Tage."}, 400
+    with _keys_lock():
+        keys = load_keys()
+        rec = next((k for k in keys if k["id"] == kid), None)
+        if not rec or rec["revoked"] or rec["expires"] <= _now_iso():
+            return {"error": "Dieser Bildschirm ist abgemeldet. Bitte neu koppeln."}, 409
+        rec["expires"] = _in_days_iso(days)
+        _save(KEYS_FILE, keys)
+    audit("display.extend", rec.get("tenant", ""), rec["principal"], who=actor_name, role=role,
+          detail=f"{rec['display'].get('place', '')}, {rec['paths'][0]['path']}, until {rec['expires'][:10]}")
+    return {"ok": True, "expires": rec["expires"]}
+
+
+def _display_retire(rec, actor_name, role):
+    """The key revoked, the principal gone: the screen's next request ends it."""
+    revoke_key(rec["id"])
+    with users_rw() as users:
+        u = find_user(users, rec["principal"])
+        if u and rec["principal"].startswith(displays.PREFIX):
+            users.remove(u)
+            save_users(users)
+    audit("display.revoke", rec.get("tenant", ""), rec["principal"], who=actor_name, role=role,
+          detail=f"key {rec['id']}, {rec['display'].get('place', '')}, {rec['paths'][0]['path']}")
+
+
+def retire_instance_terminals(instance, who="root"):
+    """Called by appctl when an instance is removed or gets another key:
+    its displays and the workplace terminals limited to it end. They name
+    the instance by its key, so the NEXT instance under that name would
+    otherwise be open to them (the RFC-0062 lesson)."""
+    ended = []
+    for k in load_keys():
+        if not instance or k.get("instance") != instance or k.get("revoked") \
+                or not k.get("terminal"):
+            continue
+        if k.get("display"):
+            _display_retire(k, who, "server_admin")
+        else:
+            revoke_key(k["id"])
+            audit("key.revoke", k.get("tenant", ""), k["principal"], who=who,
+                  role="server_admin", detail=f"key {k['id']}, terminal of {instance}")
+        ended.append((k.get("display") or {}).get("place") or k.get("label") or k["id"])
+    return ended
+
+
+@app.post("/internal/displays/<kid>/remove")
+def display_remove(kid):
+    rec, role, actor_name, refusal = _display_of(kid, request.get_json(force=True, silent=True) or {})
+    if refusal:
+        return refusal
+    if not rec["revoked"]:
+        _display_retire(rec, actor_name, role)
+    return {"ok": True}
 
 
 IDP_HINT_MAX = 1800
@@ -4874,6 +5349,17 @@ def _rate_path():
 
 
 _RATE = _SharedRate(_rate_path())
+
+
+# RFC-0159 §14.5: the open pairings of a screen, beside it and for the same
+# reason -- every worker sees them, a restart forgets them.
+def _pair_path():
+    d, n = os.path.split(_rate_path())
+    return os.path.join(d, n.replace("oaap-throttle-", "oaap-pairing-", 1)
+                        if n.startswith("oaap-throttle-") else "oaap-pairing-" + n)
+
+
+_PAIRINGS = displays.Pairings(_pair_path(), app.secret_key)
 
 
 def _throttle_client():
@@ -5528,7 +6014,7 @@ def keys_list():
 # Those keys are minted by the platform itself (appctl through issue_key),
 # never here. A scope with a dot is a capability (an app id has none), and
 # the platform's principal kinds are named by their prefix.
-PLATFORM_PRINCIPAL_PREFIXES = ("instance:", "remote:", "client:", "api:")
+PLATFORM_PRINCIPAL_PREFIXES = ("instance:", "remote:", "client:", "api:", displays.PREFIX)
 
 
 TWIN_SCOPE = "oaap.twin"                 # must agree with appctl.TWIN_KEY_SCOPE
@@ -5653,6 +6139,9 @@ def keys_revoke(kid):
                          "Mandanten."}, 403
     if rec["revoked"]:
         return {"ok": True, "already": True}
+    if rec.get("display"):
+        _display_retire(rec, actor_name, role)
+        return {"ok": True}
     revoke_key(kid)
     audit("key.revoke", rec.get("tenant", ""), rec["principal"],
           who=actor_name, role=role, detail=f"key {kid}")

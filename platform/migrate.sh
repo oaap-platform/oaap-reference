@@ -389,6 +389,10 @@ OAAP_DATA_DIR="$OAAP_DATA_DIR" python3 "$APP_DIR/appctl.py" migrate-stream-close
 OAAP_DATA_DIR="$OAAP_DATA_DIR" python3 "$APP_DIR/appctl.py" migrate-identity-headers \
   2>&1 | sed 's/^/  /' || say "  WARNING: the identity headers could not be carried into the gateway sites — run 'oaap status'."
 
+# --- terminals hold the roles of their own key (0.1.554, RFC-0159 D15) ---
+OAAP_DATA_DIR="$OAAP_DATA_DIR" python3 "$APP_DIR/appctl.py" migrate-terminal-roles \
+  2>&1 | sed 's/^/  /' || say "  WARNING: the terminals could not be listed (RFC-0159 D15); the next update tries again."
+
 # --- /platform/* on every instance site (0.1.199, RFC-0061 §3.0) ---
 # The third time for the same class: the generator now reserves
 # /platform/* (the feedback script, and its attested route to the

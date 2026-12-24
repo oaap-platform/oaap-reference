@@ -11,6 +11,9 @@ COPY act.py .
 COPY gates.py .
 COPY gate_openapi.py .
 COPY app_apis.py .
+# RFC-0159 §14: a display and its pairing (the QR code on the screen)
+COPY displays.py .
+COPY qr.py .
 COPY coupling.py .
 # RFC-0142 stage 2: a phone paired to a person
 COPY devices.py .

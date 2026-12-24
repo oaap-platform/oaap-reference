@@ -53,6 +53,9 @@
 		request_header -X-OAAP-Email
 		request_header -X-OAAP-User-Assertion
 		request_header -X-OAAP-User-Idp
+		request_header -X-OAAP-Terminal
+		# RFC-0159 §14.5: the gateway's word on an instance's address; none here
+		request_header -X-OAAP-Site-Display
 		reverse_proxy identity:8000
 	}
 
@@ -64,6 +67,7 @@
 		request_header -X-OAAP-Email
 		request_header -X-OAAP-User-Assertion
 		request_header -X-OAAP-User-Idp
+		request_header -X-OAAP-Terminal
 		reverse_proxy portal:8000
 	}
 
@@ -79,6 +83,7 @@
 		request_header -X-OAAP-Email
 		request_header -X-OAAP-User-Assertion
 		request_header -X-OAAP-User-Idp
+		request_header -X-OAAP-Terminal
 		uri strip_prefix /platform
 		root * /etc/caddy/static
 		file_server
@@ -96,6 +101,7 @@
 		request_header -X-OAAP-Email
 		request_header -X-OAAP-User-Assertion
 		request_header -X-OAAP-User-Idp
+		request_header -X-OAAP-Terminal
 		reverse_proxy portal:8000
 	}
 
@@ -111,6 +117,7 @@
 		request_header -X-OAAP-Email
 		request_header -X-OAAP-User-Assertion
 		request_header -X-OAAP-User-Idp
+		request_header -X-OAAP-Terminal
 		reverse_proxy portal:8000
 	}
 
@@ -125,6 +132,7 @@
 		request_header -X-OAAP-Email
 		request_header -X-OAAP-User-Assertion
 		request_header -X-OAAP-User-Idp
+		request_header -X-OAAP-Terminal
 		reverse_proxy portal:8000
 	}
 
@@ -140,6 +148,7 @@
 		request_header -X-OAAP-Email
 		request_header -X-OAAP-User-Assertion
 		request_header -X-OAAP-User-Idp
+		request_header -X-OAAP-Terminal
 		reverse_proxy portal:8000 {
 			header_up X-OAAP-Edge-Peer {http.request.remote.host}
 		}
@@ -160,6 +169,7 @@
 		request_header -X-OAAP-Email
 		request_header -X-OAAP-User-Assertion
 		request_header -X-OAAP-User-Idp
+		request_header -X-OAAP-Terminal
 		reverse_proxy connect:8000 {
 			stream_close_delay 12h
 		}
@@ -176,6 +186,7 @@
 		request_header -X-OAAP-Email
 		request_header -X-OAAP-User-Assertion
 		request_header -X-OAAP-User-Idp
+		request_header -X-OAAP-Terminal
 		reverse_proxy connect:8000
 	}
 
@@ -191,6 +202,7 @@
 		request_header -X-OAAP-Email
 		request_header -X-OAAP-User-Assertion
 		request_header -X-OAAP-User-Idp
+		request_header -X-OAAP-Terminal
 		reverse_proxy connect:8000 {
 			stream_close_delay 12h
 		}
@@ -226,6 +238,7 @@
 		request_header -X-OAAP-Email
 		request_header -X-OAAP-User-Assertion
 		request_header -X-OAAP-User-Idp
+		request_header -X-OAAP-Terminal
 		request_body {
 			max_size 1MB
 		}
@@ -249,12 +262,13 @@
 			request_header -X-OAAP-Email
 			request_header -X-OAAP-User-Assertion
 			request_header -X-OAAP-User-Idp
+			request_header -X-OAAP-Terminal
 			reverse_proxy twin:8000
 		}
 		handle {
 			forward_auth identity:8000 {
 				uri /verify?roles=user&instance=oaap.twin
-				copy_headers X-OAAP-User X-OAAP-Roles X-OAAP-User-Id X-OAAP-Display-Name X-OAAP-Email X-OAAP-User-Assertion X-OAAP-User-Idp
+				copy_headers X-OAAP-User X-OAAP-Roles X-OAAP-User-Id X-OAAP-Display-Name X-OAAP-Email X-OAAP-User-Assertion X-OAAP-User-Idp X-OAAP-Terminal
 				header_up -Connection
 				header_up -Upgrade
 			}
@@ -277,6 +291,7 @@
 		request_header -X-OAAP-Email
 		request_header -X-OAAP-User-Assertion
 		request_header -X-OAAP-User-Idp
+		request_header -X-OAAP-Terminal
 		reverse_proxy identity:8000
 	}
 
@@ -291,7 +306,7 @@
 	handle /broker/* {
 		forward_auth identity:8000 {
 			uri /verify?roles=user
-			copy_headers X-OAAP-User X-OAAP-Roles X-OAAP-User-Id X-OAAP-Display-Name X-OAAP-Email X-OAAP-User-Assertion X-OAAP-User-Idp
+			copy_headers X-OAAP-User X-OAAP-Roles X-OAAP-User-Id X-OAAP-Display-Name X-OAAP-Email X-OAAP-User-Assertion X-OAAP-User-Idp X-OAAP-Terminal
 			header_up -Connection
 			header_up -Upgrade
 		}
@@ -320,6 +335,7 @@
 		request_header -X-OAAP-Email
 		request_header -X-OAAP-User-Assertion
 		request_header -X-OAAP-User-Idp
+		request_header -X-OAAP-Terminal
 		reverse_proxy portal:8000
 	}
 	handle /m/api/* {
@@ -334,13 +350,14 @@
 			request_header -X-OAAP-Email
 			request_header -X-OAAP-User-Assertion
 			request_header -X-OAAP-User-Idp
+			request_header -X-OAAP-Terminal
 			rewrite * /auth/device/preflight
 			reverse_proxy identity:8000
 		}
 		handle {
 			forward_auth identity:8000 {
 				uri /verify?device=1
-				copy_headers X-OAAP-User X-OAAP-Roles X-OAAP-User-Id X-OAAP-Display-Name X-OAAP-Email X-OAAP-User-Assertion X-OAAP-User-Idp X-OAAP-Device-Origin X-OAAP-Device-Confirmed
+				copy_headers X-OAAP-User X-OAAP-Roles X-OAAP-User-Id X-OAAP-Display-Name X-OAAP-Email X-OAAP-User-Assertion X-OAAP-User-Idp X-OAAP-Terminal X-OAAP-Device-Origin X-OAAP-Device-Confirmed
 				header_up -Connection
 				header_up -Upgrade
 			}
@@ -353,7 +370,7 @@
 		# (RFC-0089 §11, RFC-0147 F8); appctl.PORTAL_VERIFY_URI names the same.
 		forward_auth identity:8000 {
 			uri /verify?apis=/api/v1/tenant,/api/v1/operator
-			copy_headers X-OAAP-User X-OAAP-Roles X-OAAP-User-Id X-OAAP-Display-Name X-OAAP-Email X-OAAP-User-Assertion X-OAAP-User-Idp
+			copy_headers X-OAAP-User X-OAAP-Roles X-OAAP-User-Id X-OAAP-Display-Name X-OAAP-Email X-OAAP-User-Assertion X-OAAP-User-Idp X-OAAP-Terminal
 			# The auth call is a plain GET — never hand it the
 			# handshake's hop-by-hop headers. The WSGI server answers
 			# those with 400, and forward_auth returns that to the

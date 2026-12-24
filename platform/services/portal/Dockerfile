@@ -16,6 +16,8 @@ COPY gate_stats.py .
 COPY gates.py .
 COPY gate_openapi.py .
 COPY app_apis.py .
+# RFC-0159 §14: which address of an app a display may be given
+COPY displays.py .
 COPY coupling.py .
 COPY qr.py .
 COPY instance_metrics.py .

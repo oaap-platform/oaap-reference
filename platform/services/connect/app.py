@@ -150,7 +150,9 @@ IDENTITY_HEADERS = ("X-OAAP-User", "X-OAAP-Roles", "X-OAAP-User-Id",
                     # 0.1.307 (RFC-0095 D2): the realm binding, on the same
                     # list as in appctl -- answered empty on a public
                     # exposure, passed on from identity on a person's one
-                    "X-OAAP-User-Idp")
+                    "X-OAAP-User-Idp",
+                    # 0.1.554 (RFC-0159 P4): the kind and key of a terminal
+                    "X-OAAP-Terminal")
 # RFC 7230 6.1 plus the ones a proxy must never pass on. X-Forwarded-*
 # would tell the backend where the call came from on the OUTER node --
 # nothing it has a use for, and nothing the inner side chose to learn.

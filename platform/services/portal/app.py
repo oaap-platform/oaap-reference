@@ -51,6 +51,7 @@ import gates_view
 # RFC-0147 §2: a gate's OpenAPI from its field list (shared with identity)
 import gate_openapi
 import app_apis  # RFC-0147 §11
+import displays  # RFC-0159 §14, a screen that reaches one address
 import interfaces_view
 import coupling  # noqa: E402  (RFC-0136, beside app.py in the image)
 import qr  # noqa: E402  (RFC-0136 F6: the browser link as a QR code)
@@ -970,10 +971,36 @@ KEYS_LIST_BODY = """
   <a class="btn" href="/interfaces">Schnittstellen</a>
   <a class="btn" href="/zugaenge/integration">Integration (Zwilling)</a>
   <a class="btn" href="/kopplungen">Kopplungen</a>
+        <a class="btn" href="/bildschirme">Bildschirm koppeln</a>
         <a class="btn" href="/terminal/new">Dieses Gerät zum Terminal machen</a></span>
 </div>
 {% if error %}<p class="err">{{ error }}</p>{% endif %}
 {% if msg %}<p class="ok">{{ msg }}</p>{% endif %}
+{% if screens %}
+<div class="card" style="overflow-x:auto;padding:.4rem 1.4rem">
+<h2>Bildschirme</h2>
+<table>
+  <tr><th>Wo er steht</th><th>Anwendung</th><th>Ansicht</th><th>Gültig bis</th>
+      <th>Zuletzt benutzt</th><th class="actcol">Aktionen</th></tr>
+  {% for k in screens %}
+  <tr>
+    <td>{{ k.display.place }}</td>
+    <td>{{ k.instance }}</td>
+    <td>{{ k.display.title or k.paths[0].path }}</td>
+    <td>{% if k.expired %}<span class="badge off">abgelaufen</span>
+        {% else %}{{ k.expires[:10] }}{% if k.soon %} <span class="badge off">läuft bald ab</span>{% endif %}{% endif %}</td>
+    <td class="muted">{{ k.last_used[:10] if k.last_used else "nie" }}</td>
+    <td>
+      {% if not k.expired %}<form method="post" action="/bildschirme/{{ k.id }}/verlaengern" style="display:inline">
+        <button class="secondary" title="Gilt danach wieder 365 Tage">Verlängern</button></form>{% endif %}
+      <form method="post" action="/bildschirme/{{ k.id }}/trennen" style="display:inline"
+            onsubmit="return confirm('Diesen Bildschirm trennen? Er zeigt danach nichts mehr und muss neu gekoppelt werden.')">
+        <button class="secondary">Trennen</button></form></td>
+  </tr>
+  {% endfor %}
+</table>
+</div>
+{% endif %}
 {% if scope_note %}<p class="muted">Mandant <strong>{{ scope_note }}</strong> —
    Du siehst die Schlüssel dieses Mandanten.</p>{% endif %}
 {% if keys %}
@@ -1306,6 +1333,7 @@ TERMINAL_HANDOFF_BODY = """
      <strong>{{ k.principal }}</strong>, dauerhaft, auch nach einem Neustart.</p>
   <form method="post" action="/auth/terminal">
     <input type="hidden" name="key" value="{{ secret }}">
+    {% if home %}<input type="hidden" name="home" value="{{ home }}">{% endif %}
     <button>Dieses Gerät jetzt zum Terminal machen</button>
   </form>
 </div>
@@ -7086,7 +7114,14 @@ def keys_list():
     for k in keys:
         k["expired"] = bool(k.get("expires")) and k["expires"] <= now
     keys.sort(key=lambda k: (k["revoked"] or k["expired"], k["principal"]))
-    return page(KEYS_LIST_BODY, "Zugänge", "keys", keys=keys,
+    # RFC-0159 §14.5: a screen is a key record too, but its administrator
+    # looks for a place and a view, not for a principal
+    soon = (datetime.now(timezone.utc) + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # a screen taken down leaves the list; the audit log keeps it
+    screens = [dict(k, soon=k["expires"] <= soon) for k in keys
+               if k.get("display") and not k["revoked"]]
+    keys = [k for k in keys if not k.get("display")]
+    return page(KEYS_LIST_BODY, "Zugänge", "keys", keys=keys, screens=screens,
                 root=broker_root() if any((k.get("kind") or "tenant")
                                           != "tenant" for k in keys) else "",
                 scope_note=(tenant_name(mine) if role == "tenant_admin"
@@ -8661,8 +8696,199 @@ def terminal_create():
         return again((resp.json() or {}).get(
             "error", "Der Schlüssel ließ sich nicht ausstellen."))
     body = resp.json()
+    # a terminal limited to one app cannot open the portal: its way on is
+    # the app's own address (RFC-0159 M1)
+    inst = visible_instances().get(form["instance"]) if form["instance"] else None
     return page(TERMINAL_HANDOFF_BODY, "Terminal einrichten", "keys",
-                k=body["key"], secret=body["secret"])
+                k=body["key"], secret=body["secret"],
+                home=_site_url(form["instance"], inst) if inst else "")
+
+
+# ------------------------------------- a screen for one view (RFC-0159 §14.5)
+
+SCREEN_CODE_BODY = """
+<a class="back" href="/keys">← Zurück zu den Zugängen</a>
+<h1>Bildschirm koppeln</h1>
+{% if error %}<p class="err">{{ error }}</p>{% endif %}
+<p>Ein Bildschirm zeigt genau eine Ansicht einer Anwendung, ohne Anmeldung. Wer davorsteht,
+sieht nur diese Ansicht.</p>
+<div class="card"><h2>So geht es</h2>
+<ol>
+  <li>Öffne am Bildschirm die Adresse der Anwendung mit <code>/auth/terminal</code> am Ende.</li>
+  <li>Scanne den Code mit dem Handy. Ohne Kamera tippe den Code hier ein.</li>
+  <li>Wähle die Ansicht und tippe die drei Ziffern vom Bildschirm ab.</li>
+</ol>
+{% if apps %}<p>Anwendungen mit Ansichten für Bildschirme:</p>
+<ul>{% for a in apps %}<li>{{ a.name }}: <code>{{ a.url }}auth/terminal</code></li>{% endfor %}</ul>
+{% else %}<p class="muted">Hier bietet noch keine Anwendung eine Ansicht für Bildschirme an.</p>{% endif %}
+</div>
+<form method="post" action="/bildschirme" class="card">
+  <label>Code vom Bildschirm <input type="text" name="c" required autocomplete="off"
+         maxlength="12" placeholder="z. B. ABCD-2345"></label>
+  <button>Weiter</button>
+</form>
+"""
+
+SCREEN_PAIR_BODY = """
+<a class="back" href="{{ choose }}">← Andere Ansicht wählen</a>
+<h1>Bildschirm koppeln</h1>
+{% if error %}<p class="err">{{ error }}</p>{% endif %}
+<div class="card"><table>
+  <tr><td>Anwendung</td><td><strong>{{ name }}</strong></td></tr>
+  <tr><td>Ansicht</td><td><strong>{{ form.title or form.view }}</strong></td></tr>
+  <tr><td>Adresse</td><td><code>{{ base }}{{ form.view }}</code></td></tr>
+</table></div>
+{% if not closed %}
+<form method="post" action="/instances/{{ key }}/bildschirm" class="card">
+  <input type="hidden" name="pfad" value="{{ form.view }}">
+  <input type="hidden" name="titel" value="{{ form.title }}">
+  <label>Code vom Bildschirm <input type="text" name="c" required autocomplete="off"
+         maxlength="12" value="{{ form.code }}"></label>
+  <label>Die drei Ziffern, die der Bildschirm zeigt
+    <input type="text" name="ziffern" required autocomplete="off" inputmode="numeric"
+           pattern="[0-9]{3}" maxlength="3" autofocus></label>
+  <p class="muted">Tippe sie vom Bildschirm vor dir ab. Nennt dir jemand die Ziffern am Telefon oder
+     in einer Nachricht, brich ab: dann koppelst du ein fremdes Gerät.</p>
+  <label>Wo steht er? <input type="text" name="ort" required maxlength="80"
+         value="{{ form.place }}" placeholder="z. B. Halle 2, Tor 4"></label>
+  <label>Gültig für (Tage, 1–365)
+    <input type="number" name="tage" min="1" max="365" value="{{ form.days }}"></label>
+  {% if groups %}<label>Die Anwendung ist nur für bestimmte Gruppen sichtbar. Der Bildschirm bekommt
+    <select name="gruppe">{% for g in groups %}
+      <option value="{{ g }}" {{ 'selected' if g == form.group }}>{{ g }}</option>{% endfor %}</select></label>{% endif %}
+  <p>Häng den Bildschirm nur dort auf, wo ausschließlich Leute hinkommen, die diese Ansicht sehen
+     dürfen. Trennen kannst du ihn jederzeit unter „Zugänge“, ohne hinzugehen.</p>
+  <button>Koppeln</button>
+</form>
+{% endif %}
+"""
+
+
+def _screen_apps():
+    """The instances this caller administers whose app has views for a screen."""
+    return {k: i for k, i in visible_instances().items()
+            if (i.get("display") or {}).get("path") and not i.get("rehearsal")}
+
+
+def _screen_call(path, body, get=False):
+    """(status, answer) of identity's display doors; a sentence when it is away."""
+    try:
+        r = (INTERNAL.get(f"{IDENTITY}/internal/displays{path}", params=body, timeout=5) if get
+             else INTERNAL.post(f"{IDENTITY}/internal/displays{path}", json=body, timeout=5))
+        return r.status_code, r.json() or {}
+    except Exception:  # noqa: BLE001
+        return 502, {"error": "Die Anmeldung antwortet gerade nicht."}
+
+
+def _screen_code_page(error=None, status=200):
+    apps = [{"name": local_name(k, i), "url": _site_url(k, i)}
+            for k, i in sorted(_screen_apps().items())]
+    return page(SCREEN_CODE_BODY, "Bildschirm koppeln", "keys", status=status,
+                error=error, apps=apps)
+
+
+@app.get("/bildschirme")
+def screens_code():
+    return require_user_admin() or _screen_code_page()
+
+
+@app.post("/bildschirme")
+def screens_code_check():
+    """The code typed instead of scanned: on to the app, where the person
+    picks the view -- at the address this portal knows, never one the
+    screen named."""
+    denied = require_user_admin()
+    if denied:
+        return denied
+    code = displays.normal_code(request.form.get("c"))
+    status, body = _screen_call("/pairing", {"actor": caller_name(), "code": code}, get=True)
+    if status != 200:
+        return _screen_code_page(body.get("error") or "Das hat nicht geklappt.", status)
+    inst = _screen_apps().get(body.get("instance"))
+    if inst is None:
+        return _screen_code_page("Diese Anwendung bietet keine Ansicht für Bildschirme an.", 404)
+    return redirect(_site_url(body["instance"], inst).rstrip("/") + inst["display"]["choose"]
+                    + "?c=" + quote(code), code=303)
+
+
+def _screen_pair_page(name, inst, form, error=None, status=200, closed=False):
+    base = _site_url(name, inst).rstrip("/")
+    return page(SCREEN_PAIR_BODY, "Bildschirm koppeln", "keys", status=status, key=name,
+                name=local_name(name, inst), base=base, form=form, error=error, closed=closed,
+                choose=base + inst["display"]["choose"],
+                groups=sorted((inst.get("visibility") or {}).get("groups") or []))
+
+
+@app.get("/instances/<name>/bildschirm")
+def screen_pair_form(name):
+    """The app links here with the view a person picked (`pfad`), its title
+    and the code of the screen. The view must lie under the prefix of the
+    instance's own record."""
+    denied = require_user_admin()
+    if denied:
+        return denied
+    inst = _screen_apps().get(name)
+    if inst is None:
+        return _screen_code_page("Diese Anwendung bietet hier keine Ansicht für Bildschirme an.", 404)
+    form = {"view": request.args.get("pfad", ""), "title": request.args.get("titel", "")[:80],
+            "code": displays.normal_code(request.args.get("c"))[:displays.CODE_LEN],
+            "place": "", "days": displays.DAYS_DEFAULT, "group": ""}
+    why = displays.view_error(form["view"], inst["display"]["path"])
+    return _screen_pair_page(name, inst, form, why or None, 400 if why else 200, bool(why))
+
+
+@app.post("/instances/<name>/bildschirm")
+def screen_pair(name):
+    denied = require_user_admin()
+    if denied:
+        return denied
+    inst = _screen_apps().get(name)
+    if inst is None:
+        return _screen_code_page("Diese Anwendung bietet hier keine Ansicht für Bildschirme an.", 404)
+    f = request.form
+    form = {"view": f.get("pfad", ""), "title": f.get("titel", "")[:80],
+            "code": displays.normal_code(f.get("c")), "place": f.get("ort", "").strip(),
+            "days": f.get("tage", "").strip() or displays.DAYS_DEFAULT, "group": f.get("gruppe", "")}
+    why = displays.view_error(form["view"], inst["display"]["path"])
+    if why:
+        return _screen_pair_page(name, inst, form, why, 400, True)
+    offered = (inst.get("visibility") or {}).get("groups") or []
+    if offered and form["group"] not in offered:
+        return _screen_pair_page(name, inst, form, "Bitte eine der Gruppen wählen.", 400)
+    status, body = _screen_call("/pair", {
+        "actor": caller_name(), "instance": name, "code": form["code"],
+        "digits": f.get("ziffern", ""), "view": form["view"], "title": form["title"],
+        "place": form["place"], "days": form["days"], "group": form["group"] if offered else ""})
+    if status != 201:
+        return _screen_pair_page(name, inst, form, body.get("error") or "Das hat nicht geklappt.", status)
+    return redirect("/keys?msg=" + quote(
+        f"„{form['place']}“ ist gekoppelt. Der Bildschirm wechselt in wenigen Sekunden zur Ansicht."),
+        code=303)
+
+
+@app.post("/bildschirme/<kid>/verlaengern")
+def screen_extend(kid):
+    denied = require_user_admin()
+    if denied:
+        return denied
+    status, body = _screen_call(f"/{quote(kid, safe='')}/extend",
+                                {"actor": caller_name(), "days": displays.DAYS_MAX})
+    if status != 200:
+        return redirect("/keys?err=" + quote(body.get("error") or "Nicht verlängert."), code=303)
+    return redirect("/keys?msg=" + quote(
+        f"Der Bildschirm gilt jetzt bis {body['expires'][:10]}."), code=303)
+
+
+@app.post("/bildschirme/<kid>/trennen")
+def screen_remove(kid):
+    denied = require_user_admin()
+    if denied:
+        return denied
+    status, body = _screen_call(f"/{quote(kid, safe='')}/remove", {"actor": caller_name()})
+    if status != 200:
+        return redirect("/keys?err=" + quote(body.get("error") or "Nicht getrennt."), code=303)
+    return redirect("/keys?msg=" + quote("Der Bildschirm ist getrennt. Er zeigt ab sofort nichts mehr."),
+                    code=303)
 
 
 @app.get("/users")
