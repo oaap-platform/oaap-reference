@@ -54,7 +54,7 @@ m.site_check_set = lambda name, inst, on, who="", role="": (
 CONFIRMED = []
 
 
-def fake_promote(source, target, confirmed=False):
+def fake_promote(source, target, confirmed=False, who="root"):
     CALLS.append(("promote", source, target))
     CONFIRMED.append(confirmed)
     return "1.1.0", "a" * 40, [], target

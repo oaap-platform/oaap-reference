@@ -6404,6 +6404,8 @@ def _update_user(username, body, users, actor_name, role, actor_tenant):
         u.pop("role_source", None)
     u["groups"] = groups
     u["active"] = active
+    if was_active != active:            # from here on an administrator's word
+        (u.get("people") or {}).pop("app_locked", None)
     was_when = (u.get("deactivate_at", ""), u.get("delete_at", ""))
     u["deactivate_at"], u["delete_at"] = deactivate_at, delete_at
     u["schedule_reason"] = reason
@@ -6624,7 +6626,10 @@ def _bulk_users(do, names, users, actor_name, role, actor_tenant, dry=False):
             continue
         want = do == "unlock"
         if do != "delete" and bool(u.get("active", True)) == want:
-            # nothing changes, so no rule is touched and no line written
+            # nothing changes, so no rule is touched and no line written --
+            # except that an app's own lock becomes the administrator's
+            if do == "lock" and not dry and (u.get("people") or {}).pop("app_locked", None):
+                save_users(users)
             rows.append({"user": name, "ok": True,
                          "note": "war schon " + BULK_DO[do]})
             continue
@@ -6649,6 +6654,7 @@ def _bulk_users(do, names, users, actor_name, role, actor_tenant, dry=False):
                          else str(body.get("error") or "abgelehnt")})
             continue
         u["active"] = want
+        (u.get("people") or {}).pop("app_locked", None)
         save_users(users)
         person_event(u, "unlocked" if want else "locked", by="admin")
         audit("user." + do, resolve_tenant(u.get("tenant")) or "", name,
@@ -7835,11 +7841,23 @@ def people_act(uid, action):
                 _people_sent(src, u.get("email", ""), "resend")
                 u.setdefault("people", {})["invited_at_ts"] = time.time()
             else:
+                if action == "unlock" and not u.get("active", True) \
+                        and not (u.get("people") or {}).get("app_locked"):
+                    # only its own lock: what an administrator locked stays
+                    # locked until an administrator says otherwise
+                    audit("people.unlock", tid, u["username"], "refused", who=f"instance:{src}",
+                          detail="not locked by the app")
+                    return {"error": "this person was not locked by the app -- an "
+                                     "administrator of the tenant unlocks them"}, 409
                 realm.set_enabled(sub, src, action == "unlock")
                 changed = u.get("active", True) != (action == "unlock")
                 u["active"] = action == "unlock"
                 if action == "lock":
+                    if changed:         # never over an administrator's lock
+                        u.setdefault("people", {})["app_locked"] = True
                     u["session_epoch"] = u.get("session_epoch", 0) + 1
+                else:
+                    (u.get("people") or {}).pop("app_locked", None)
         except people_kc.RealmError as e:
             audit(f"people.{action}", tid, u["username"], "refused", who=f"instance:{src}", detail=str(e))
             return _people_err(e)

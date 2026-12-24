@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "rules": [
+    {"action": "DENY", "selector": {"identifier": "docker-image://docker.io/oaap-inst/*", "matchType": "WILDCARD"}},
+    {"action": "DENY", "selector": {"identifier": "docker-image://docker.io/oaap-app/*", "matchType": "WILDCARD"}},
+    {"action": "DENY", "selector": {"identifier": "docker-image://docker.io/oaap-prev/*", "matchType": "WILDCARD"}}
+  ]
+}

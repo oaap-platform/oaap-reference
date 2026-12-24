@@ -14126,7 +14126,7 @@ def _instance_page(name, inst, fresh=None, typed=None, msg=None, error=None,
          # RFC-0146 §14: routes opened without login, targets of the flows
          "public": _public_view(inst),
          "targets": _targets_view(inst),
-         "link_candidates": sorted(n for n in load_instances()
+         "link_candidates": sorted(n for n in visible_instances()
                                    if n != name
                                    and n not in (inst.get("links") or [])),
          # non-HTTP endpoints (RFC-0015): what the app declares, which are
@@ -14258,8 +14258,9 @@ def instance_endpoint(name):
 
 @app.post("/instances/<name>/link")
 def instance_link(name):
-    """Declare or drop an app-to-app link (RFC-0016). server_admin only;
-    queued through the spool worker like every other instance write."""
+    """Declare or drop an app-to-app link (RFC-0016): a tenant_admin inside
+    their own tenant, across tenants only server_admin. The worker judges
+    the target (`link_refusal`)."""
     denied = require_instance_admin(name)
     if denied:
         return denied

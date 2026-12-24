@@ -180,14 +180,46 @@ r = call("get", "/people/v1", "inv1-other")
 ok("eine andere App sieht sie nicht", r.status_code == 200 and r.get_json()["people"] == [])
 r = call("post", f"/people/v1/{d['user_id']}/lock", "inv1-other")
 ok("eine andere App kann sie nicht sperren -> 404", r.status_code == 404)
+vorher = next(u for u in m.load_users() if u.get("id") == d["user_id"])["session_epoch"]
 r = call("post", f"/people/v1/{d['user_id']}/lock", "inv1-bestand")
 rec = next(u for u in m.load_users() if u.get("id") == d["user_id"])
 ok("sperren: im Realm aus, hier inaktiv, Sitzungen verfallen",
    r.status_code == 200 and r.get_json()["status"] == "locked" and FakeRealm.users["sub-1"]["enabled"] is False
-   and rec["active"] is False and rec["session_epoch"] == 1)
+   and rec["active"] is False and rec["session_epoch"] == vorher + 1)
 r = call("post", f"/people/v1/{d['user_id']}/unlock", "inv1-bestand")
 ok("entsperren", r.status_code == 200 and r.get_json()["status"] == "invited"
    and FakeRealm.users["sub-1"]["enabled"] is True)
+
+
+def setze(**felder):
+    with m.users_rw() as us:
+        rec_ = next(u for u in us if u.get("id") == d["user_id"])
+        rec_.update(felder)
+        m.save_users(us)
+
+
+def person():
+    return next(u for u in m.load_users() if u.get("id") == d["user_id"])
+
+
+setze(active=False)                    # der Administrator, nicht die App
+r = call("post", f"/people/v1/{d['user_id']}/unlock", "inv1-bestand")
+ok("was ein Administrator gesperrt hat, entsperrt die App nicht -> 409",
+   r.status_code == 409 and "administrator" in r.get_json()["error"] and person()["active"] is False, r.get_json())
+r = call("post", f"/people/v1/{d['user_id']}/lock", "inv1-bestand")
+r = call("post", f"/people/v1/{d['user_id']}/unlock", "inv1-bestand")
+ok("auch nicht ueber den Umweg sperren + entsperren", r.status_code == 409 and person()["active"] is False)
+setze(active=True)
+call("post", f"/people/v1/{d['user_id']}/lock", "inv1-bestand")
+with m.users_rw() as us:
+    zeilen = m._bulk_users("lock", [person()["username"]], us, "root-admin", "server_admin", "")
+r = call("post", f"/people/v1/{d['user_id']}/unlock", "inv1-bestand")
+ok("sperrt der Administrator eine von der App gesperrte Person, gilt seine Sperre",
+   zeilen[0]["ok"] and r.status_code == 409 and person()["active"] is False, (zeilen, r.get_json()))
+with m.users_rw() as us:
+    m._bulk_users("unlock", [person()["username"]], us, "root-admin", "server_admin", "")
+FakeRealm.users["sub-1"]["enabled"] = True
+ok("und er hebt sie wieder auf", person()["active"] is True)
 r = call("post", f"/people/v1/{d['user_id']}/resend", "inv1-bestand")
 ok("erneut senden", r.status_code == 200 and len(FakeRealm.mails) == 2)
 r = call("post", f"/people/v1/{d['user_id']}/delete", "inv1-bestand")

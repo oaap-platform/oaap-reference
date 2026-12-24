@@ -1691,6 +1691,31 @@ def egress_link_refusal(reg, a, b):
     return ""
 
 
+def link_refusal(reg, a, b, role):
+    """Why `a` may not get a link to `b`, or '' -- the command line and the
+    portal's worker ask this one function.
+
+    A link goes past the gateway, so past sign-in and the tenant boundary.
+    Across tenants only the node's operator draws one (RFC-0016); anybody
+    else is told what an unknown name is told (oaap.core.tenant 2.3)."""
+    for who in (a, b):
+        if who not in reg["instances"]:
+            return f"unknown target instance '{who}'"
+    if a == b:
+        return "an instance cannot link to itself"
+    ta, tb = (resolve_tenant(reg["instances"][x].get("tenant")) for x in (a, b))
+    if role != "server_admin" and (not ta or ta != tb):
+        return f"unknown target instance '{b}'"
+    # Neither end (spec 2.15.2). A rehearsal that still reaches production B
+    # is not a copy, it is a second writer on live data -- and production
+    # wired to a rehearsal is wired to something that deletes itself.
+    for who in (a, b):
+        why = rehearsal_refusal(reg, who, "an app-to-app link")
+        if why:
+            return why
+    return egress_link_refusal(reg, a, b)
+
+
 def setup_link_network(reg, a, b):
     """Returns the refusal when the wire must not be there; it is then taken
     down, wherever the call came from -- a restore can bring an old link."""
@@ -17786,7 +17811,10 @@ def _git_at_commit(src, tmp):
     # The bytes, not the repository: a build context at the repository's
     # root must not carry .git (its config holds the URL) into the image.
     _rmtree_writable(os.path.join(tmp, ".git"))
-    return os.path.join(tmp, src.get("path") or "")
+    try:
+        return package_path(tmp, src.get("path"), "the package path")
+    except ArtifactRejected as e:
+        raise RebuildRefused(f"{e} -- nothing changed")
 
 
 def _rmtree_writable(path):
@@ -17944,6 +17972,62 @@ def readable_context(ctx):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def package_path(root, rel, what):
+    """`root/rel`, or ArtifactRejected when it leaves `root` -- by '..', by an
+    absolute path, or through a link a Git checkout brought along. What a
+    package names inside itself stays inside itself (CS 1342)."""
+    base = os.path.realpath(root)
+    p = os.path.join(root, rel or "")
+    real = os.path.realpath(p)
+    if real != base and not real.startswith(base.rstrip(os.sep) + os.sep):
+        raise ArtifactRejected(f"{what} '{rel}' leaves the package")
+    return p
+
+
+def node_image(ref):
+    """Whether `ref` names an image this node built for an instance. Such an
+    image holds that instance's files; no package may stand on it."""
+    r = str(ref or "").strip().strip("\"'").lower()
+    for host in ("docker.io/", "index.docker.io/", "registry-1.docker.io/"):
+        if r.startswith(host):
+            r = r[len(host):]
+    # `oaap-prev/` is the image before the last rebuild (_prev_tag)
+    return r.startswith(BUILT_IMAGE_PREFIXES + ("oaap-prev/",))
+
+
+def build_dir(pkg, rel):
+    """The build context `rel` of the package `pkg` -- asked at EVERY build of
+    an app image -- or ArtifactRejected. The context and its Dockerfile lie in
+    the package, and the Dockerfile does not take from an instance's image.
+
+    The last check is the readable sentence for the plain case. What holds,
+    also against a variable or a base image's ONBUILD, is build-policy.json."""
+    ctx = package_path(pkg, rel or ".", "the build directory")
+    df = package_path(ctx, "Dockerfile", "the file")
+    try:
+        with open(df, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return ctx                      # docker says what is missing
+    refs = (re.findall(r"(?im)^\s*(?:ONBUILD\s+)?FROM\s+(?:--\S+\s+)*(\S+)", text)
+            + re.findall(r"(?i)\bfrom=([^\s,]+)", text))
+    taken = next((r for r in refs if node_image(r)), "")
+    if taken:
+        raise ArtifactRejected(f"the Dockerfile takes from '{taken}', the image of an "
+                               "instance on this node -- a package stands on images "
+                               "from a registry")
+    return ctx
+
+
+# BuildKit refuses the node's own instance images as a source of any build,
+# whatever way a Dockerfile reaches them (measured 2026-12-24: FROM, a
+# variable, COPY --from, RUN --mount, ONBUILD). Both are read by the docker
+# client; a missing policy file fails the build, it does not open it.
+os.environ["DOCKER_BUILDKIT"] = "1"
+os.environ["EXPERIMENTAL_BUILDKIT_SOURCE_POLICY"] = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "build-policy.json")
+
+
 def docker_build_cmd(tag, ctx):
     """The one `docker build` of an app image -- install, store update,
     restore and rebuild (two paths, one rule). A Dockerfile that upgrades
@@ -17971,7 +18055,10 @@ def _rebuild_steps(name, inst, reg, services, built, tmp, tid, who, role, say):
         svc = s.get("service", "")
         old_id = images.container_image_id(s.get("container", ""), s["image"])
         if s in built:
-            ctx = os.path.join(pkg, s.get("build") or ".")
+            try:
+                ctx = build_dir(pkg, s.get("build"))
+            except ArtifactRejected as e:
+                raise RebuildRefused(f"{e} -- nothing changed")
             try:
                 with open(os.path.join(ctx, "Dockerfile"), encoding="utf-8") as f:
                     ref = images.dockerfile_base(f.read())
@@ -20509,6 +20596,13 @@ def validate_manifest(m):
                 errs.append(f"services.{sname}.port: integer required")
             if bool(svc.get("build")) == bool(svc.get("image")):
                 errs.append(f"services.{sname}: exactly one of build/image")
+            b = svc.get("build")
+            if b and (not isinstance(b, str) or b.startswith("/") or "\\" in b
+                      or ".." in b.split("/")):
+                errs.append(f"services.{sname}.build: a directory inside the package")
+            if node_image(svc.get("image")):
+                errs.append(f"services.{sname}.image: '{svc['image']}' is the image of an "
+                            "instance on this node, not one to install from")
             # Manifest 0.7 (runtime spec 2.20): the size of /dev/shm the
             # service needs. Optional; a bad value is a typo where it is
             # written and is said here, not swallowed at `docker run`.
@@ -37634,14 +37728,16 @@ def access_open(instance, shape, holder, hours=ACCESS_DEFAULT_HOURS,
     return rec
 
 
-def access_close(access_id, who="root", role="root", expired=False):
+def access_close(access_id, who="root", role="root", expired=False, instance=None):
     """Close one access -- the record, and (for 'forward') the connect
     service's membership in the instance's network, once nothing else
     open still needs it; (for 'wireguard') the peer and its firewall
     fence (RFC-0044 §5)."""
     accesses = load_access()
     rec = accesses.get(access_id)
-    if not rec:
+    # `instance`: the one the caller was judged for. An access of another is
+    # answered as one that does not exist.
+    if not rec or (instance is not None and rec.get("instance") != instance):
         raise AccessRefused(f"no access '{access_id}'")
     accesses.pop(access_id, None)
     save_access(accesses)
@@ -38724,7 +38820,11 @@ def cmd_install(args):
         except subprocess.CalledProcessError as e:
             shutil.rmtree(tmp_clone, ignore_errors=True)
             die(f"git clone failed: {e.stderr.strip()}")
-        pkg = os.path.join(tmp_clone, args.path) if args.path else tmp_clone
+        try:
+            pkg = package_path(tmp_clone, args.path, "the package path")
+        except ArtifactRejected as e:
+            shutil.rmtree(tmp_clone, ignore_errors=True)
+            die(str(e))
         source = {"kind": "git", "url": args.package, "path": args.path, "ref": ref}
         # RFC-0071 §15: the commit this install checked out. A rebuild
         # builds exactly these bytes again on a fresh base; the branch
@@ -38892,9 +38992,19 @@ def _install_from_dir(pkg, args, source):
     mf_path = os.path.join(pkg, "oaap-app.yaml")
     if not os.path.isfile(mf_path):
         die(f"no oaap-app.yaml in {pkg}")
+    try:
+        package_path(pkg, "oaap-app.yaml", "the file")
+    except ArtifactRejected as e:
+        die(str(e))
     with open(mf_path, encoding="utf-8") as f:
         m = yaml.safe_load(f)
     validate_manifest(m)
+    for svc in (m.get("services") or {}).values():
+        if svc.get("build"):            # before anything is registered or built
+            try:
+                build_dir(pkg, svc["build"])
+            except ArtifactRejected as e:
+                die(str(e))
     events_entry = events_declared(m, pkg)
 
     app = m["app"]
@@ -39179,7 +39289,7 @@ def _install_from_dir(pkg, args, source):
         if app["type"] == "native" or svc.get("build"):
             img = instance_image(name, sname if multi else "", app["version"])
             print(f"Building {img} on this node ...")
-            with readable_context(os.path.join(pkg, svc.get("build", "."))) as ctx:
+            with readable_context(build_dir(pkg, svc.get("build"))) as ctx:
                 run(docker_build_cmd(img, ctx))
             build = svc.get("build", "")
             # RFC-0071 §3: the base this build used -- the node's local image
@@ -40534,17 +40644,10 @@ def cmd_link(args):
             die(f"no instance named '{who}'")
     if a == b:
         die("an instance cannot link to itself")
-    # Neither end (spec 2.15.2). A rehearsal that still reaches
-    # production B is not a copy, it is a second writer on live data --
-    # and production wired to a rehearsal is wired to something that
-    # deletes itself in a few days. `remove` stays open: taking a link
-    # away is never the dangerous direction.
+    # `remove` stays open: taking a link away is never the dangerous
+    # direction.
     if args.action == "add":
-        for who in (a, b):
-            refusal = rehearsal_refusal(reg, who, "an app-to-app link")
-            if refusal:
-                die(refusal)
-        refusal = egress_link_refusal(reg, a, b)
+        refusal = link_refusal(reg, a, b, "server_admin")
         if refusal:
             die(refusal)
     inst = reg["instances"][a]
@@ -47799,7 +47902,7 @@ def package_root(unpacked, path=""):
     nothing.
     """
     if path:
-        return os.path.join(unpacked, path)
+        return package_path(unpacked, path, "the package path")
     if os.path.isfile(os.path.join(unpacked, "oaap-app.yaml")):
         return unpacked
     entries = [e for e in os.listdir(unpacked)
@@ -52594,18 +52697,16 @@ def cmd_process_deploys(_args):
             # App-to-app link (RFC-0016). Like visibility, the portal's
             # registry mount is read-only, so the host applies it — and
             # the same checks run here as in the CLI, because the spool
-            # is data, not trust. server_admin territory (the portal
-            # route already gates it).
+            # is data, not trust. A tenant_admin links inside their own
+            # tenant; across tenants only server_admin (link_refusal).
             op = req.get("op", "")
             target = str(req.get("target") or "")
             if not inst:
                 msg = "unknown instance"
-            elif target not in reg["instances"]:
-                msg = f"unknown target instance '{target}'"
-            elif target == name:
-                msg = "an instance cannot link to itself"
-            elif req.get("op") == "add" and egress_link_refusal(reg, name, target):
-                msg = egress_link_refusal(reg, name, target)
+            elif op != "add" and target not in (inst.get("links") or []):
+                msg = f"no link to '{target}'"
+            elif op == "add" and link_refusal(reg, name, target, act_role):
+                msg = link_refusal(reg, name, target, act_role)
             else:
                 links = set(inst.get("links") or [])
                 if op == "add":
@@ -52617,7 +52718,7 @@ def cmd_process_deploys(_args):
                 elif op == "remove":
                     inst["links"] = sorted(links - {target})
                     save_registry(reg)
-                    if name not in (reg["instances"][target].get("links") or []):
+                    if name not in ((reg["instances"].get(target) or {}).get("links") or []):
                         teardown_link_network(name, target)
                     ok = True
                     msg = f"link {name} -> {target} removed"
@@ -53039,7 +53140,7 @@ def cmd_process_deploys(_args):
             elif op == "close":
                 try:
                     rec = access_close(str(req.get("ref") or ""), who=who,
-                                       role=act_role)
+                                       role=act_role, instance=name)
                     ok, msg = True, f"access {rec['id']} closed"
                 except AccessRefused as e:
                     msg = str(e)
@@ -55846,7 +55947,11 @@ def _deploy_from_registry(name, inst):
                 print(f"Fetching {src['url']} ...")
                 branch = ["--branch", src["ref"]] if src.get("ref") else []
                 run(["git", "clone", "--depth", "1", *branch, src["url"], tmp])
-                pkg = os.path.join(tmp, src.get("path") or "")
+                try:
+                    pkg = package_path(tmp, src.get("path"), "the package path")
+                except ArtifactRejected as e:
+                    print(f"SKIPPED {name}: {e}.")
+                    return False
             elif src.get("kind") == "local":
                 pkg = os.path.join(src.get("url", ""), src.get("path") or "")
             elif src.get("kind") == "artifact":
@@ -55871,7 +55976,12 @@ def _deploy_from_registry(name, inst):
         for s in services:
             if is_built_image(s["image"]):
                 print(f"Building {s['image']} ...")
-                with readable_context(os.path.join(pkg, s.get("build") or ".")) as ctx:
+                try:
+                    build_dir(pkg, s.get("build"))
+                except ArtifactRejected as e:
+                    print(f"SKIPPED {name}: {e}.")
+                    return False
+                with readable_context(build_dir(pkg, s.get("build"))) as ctx:
                     run(docker_build_cmd(s["image"], ctx))
                 s["base"] = images.base_record(os.path.join(pkg, s.get("build") or "."))
             else:
