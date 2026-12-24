@@ -429,7 +429,7 @@ services:
       - |
         i=0
         while [ $$i -lt 90 ]; do
-          wget -q -T 2 -O /dev/null http://identity:8000/ 2>/dev/null; rc=$$?
+          wget -q -T 2 -O /dev/null http://identity.oaap_default:8000/ 2>/dev/null; rc=$$?
           [ $$rc -eq 0 ] || [ $$rc -eq 8 ] && break
           i=$$((i+1)); sleep 1
         done

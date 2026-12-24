@@ -1510,6 +1510,7 @@ def public_key(k):
             # key may do.
             "kind": k.get("kind") or "tenant", "node": k.get("node", ""),
             "grants": k.get("grants") or [],
+            "own_tree": bool(k.get("own_tree")),   # RFC-0162
             # RFC-0147 §11: the prefixes a subscription key reaches
             "paths": k.get("paths") or [],
             # RFC-0159 §14: {place, view, origin} of a display, else None
@@ -1607,7 +1608,7 @@ def issue_broker_key(kind, name, node, grants, label, days, created_by):
     that lists and the audit log can name the key -- a colon no username
     can contain, so it can never be mistaken for one.
     """
-    if kind not in BROKER_KINDS:
+    if kind not in mqtt_acl.ISSUED_KINDS:
         raise ValueError("kind: node or operator")
     name = (name or "").strip()
     if not mqtt_acl.NAME_RE.match(name):
@@ -1651,6 +1652,47 @@ def issue_broker_key(kind, name, node, grants, label, days, created_by):
         keys.append(rec)
         _save(KEYS_FILE, keys)
     return rec, f"oaapk_{kid}_{secret}"
+
+
+def issue_instance_mqtt_key(name, tenant, own_tree, grants, created_by):
+    """RFC-0162 §6: the broker key of one app instance. Made by the platform
+    only (appctl); it opens the broker and nothing else, has no expiry date
+    and ends with the instance (its principal is `instance:<name>`, so
+    `instance_keys_retire` finds it)."""
+    secret = secrets.token_urlsafe(32)
+    rec = {"id": "", "principal": f"instance:{name}", "tenant": tenant,
+           "roles": [], "instance": "", "label": "MQTT (RFC-0162)",
+           "kind": "instance", "node": "", "grants": grants, "own_tree": bool(own_tree),
+           "hash": generate_password_hash(secret),
+           "created": _now_iso(), "expires": "",
+           "last_used": "", "created_by": created_by, "revoked": False,
+           "terminal": False}
+    with _keys_lock():
+        keys = load_keys()
+        rec["id"] = kid = _free_kid(keys)
+        keys.append(rec)
+        _save(KEYS_FILE, keys)
+    return rec, f"oaapk_{kid}_{secret}"
+
+
+def set_instance_mqtt(state):
+    """What every instance key may do now: {instance: {tenant, own, grants}}.
+    A key whose instance is not named may do nothing. Returns the ids changed."""
+    changed = []
+    with _keys_lock():
+        keys = load_keys()
+        for k in keys:
+            if k.get("kind") != "instance" or k["revoked"]:
+                continue
+            s = state.get(k["principal"].partition(":")[2]) or {}
+            new = {"tenant": s.get("tenant") or k["tenant"], "own_tree": bool(s.get("own")),
+                   "grants": s.get("grants") or []}
+            if any(k.get(f) != v for f, v in new.items()):
+                k.update(new)
+                changed.append(k["id"])
+        if changed:
+            _save(KEYS_FILE, keys)
+    return changed
 
 
 def revoke_key(kid):

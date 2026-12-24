@@ -143,7 +143,7 @@ def record(name, port, **extra):
                  "id": (name.replace("-", "") + "x" * 12)[:12], "name": name,
                  "services": [{"service": "", "container": f"oaap-app-{name}",
                                "image": "x", "build": "", "port": 8000}],
-                 "routes": [{"path": "/", "roles": ["user"]}], "visibility": {}}, **extra)
+                 "routes": [{"path": "/", "roles": ["user"]}], "visibility": {}, "mqtt": True}, **extra)
 
 
 def install(name, port, app_id=None, admin=False, **extra):
@@ -173,10 +173,22 @@ SCOPE = {"OAAP_PLATFORM_KEY": lambda n: m.TWIN_KEY_SCOPE,
          "OAAP_SHORTLINKS_KEY": lambda n: m.shortlinks_scope(n)}
 
 
+def mqtt_speaks(token, instance):
+    """RFC-0162: am Broker, im eigenen Baum -- und nirgends sonst."""
+    with ident.app.test_request_context("/mqtt-auth/getuser"):
+        user, _m, refusal = ident._by_key(token, None, mqtt=True)
+    if refusal is not None or user is None:
+        return False
+    rec = next(k for k in ident.load_keys() if k["id"] == m._key_id(token))
+    assert not speaks(token, instance), "ein Broker-Schluessel oeffnet eine Seite"
+    return ident.mqtt_acl.decide(rec, f"oaap-app/{TENANT}/{instance}/x", 2, "oaap-node", lambda *_: False)[0]
+
+
 def all_speak(env, name):
     # the keys this instance HAS -- a probe without `mcp_sources` (RFC-0073)
     # holds none of that kind, and that is not a failure to speak
-    return {v: speaks(env[v], SCOPE[v](name)) for v in m.INSTANCE_KEY_VARS if v in env}
+    return {v: mqtt_speaks(env[v], name) if v == "OAAP_MQTT_PASSWORD" else speaks(env[v], SCOPE[v](name))
+            for v in m.INSTANCE_KEY_VARS if v in env}
 
 
 def quiet(fn, *a, **k):
@@ -234,6 +246,9 @@ ok("die alten Schluessel sprechen nicht mehr", not any(all_speak(env_r, "ren-a")
    all_speak(env_r, "ren-a"))
 ok("die neuen sprechen, unter dem neuen Namen", all(all_speak(new_env, "ren-b").values()),
    all_speak(new_env, "ren-b"))
+ok("RFC-0162: der Themenbaum traegt den neuen Namen",
+   new_env.get("OAAP_MQTT_TREE") == f"oaap-app/{TENANT}/ren-b"
+   and new_env.get("OAAP_MQTT_USER") == m._key_id(new_env["OAAP_MQTT_PASSWORD"]), new_env.get("OAAP_MQTT_TREE"))
 ok("alter Prinzipal weg, neuer da", not principal_exists("ren-a") and principal_exists("ren-b"))
 rec = ident.load_authz()["instances"]
 ok("Fachrechte-Eintrag umgezogen, Verwaltungsrecht behalten",

@@ -128,7 +128,7 @@ ok("der Schluessel wird nie fuer eine Probe-Instanz oder ein Artefakt gemacht",
    re.search(r"if authz_admin and not is_artefact and not rehearsal:", src))
 i_rm = src.index("def remove_instance(")
 ok("remove_instance schliesst die Tuer",
-   "_authz_close_admin_door(name)" in src[i_rm:i_rm + 4000])
+   "_authz_close_admin_door(name)" in src[i_rm:src.index("\ndef ", i_rm)])
 
 print("")
 print("ALLE PRUEFUNGEN BESTANDEN" if not fails else f"{fails} FEHLER")

@@ -113,6 +113,7 @@ import docs_publish  # noqa: E402
 import app_templates  # noqa: E402
 import app_apis  # noqa: E402 -- manifest 0.30 apis (RFC-0147 §11)
 import displays  # noqa: E402 -- manifest 0.36 display (RFC-0159 §14)
+import mqtt_apps  # noqa: E402 -- manifest 0.37 mqtt (RFC-0162)
 # RFC-0122: guest stacks -- the rules over Docker's own report.
 import stacks  # noqa: E402
 
@@ -288,6 +289,7 @@ PORT_RANGE = range(8100, 8200)
 # an app to gate on. `public` is a route marker, not a role.
 ROLES = {"support", "admin", "keyuser", "user", "guest", "partner", "public"}
 GATEWAY_CONTAINER = "oaap-gateway-1"
+BROKER_CONTAINER = "oaap-broker-1"
 IDENTITY_CONTAINER = "oaap-identity-1"
 # The compose default network, home of the three platform services
 # (gateway, identity, portal). Before RFC-0016 every app instance also
@@ -447,11 +449,11 @@ def connect_gateway(net):
     return "" if r.returncode == 0 else (r.stderr or "").strip()
 
 
-def gateway_links():
-    """{network: gateway priority} of the gateway as Docker has it now --
-    one question for all networks, not one per instance."""
+def gateway_links(container=GATEWAY_CONTAINER):
+    """{network: gateway priority} of the gateway (or the broker) as Docker
+    has it now -- one question for all networks, not one per instance."""
     r = subprocess.run(["docker", "inspect", "-f",
-                        "{{json .NetworkSettings.Networks}}", GATEWAY_CONTAINER],
+                        "{{json .NetworkSettings.Networks}}", container],
                        capture_output=True, text=True)
     try:
         nets = json.loads(r.stdout) if r.returncode == 0 else {}
@@ -504,6 +506,60 @@ def join_gateway_networks(reg=None):
     return made - sum(1 for n, _ in missing if n in why), missing
 
 
+def connect_broker(net):
+    """RFC-0162 §5: the broker in one instance network, as `oaap-mqtt`. The
+    lower gateway priority for the gateway's reason (connect_gateway):
+    without it the published port moved into the instance's network and
+    every connection from outside broke (measured 2026-12-24, M1)."""
+    cmd = ["docker", "network", "connect", "--alias", mqtt_apps.HOST]
+    if _gw_priority_supported():
+        cmd.append("--gw-priority=-1")
+    r = subprocess.run(cmd + [net, BROKER_CONTAINER], capture_output=True, text=True)
+    return "" if r.returncode == 0 else (r.stderr or "").strip()
+
+
+def broker_networks_wanted(reg=None):
+    """The network of every instance with a topic tree or an MQTT grant. A
+    closed instance that is not closed in fact is left out, as for the
+    gateway."""
+    reg = load_registry() if reg is None else reg
+    return [app_network(n) for n, i in sorted(reg["instances"].items())
+            if any(mqtt_apps.rights_of(i))
+            and not (instance_egress_closed(i) and egress_instance_faults(n, i))]
+
+
+def join_broker_networks(reg=None):
+    """Bring the broker into the networks it serves and out of those it no
+    longer does. The ONE function for this (RFC-0162 §5): the minute run,
+    the update and every recreation of the broker call it. Returns
+    (links made, links ended, [(network, why)] still missing)."""
+    if not has_profile("broker"):
+        return 0, 0, []
+    wanted = broker_networks_wanted(reg)
+    have = gateway_links(BROKER_CONTAINER)
+    if not have:
+        return 0, 0, []                 # no broker container: broker_sync says so
+    made, ended, why = 0, 0, {}
+    for net in wanted:
+        if net in have and (have[net] < 0 or not _gw_priority_supported()):
+            continue
+        if net in have:
+            subprocess.run(["docker", "network", "disconnect", net, BROKER_CONTAINER],
+                           capture_output=True, text=True)
+        elif not _network_exists(net):
+            continue                    # a sleeping or half-installed instance
+        why[net] = connect_broker(net)
+        made += 1
+    for net in sorted(set(have) - set(wanted)):
+        if net.startswith("oaap-inst-"):
+            subprocess.run(["docker", "network", "disconnect", net, BROKER_CONTAINER],
+                           capture_output=True, text=True)
+            ended += 1
+    now = gateway_links(BROKER_CONTAINER) if made else have
+    missing = [(n, w or "not connected") for n, w in why.items() if n not in now]
+    return made - len(missing), ended, missing
+
+
 def gateway_links_warning(missing):
     """What an operator reads when apps stay unreachable -- '' for none."""
     if not missing:
@@ -536,8 +592,10 @@ def remove_app_network(name):
     if not _network_exists(net):
         return
     # the gateway is the one lingering member once the app is gone
-    subprocess.run(["docker", "network", "disconnect", "-f", net, GATEWAY_CONTAINER],
-                   capture_output=True, text=True)
+    # -- and, for an instance with MQTT, the broker (RFC-0162)
+    for member in (GATEWAY_CONTAINER, BROKER_CONTAINER):
+        subprocess.run(["docker", "network", "disconnect", "-f", net, member],
+                       capture_output=True, text=True)
     subprocess.run(["docker", "network", "rm", net],
                    capture_output=True, text=True)
     # The range this network held is free now, and Docker hands it to
@@ -7311,7 +7369,7 @@ def _read_file(path):
 # node already in the field, or every extension to the format becomes a
 # flag day for the whole fleet.
 MANIFEST_MAJOR = 0
-MANIFEST_MINOR = 36     # 0.36 adds display (one address of the app for a screen without a person, RFC-0159 §14, runtime 2.32.10); 0.35 adds backup.covered (the app learns until when its data is in an archive, RFC-0076 §5, data.backup 2.10); 0.34 adds mcp_catalog.roles (the app opens its catalog to the gateway's principal, RFC-0073 §16 D15a, runtime 2.32.8); 0.33 adds front (the app may be its tenant's front, RFC-0115 §18); 0.32 adds apis[].when (an API only where the instance configuration matches, V5 15.12.); 0.31 adds services.<s>.calls (calls without a person through a destination app:<instance>, RFC-0146 §15, runtime 2.52); 0.30 adds 'apis' (an app's own API as an offering, RFC-0147 §11, runtime 2.51); 0.29 adds routes[].may_be_public (RFC-0146 §14, runtime 2.50); 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
+MANIFEST_MINOR = 37     # 0.37 adds mqtt and instance_rights.mqtt (a topic tree of one's own on the node's broker, RFC-0162, runtime 2.54); 0.36 adds display (one address of the app for a screen without a person, RFC-0159 §14, runtime 2.32.10); 0.35 adds backup.covered (the app learns until when its data is in an archive, RFC-0076 §5, data.backup 2.10); 0.34 adds mcp_catalog.roles (the app opens its catalog to the gateway's principal, RFC-0073 §16 D15a, runtime 2.32.8); 0.33 adds front (the app may be its tenant's front, RFC-0115 §18); 0.32 adds apis[].when (an API only where the instance configuration matches, V5 15.12.); 0.31 adds services.<s>.calls (calls without a person through a destination app:<instance>, RFC-0146 §15, runtime 2.52); 0.30 adds 'apis' (an app's own API as an offering, RFC-0147 §11, runtime 2.51); 0.29 adds routes[].may_be_public (RFC-0146 §14, runtime 2.50); 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
                         # 0.3 adds data_model/contributes/consumes
                         # (RFC-0031 Schritt 2, oaap.data.model 0.1);
                         # 0.4 adds launchpad.group/embeddable
@@ -16733,6 +16791,7 @@ def _apply_broker_ports():
     try:
         _compose(*_broker_compose_files(), "--profile", "broker", "up", "-d",
                  "broker")
+        join_broker_networks()          # a recreation drops them (RFC-0162 M1)
         return True
     except (subprocess.CalledProcessError, OSError):
         return False
@@ -16830,6 +16889,17 @@ def broker_sync(announce=False):
                   file=sys.stderr)
     except Exception as exc:  # noqa: BLE001
         print(f"broker: running check skipped ({type(exc).__name__}: {exc})",
+              file=sys.stderr)
+    try:
+        # RFC-0162: its links into the networks of instances with MQTT -- a
+        # recreation of the broker (an update) drops them.
+        made, ended, missing = join_broker_networks()
+        if made or ended:
+            print(f"broker: instance networks: {made} joined, {ended} left")
+        for net, why in missing:
+            print(f"broker: NOT in {net}: {why}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001
+        print(f"broker: instance networks skipped ({type(exc).__name__}: {exc})",
               file=sys.stderr)
     return res
 
@@ -19740,6 +19810,8 @@ def validate_manifest(m):
         for sname, svc in services.items():
             if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", str(sname)):
                 errs.append(f"service name invalid: '{sname}' (lowercase [a-z0-9-])")
+            elif mqtt_apps.service_name_error(str(sname)):
+                errs.append(mqtt_apps.service_name_error(str(sname)))
             if not isinstance(svc.get("port"), int):
                 errs.append(f"services.{sname}.port: integer required")
             if bool(svc.get("build")) == bool(svc.get("image")):
@@ -19812,6 +19884,8 @@ def validate_manifest(m):
         errs.extend(shares_errors(m))
         # Manifest 0.28 (runtime 2.47, RFC-0146 §12): rights per instance.
         errs.extend(instance_rights_errors(m))
+        # Manifest 0.37 (runtime 2.54, RFC-0162): a topic tree of its own.
+        errs.extend(mqtt_apps.manifest_errors(m))
         # Manifest 0.21 (oaap.events.bus 0.1, RFC-0127): the events the app
         # publishes and wants. Here without the package (every schema
         # stands in as an empty object); install checks the files too
@@ -21476,7 +21550,7 @@ INSTANCE_KEY_VARS = ("OAAP_PLATFORM_KEY", "OAAP_AUTHZ_KEY",
                      "OAAP_AUTHZ_ADMIN_KEY", "OAAP_CASES_KEY",
                      "OAAP_MCP_SOURCES_KEY", "OAAP_MCP_CLIENT_KEY",
                      "OAAP_AI_CLIENT_KEY", "OAAP_EVENTS_KEY", "OAAP_PEOPLE_KEY",
-                     "OAAP_SHORTLINKS_KEY")
+                     "OAAP_SHORTLINKS_KEY", mqtt_apps.KEY_VAR)
 RENEW_DAYS = 30
 
 
@@ -21538,7 +21612,7 @@ def instance_terminals_retire(name):
               "End them in the portal under 'Zugänge'.", file=sys.stderr)
 
 
-def instance_keys_issue(name, tenant_id, app_id, which, administer=False, port=None):
+def instance_keys_issue(name, tenant_id, app_id, which, administer=False, port=None, inst=None):
     """Mint the keys named in `which` (env variables) for `instance:<name>`.
     Returns {variable: token}, plus OAAP_CASES_URL when the case key is
     among them and a port is known."""
@@ -21583,6 +21657,10 @@ def instance_keys_issue(name, tenant_id, app_id, which, administer=False, port=N
             out[var] = _shortlinks_issue_key(name, tenant_id)
             if port:
                 out["OAAP_SHORTLINKS_URL"] = shortlinks_url(port)
+        elif var == mqtt_apps.KEY_VAR:
+            # `inst`: during a rename the registry on disk does not know
+            # the new name yet
+            out.update(mqtt_issue(name, tenant_id, inst))
     return out
 
 
@@ -21642,7 +21720,7 @@ def renew_instance_keys(days=RENEW_DAYS, dry_run=False, only=None, now=None):
         admin = bool(_authz_instance_record(name).get("administer"))
         fresh = instance_keys_issue(name, tid, inst.get("app_id", ""),
                                     [v for v, _ in due], administer=admin,
-                                    port=inst.get("port"))
+                                    port=inst.get("port"), inst=inst)
         env.update(fresh)
         save_env(name, env, inst)
         if name not in sleeping and (inst.get("image") or inst.get("services")):
@@ -23218,9 +23296,10 @@ def events_wanted(inst):
 # `throttle`), the twin bindings carry INSTANCE_RIGHT_MARK and the record's
 # `events` is the manifest's declaration plus the granted types -- so the
 # catalogue, the door and the key read the one place they always read.
-INSTANCE_RIGHT_KINDS = ("twin", "events")
+INSTANCE_RIGHT_KINDS = ("twin", "events", "mqtt")
 INSTANCE_RIGHT_MARK = "(instance right)"
-GRANT_KINDS = {"read": "twin", "write": "twin", "publish": "events", "subscribe": "events"}
+GRANT_KINDS = {"read": "twin", "write": "twin", "publish": "events", "subscribe": "events",
+               "mqtt-read": "mqtt", "mqtt-write": "mqtt"}
 GRANT_TYPE_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,119}$")
 
 
@@ -23245,7 +23324,7 @@ def instance_rights_of(m):
 
 def granted_of(inst):
     """The record's grants in one shape: {reads, writes, groups, publishes,
-    subscribes}, empty where nothing is granted."""
+    subscribes, mqtt}, empty where nothing is granted."""
     g = (inst or {}).get("granted") or {}
     writes = [t for t in g.get("writes") or [] if isinstance(t, str)]
     # D11 (RFC-0146 §12.4): a write grant names the group type the instance
@@ -23256,7 +23335,182 @@ def granted_of(inst):
     return {"reads": [t for t in g.get("reads") or [] if isinstance(t, str)],
             "writes": writes, "groups": groups,
             "publishes": [p for p in g.get("publishes") or [] if isinstance(p, dict)],
-            "subscribes": [s for s in g.get("subscribes") or [] if isinstance(s, dict)]}
+            "subscribes": [s for s in g.get("subscribes") or [] if isinstance(s, dict)],
+            "mqtt": mqtt_apps.grants_of(g)}     # RFC-0162: [{access, what}]
+
+
+# ------------------------------------------- MQTT for app instances (RFC-0162)
+
+def mqtt_issue(name, tenant_id, inst=None):
+    """A fresh broker key for the instance and its OAAP_MQTT_* variables."""
+    inst = inst if inst is not None else (load_registry()["instances"].get(name) or {})
+    own, grants = mqtt_apps.rights_of(inst)
+    fs = mqtt_apps.filters(grants, tenant_id)
+    token = json.loads(_identity_exec(
+        "import json, os, app as m\n"
+        "rec, secret = m.issue_instance_mqtt_key(os.environ['OAAP_T_INST'],\n"
+        "    os.environ['OAAP_T_TENANT'], os.environ['OAAP_T_OWN'] == '1',\n"
+        "    json.loads(os.environ['OAAP_T_GRANTS']), 'root')\n"
+        "print(json.dumps(secret))\n",
+        {"OAAP_T_INST": name, "OAAP_T_TENANT": tenant_id, "OAAP_T_OWN": "1" if own else "0",
+         "OAAP_T_GRANTS": json.dumps(fs)}))
+    return mqtt_apps.env_of(own, fs, tenant_id, name, token)
+
+
+def mqtt_env_apply(name, tenant_id, inst, env):
+    """Bring OAAP_MQTT_* in `env` in line with the record: the key made once,
+    tree and grants written every time, all of it gone (and the key revoked)
+    without a right. Returns sentences."""
+    own, grants = mqtt_apps.rights_of(inst)
+    old = env.get(mqtt_apps.KEY_VAR, "")
+    if not own and not grants:
+        for v in mqtt_apps.ENV:
+            env.pop(v, None)
+        if not old:
+            return []
+        _revoke_keys([_key_id(old)])
+        return ["no MQTT right any more: its broker key is revoked"]
+    if not has_profile("broker") and not old:
+        for v in mqtt_apps.ENV:
+            env.pop(v, None)
+        return ["NOTE: this app exchanges data over MQTT, and this node has no broker "
+                "(`oaap node add-profile broker`). It runs without it; afterwards "
+                f"`oaap app mqtt {name} renew` gives it the way."]
+    if not old:
+        env.update(mqtt_issue(name, tenant_id, inst))
+        said = ["issued a broker key (RFC-0162) -- OAAP_MQTT_* are in its environment"]
+    else:
+        env.update(mqtt_apps.env_of(own, mqtt_apps.filters(grants, tenant_id), tenant_id, name, old))
+        said = []
+    if own:
+        said.append(f"MQTT topic tree: {env['OAAP_MQTT_TREE']}/")
+    return said
+
+
+def _revoke_keys(ids):
+    _identity_exec("import os, app as m\n"
+                   "for kid in os.environ['OAAP_T_IDS'].split(','):\n"
+                   "    if kid:\n"
+                   "        m.revoke_key(kid)\n",
+                   {"OAAP_T_IDS": ",".join(i for i in ids if i)})
+
+
+def mqtt_push(reg):
+    """Tell identity what every instance's broker key may do now. The registry
+    is the source; identity decides from its copy (`mqtt_acl`)."""
+    state = {}
+    for n, i in reg["instances"].items():
+        own, grants = mqtt_apps.rights_of(i)
+        if own or grants:
+            tid = _instance_tenant_id(i)
+            state[n] = {"tenant": tid, "own": own, "grants": mqtt_apps.filters(grants, tid)}
+    out = _identity_exec("import json, os, app as m\n"
+                         "print(json.dumps(m.set_instance_mqtt(json.loads(os.environ['OAAP_T_STATE']))))\n",
+                         {"OAAP_T_STATE": json.dumps(state)})
+    return json.loads(out.strip().splitlines()[-1])
+
+
+def mqtt_apply(reg):
+    """Rights to identity, links to the broker. Said aloud, never fatal: the
+    minute run repairs the links, the next change pushes again."""
+    if not has_profile("broker"):
+        return
+    try:
+        mqtt_push(reg)
+    except (Exception, SystemExit) as e:        # noqa: BLE001
+        print(f"WARNING: the MQTT rights could not be written to identity: {e}. "
+              "Run the command again.", file=sys.stderr)
+    _made, _ended, missing = join_broker_networks(reg)
+    for net, why in missing:
+        print(f"WARNING: the MQTT broker is not in {net}: {why}. The minute run tries again.",
+              file=sys.stderr)
+
+
+def mqtt_clear_tree(name, inst, env):
+    """Delete the messages kept in the instance's tree, with its own key and
+    from inside the broker -- before that key ends. A later instance of the
+    same name must not find the state of this one. The key goes in on
+    standard input: a command line is readable by everybody on the node."""
+    if not mqtt_apps.rights_of(inst)[0] or not env.get(mqtt_apps.KEY_VAR) or not has_profile("broker"):
+        return ""
+    script = ('read -r U; read -r P; read -r T; umask 077; D=$(mktemp -d); trap \'rm -rf "$D"\' EXIT; '
+              'printf -- "-h 127.0.0.1\\n-u %s\\n-P %s\\n" "$U" "$P" > "$D/mosquitto_sub"; '
+              'for i in 1 2 3 4 5 6 7 8; do '
+              'N=$(XDG_CONFIG_HOME="$D" mosquitto_sub -t "$T/#" -F x --remove-retained --retained-only -W 3 '
+              '2>"$D/err" | wc -l); grep -qi "refused\\|denied\\|not auth" "$D/err" && exit 3; '
+              '[ "$N" -eq 0 ] && exit 0; done; exit 4')
+    r = subprocess.run(["docker", "exec", "-i", BROKER_CONTAINER, "sh", "-c", script],
+                       input=f"{env['OAAP_MQTT_USER']}\n{env[mqtt_apps.KEY_VAR]}\n{env['OAAP_MQTT_TREE']}\n",
+                       capture_output=True, text=True)
+    if r.returncode:
+        return (f"WARNING: messages kept under {env['OAAP_MQTT_TREE']}/ may remain at the broker "
+                f"(code {r.returncode}).")
+    return ""
+
+
+def mqtt_retarget(reg, old, new):
+    """Grants of others into `old` follow its rename, or go with it (new is
+    None). Returns the instances whose grants changed."""
+    return [n for n, i in reg["instances"].items()
+            if isinstance(i.get("granted"), dict) and mqtt_apps.retarget(i["granted"], old, new)]
+
+
+def mqtt_target_error(reg, name, inst, what):
+    """Why this grant into another tree is refused, or ''."""
+    try:
+        target, _part = mqtt_apps.split(what)
+    except ValueError as e:
+        return str(e)
+    other = reg["instances"].get(target)
+    # another tenant's instance answers like one that does not exist
+    if not other or _instance_tenant_id(other) != _instance_tenant_id(inst):
+        return f"no instance '{target}' in the tenant of '{name}'"
+    if target == name:
+        return "an instance needs no grant for its own tree"
+    if not mqtt_apps.rights_of(other)[0]:
+        return f"'{target}' has no topic tree of its own (manifest 0.37 mqtt: true)"
+    return ""
+
+
+def cmd_app_mqtt(args):
+    """`oaap app mqtt <instance> [renew]` (RFC-0162 §6)."""
+    reg = load_registry()
+    name, inst = args.name, reg["instances"].get(args.name)
+    if not inst:
+        die(f"no instance named '{name}'")
+    own, grants = mqtt_apps.rights_of(inst)
+    tid = _instance_tenant_id(inst)
+    env = load_env(name, inst)
+    if args.action == "renew":
+        if not own and not grants:
+            die(f"'{name}' has neither a topic tree of its own nor an MQTT grant")
+        if not has_profile("broker"):
+            die("this node has no broker -- first: oaap node add-profile broker")
+        old = env.pop(mqtt_apps.KEY_VAR, "")
+        for line in mqtt_env_apply(name, tid, inst, env):
+            print(f"  {line}")
+        save_env(name, env, inst)
+        mqtt_apply(reg)
+        if name not in mode_keys()[0]:
+            recreate_instance_containers(name, instance_services(inst), inst.get("storage") or [],
+                                         inst.get("endpoints"), inst=inst, cause="key",
+                                         detail="MQTT-Schlüssel erneuert")
+        if old:
+            _revoke_keys([_key_id(old)])
+        audit_tenant("instance.mqtt-key", tid, name, detail="renewed",
+                     who=os.environ.get("SUDO_USER") or "root")
+        print(f"{name}: new broker key" + (", the old one is revoked." if old else "."))
+        return
+    if not own and not grants:
+        print(f"{name}: no topic tree and no MQTT grant.")
+        return
+    print(f"{name}: MQTT")
+    print(f"  own tree   {mqtt_apps.tree(tid, name) + '/' if own else '-- none'}")
+    for g, f in zip(grants, mqtt_apps.filters(grants, tid)):
+        print(f"  {g['access']:<10} {f['filter']}")
+    print(f"  key        {_key_id(env.get(mqtt_apps.KEY_VAR)) or '-- none (oaap app mqtt ' + name + ' renew)'}")
+    linked = app_network(name) in gateway_links(BROKER_CONTAINER)
+    print(f"  broker     {'in the instance network as ' + mqtt_apps.HOST + ':' + mqtt_apps.PORT if linked else '-- NOT in the instance network'}")
 
 
 def instance_event_prefix(app_id, name):
@@ -23377,16 +23631,20 @@ def instance_rights_apply(name, reg=None, quiet=False):
             said.append("issued OAAP_EVENTS_KEY/OAAP_EVENTS_URL")
         if inst.get("port"):
             env["OAAP_EVENTS_URL"] = events_url(inst["port"])
+    mqtt_before = any(before.get(v) for v in mqtt_apps.ENV)
+    said += mqtt_env_apply(name, tid, inst, env)
     save_registry(reg)
     if env != before:
         save_env(name, env, inst)
+    if mqtt_before or any(mqtt_apps.rights_of(inst)):
+        mqtt_apply(reg)             # before the container: it subscribes once
     write_app_caddy(name, inst)
     refresh_generated_sites()
     reload_gateway()
     have = container_env(inst.get("container", ""))
     if have is not None and any((have.get(k) or "") != (env.get(k) or "")
                                 for k in ("OAAP_PLATFORM_KEY", "OAAP_TWIN_URL",
-                                          "OAAP_EVENTS_KEY", "OAAP_EVENTS_URL")):
+                                          "OAAP_EVENTS_KEY", "OAAP_EVENTS_URL", *mqtt_apps.ENV)):
         recreate_instance_containers(name, instance_services(inst), inst.get("storage") or [],
                                      inst.get("endpoints"), inst=inst, cause="setting",
                                      detail="Rechte je Instanz")
@@ -23411,6 +23669,9 @@ def rights_lines(name, inst):
     for s in g["subscribes"]:
         out.append(f"  subscribe {s.get('type')}  \"{s.get('why') or ''}\""
                    + ("" if "events" in rights else "   (not applied)"))
+    for x in g["mqtt"]:
+        out.append(f"  {'mqtt-' + x['access']:<10} {x['what']}"
+                   + ("" if "mqtt" in rights else "   (not applied)"))
     if "events" in rights:
         out.append(f"  own event types start with {instance_event_prefix(inst.get('app_id') or '', name)}")
     if len(out) == 1 + (1 if "events" in rights else 0):
@@ -23472,6 +23733,19 @@ def instance_rights_change(name, op, kind, what, title="", why="", audience="",
             if kind == "write":
                 g["groups"].pop(what, None)
             changed = True
+    elif kind in mqtt_apps.KINDS:
+        rec = {"access": mqtt_apps.KINDS[kind], "what": what}
+        if op == "grant" and rec not in g["mqtt"]:
+            err = mqtt_target_error(reg, name, inst, what)
+            if err:
+                die(err)
+            if len(g["mqtt"]) >= mqtt_apps.MAX_GRANTS:
+                die(f"at most {mqtt_apps.MAX_GRANTS} MQTT grants per instance")
+            g["mqtt"].append(rec)
+            changed = True
+        elif op == "revoke" and rec in g["mqtt"]:
+            g["mqtt"].remove(rec)
+            changed = True
     else:
         key = "publishes" if kind == "publish" else "subscribes"
         lst = g[key]
@@ -23532,7 +23806,7 @@ def cmd_app_rights(args):
         print("\n".join(rights_lines(args.name, inst)))
         return
     if args.op not in ("grant", "revoke") or not args.kind or not args.what:
-        die("usage: oaap app rights <instance> [grant|revoke <read|write|publish|subscribe> <what>"
+        die("usage: oaap app rights <instance> [grant|revoke <read|write|publish|subscribe|mqtt-read|mqtt-write> <what>"
             " [--group <group type>]]")
     lines, _changed = instance_rights_change(args.name, args.op, args.kind, args.what,
                                              title=args.title, why=args.why,
@@ -32288,6 +32562,7 @@ RESERVED_ENV = {"OAAP_APP_SECRET", "OAAP_PLATFORM_KEY", "OAAP_TWIN_URL",
                 "OAAP_PEOPLE_KEY", "OAAP_PEOPLE_URL",
                 # RFC-0144
                 "OAAP_SHORTLINKS_KEY", "OAAP_SHORTLINKS_URL",
+                *mqtt_apps.ENV,             # RFC-0162
                 "OAAP_MCP_SOURCES_KEY", "OAAP_MCP_SOURCES_URL",
                 "OAAP_MCP_CLIENT_KEY", "OAAP_MCP_CLIENT_URL",
                 # RFC-0104: the model way and the setup key
@@ -32813,6 +33088,11 @@ def recreate_instance_containers(name, services, storage, endpoints=None,
     # after a platform update recreates the gateway.
     net = ensure_app_network(name, closed=closed)
     connect_gateway(net)
+    # RFC-0162: the broker too, for an instance with a topic tree or a grant.
+    # What the caller hands in wins here -- an install knows the new manifest,
+    # the registry still holds the old one.
+    if any(mqtt_apps.rights_of({**stored, **(inst or {})})) and has_profile("broker"):
+        connect_broker(net)
     limits = resource_args(stored.get("resources")
                            or (inst or {}).get("resources"))
     # RFC-0058: mounts that belong to a cohort, not to this instance --
@@ -32880,7 +33160,10 @@ def recreate_instance_containers(name, services, storage, endpoints=None,
         # compose stack's containers refer to each other by service name
         # (e.g. a UI talking to "db"), not by our oaap-app-<inst>-<svc>
         # container name. Single-service apps need no alias.
-        alias = ["--network-alias", s["service"]] if s["service"] else []
+        # Never a name of the platform's own services (RFC-0162): validation
+        # refuses it now, an instance from before must not get it either.
+        alias = (["--network-alias", s["service"]]
+                 if s["service"] and not mqtt_apps.service_name_error(s["service"]) else [])
         publish = _endpoint_publish(endpoints, s["service"], primary)
         subprocess.run(["docker", "rm", "-f", s["container"]],
                        capture_output=True, text=True)
@@ -38293,6 +38576,12 @@ def _install_from_dir(pkg, args, source):
         env.pop("OAAP_EVENTS_SECRET", None)
         print(f"'{name}' no longer declares events: its key is no longer "
               "handed to the app.")
+    # RFC-0162 (runtime 2.54): the topic tree of its own and the grants of
+    # its tenant. Asked of the NEW manifest; never for a rehearsal.
+    mqtt_rec = {"mqtt": m.get("mqtt") is True and not is_artefact, "instance_rights": inst_rights,
+                "granted": inst_granted, **({"rehearsal": True} if rehearsal else {})}
+    for line in mqtt_env_apply(name, twin_tenant, mqtt_rec, env):
+        print(f"'{name}': {line}")
     # RFC-0073 D2/D8: a gateway app reads the MCP sources of its tenant
     # through its own site. Minted once; never for a rehearsal.
     if mcp_sources_wanted(m) and not is_artefact and not rehearsal:
@@ -38434,7 +38723,7 @@ def _install_from_dir(pkg, args, source):
     # (measured 18.11. on oaapx01: help 0.3.1 -> 0.4.0 came up without
     # /oaap/docs until the next restart).
     recreate_instance_containers(name, services, m.get("storage") or [], granted,
-                                 inst=dict(ident, docs_sources=docs_publish.docs_sources_wanted(m)), cause=("deploy" if inst else "install"),
+                                 inst=dict(ident, docs_sources=docs_publish.docs_sources_wanted(m), **mqtt_rec), cause=("deploy" if inst else "install"),
                                  detail=f"Version {(m.get('app') or {}).get('version') or '?'}")
 
     # visibility (RFC-0007) survives reinstall, same as the port above —
@@ -38542,6 +38831,8 @@ def _install_from_dir(pkg, args, source):
         # the kinds the tenant may grant per instance; `granted` is kept below.
         "events_manifest": events_manifest,
         "instance_rights": inst_rights,
+        # Manifest 0.37 (RFC-0162): a topic tree of its own at the broker.
+        "mqtt": mqtt_rec["mqtt"],
         # Manifest 0.22 (RFC-0126): the gateway serves /platform/people on
         # this instance's site only when its manifest asks.
         "people_invite": people_wanted(m),
@@ -38789,6 +39080,9 @@ def _install_from_dir(pkg, args, source):
     if rehearsal:
         reg["instances"][name]["rehearsal"] = rehearsal
     save_registry(reg)
+    if (inst or {}).get("mqtt") or any(mqtt_apps.rights_of(reg["instances"][name])) \
+            or mqtt_apps.grants_of((inst or {}).get("granted")):
+        mqtt_apply(reg)
     if channel == "production":
         # moving to production invalidates any deploy token (spec 2.5)
         # and with it every open artifact grant (RFC-0019)
@@ -38993,6 +39287,19 @@ def remove_instance(reg, name, purge):
         purge = True
         print(f"'{local}' is a rehearsal — its copy of production data is "
               "deleted with it (RFC-0030 D4).")
+    # RFC-0162: the messages kept in its tree go first (its key still works),
+    # and so do the grants of others into the tree.
+    try:
+        warn = mqtt_clear_tree(name, inst, load_env(name, inst))
+        if warn:
+            print(warn, file=sys.stderr)
+        cut = mqtt_retarget(reg, name, None)
+        if cut:
+            save_registry(reg)
+            mqtt_apply(reg)
+            print(f"MQTT grants into '{local}' ended for: {', '.join(cut)}.")
+    except (Exception, SystemExit) as e:        # noqa: BLE001
+        print(f"WARNING: the MQTT tree of '{local}' was not cleaned up: {e}.", file=sys.stderr)
     # RFC-0062 D1: the platform's keys go with the instance -- with AND
     # without --purge. Otherwise a key of this instance answers for the
     # next instance of the same name (measured: authorization 200 AS the
@@ -39045,6 +39352,7 @@ def remove_instance(reg, name, purge):
         env = load_env(name, inst)
         kept_env = {k: v for k, v in env.items()
                     if k not in INSTANCE_KEY_VARS
+                    and k not in mqtt_apps.ENV
                     and k not in MCP_IDP_VARS.values()
                     and k not in APP_OIDC_VARS.values()
                     and k not in ("OAAP_CASES_URL", "OAAP_CARE_URL",
@@ -39206,11 +39514,15 @@ def rekey_instance(reg, old_key, new_key, grace):
     had = [v for v in INSTANCE_KEY_VARS if env.get(v)]
     if had:
         try:
+            # RFC-0162: the tree carries the name; what is kept in the old one goes
+            warn = mqtt_clear_tree(old_key, inst, env)
+            if warn:
+                print(warn, file=sys.stderr)
             old = instance_keys_retire(old_key)
             env.update(instance_keys_issue(
                 new_key, _instance_tenant_id(inst), inst.get("app_id", ""), had,
                 administer=bool((old.get("authz") or {}).get("administer")),
-                port=inst.get("port")))
+                port=inst.get("port"), inst=inst))
             save_env(new_key, env, inst)
             print(f"Reissued {len(had)} platform key(s) under the new name "
                   f"'{new_key}' (RFC-0062).")
@@ -39242,7 +39554,17 @@ def rekey_instance(reg, old_key, new_key, grace):
 
     token_rekey(old_key, new_key)
     grants_rekey(old_key, new_key)
+    # RFC-0162: grants of others into this tree follow the name
+    follow = mqtt_retarget(reg, old_key, new_key)
     save_registry(reg)
+    if any(mqtt_apps.rights_of(inst)):
+        mqtt_apply(reg)
+    for other in follow:
+        try:
+            instance_rights_apply(other, reg)
+            print(f"'{other}' follows with its MQTT grant (restarted).")
+        except (Exception, SystemExit) as e:    # noqa: BLE001
+            print(f"WARNING: the MQTT grant of '{other}' did not follow: {e}.", file=sys.stderr)
     return inst
 
 
@@ -39687,13 +40009,16 @@ def _identity_exec(script, env=None):
 def _key_row(k):
     scope = k.get("instance") or "all instances"
     roles = ",".join(k["roles"])
-    if k.get("kind") in ("node", "operator"):
+    if k.get("kind") in ("node", "operator", "instance"):
         # RFC-0054: made for the MQTT broker, no roles, no instance.
         roles = "(MQTT broker)"
         scope = (f"node {k.get('node')}" if k["kind"] == "node"
+                 else ("own tree, " if k.get("own_tree") else "")
+                 + f"{len(k.get('grants') or [])} grant(s)" if k["kind"] == "instance"
                  else f"{len(k.get('grants') or [])} grant(s)")
     used = (k.get("last_used") or "")[:10] or "never used"
-    state = "REVOKED" if k.get("revoked") else f"until {k['expires'][:10]}"
+    state = ("REVOKED" if k.get("revoked") else f"until {k['expires'][:10]}" if k.get("expires")
+             else "with the app")
     return (f"{k['id']:<10} {k['principal']:<22} {roles:<24} "
             f"{scope:<20} {state:<18} {used}")
 
@@ -56027,7 +56352,8 @@ def build_parser():
     prg.add_argument("name")
     prg.add_argument("op", nargs="?", choices=["grant", "revoke"])
     prg.add_argument("kind", nargs="?", choices=list(GRANT_KINDS))
-    prg.add_argument("what", nargs="?", help="a type key (read, write) or an event type")
+    prg.add_argument("what", nargs="?", help="a type key (read, write), an event type, or "
+                                                  "<instance>[/part] (mqtt-read, mqtt-write)")
     prg.add_argument("--title", default="", help="publish: what the event says")
     prg.add_argument("--why", default="", help="subscribe: why the instance wants it")
     prg.add_argument("--audience", default="", choices=["", "tenant", "addressed"],
@@ -56036,6 +56362,12 @@ def build_parser():
                      help="write: the group type the instance writes on objects of the type "
                           "(D11); with revoke only the group goes")
     prg.set_defaults(fn=cmd_app_rights)
+    pmq = sub.add_parser("mqtt",
+                         help="the instance's MQTT topic tree, its grants and its key "
+                              "(manifest 0.37 mqtt, RFC-0162)")
+    pmq.add_argument("name")
+    pmq.add_argument("action", nargs="?", choices=["show", "renew"], default="show")
+    pmq.set_defaults(fn=cmd_app_mqtt)
     pfl = sub.add_parser("flows",
                          help="Node-RED flows in the tenant's Forgejo, test -> production "
                               "(RFC-0146 §13)")

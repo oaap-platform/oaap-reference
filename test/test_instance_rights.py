@@ -65,7 +65,7 @@ ok("manifest 0.28 is read", a.MANIFEST_MINOR >= 28)
 
 print("2. grants and namespace")
 g = a.granted_of({"granted": {"reads": ["StockArticle", 3], "publishes": [{"type": "x"}, "y"]}})
-ok("one shape", set(g) == {"reads", "writes", "groups", "publishes", "subscribes"})
+ok("one shape", set(g) == {"reads", "writes", "groups", "publishes", "subscribes", "mqtt"})
 ok("junk dropped", g["reads"] == ["StockArticle"] and g["publishes"] == [{"type": "x"}])
 ok("empty record", a.granted_of(None)["writes"] == [])
 pfx = a.instance_event_prefix("node-red", "inv1-flows")

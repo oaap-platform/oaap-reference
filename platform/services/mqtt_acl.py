@@ -5,7 +5,7 @@ or a request: a key record, a topic, the access type and the metrics root
 go in, a verdict and a sentence come out, so every rule can be tested
 without Flask, Mosquitto or a clock.
 
-Three kinds of key reach the broker:
+Four kinds of key reach the broker:
 
   tenant    the RFC-0027 key of a principal of a tenant. Its tree is
             `oaap/<tenant-id>/...`, READ ONLY, and nothing else.
@@ -23,6 +23,10 @@ Three kinds of key reach the broker:
             grants (a topic filter and read / write / readwrite) on trees
             OUTSIDE `oaap/`. Writing is allowed -- the broker is not a
             read-only mirror.
+  instance  one app instance (RFC-0162). Reads and writes its own tree
+            `oaap-app/<tenant>/<instance>/#` when it has one, and reads or
+            writes what its tenant granted it below `oaap-app/<tenant>/`.
+            Only the platform makes such a key.
 
 The metrics branch `<root>/#` is protected HERE, where the decision is
 made, not where a key is issued: nobody but the matching node key writes
@@ -46,7 +50,12 @@ ACC_READ, ACC_WRITE, ACC_SUBSCRIBE, ACC_UNSUBSCRIBE = 1, 2, 4, 8
 # answer to an unknown question is no.
 _READS = (ACC_READ, ACC_SUBSCRIBE, ACC_UNSUBSCRIBE)
 
-BROKER_KINDS = ("node", "operator")
+# A key of one of these kinds opens the broker and nothing else.
+BROKER_KINDS = ("node", "operator", "instance")
+# ... and these a person may issue; an instance's key only the platform makes.
+ISSUED_KINDS = ("node", "operator")
+# The trees of app instances (RFC-0162 §3): oaap-app/<tenant-id>/<instance>/
+APP_ROOT = "oaap-app"
 DEFAULT_ROOT = "oaap-node"
 # What a hub's bridge writes for an entry (RFC-0085 A1). Fixed, not
 # configurable: the hub's bridge configuration and the fleet service read
@@ -235,6 +244,25 @@ def cmd_filter(node):
     return f"{FLEET_ROOT}/control/+/cmd/{node}/#"
 
 
+def _instance_allows(rec, topic, what):
+    """RFC-0162 §4: the instance's own tree, and the grants inside its
+    tenant. The tenant's prefix is asked HERE again, so that a record with
+    a wider filter still opens nothing outside it."""
+    tenant = rec.get("tenant") or ""
+    name = str(rec.get("principal") or "").partition("instance:")[2]
+    if not _LEVEL_RE.match(tenant) or not _LEVEL_RE.match(name):
+        return False, "an instance key without tenant or instance"
+    if rec.get("own_tree") is True and covers(f"{APP_ROOT}/{tenant}/{name}/#", topic):
+        return True, ""
+    for g in rec.get("grants") or []:
+        f = g.get("filter")
+        if g.get("access") == what and isinstance(f, str) \
+                and f.split("/")[:2] == [APP_ROOT, tenant] and len(f.split("/")) > 3 \
+                and "+" not in f.split("/")[2] and covers(f, topic):
+            return True, ""
+    return False, "neither this instance's own tree nor granted to it (RFC-0162)"
+
+
 def decide(rec, topic, acc, root, tenant_allowed):
     """(allowed, reason) for one key record, one topic, one access.
 
@@ -275,6 +303,8 @@ def decide(rec, topic, acc, root, tenant_allowed):
                     covers(g["filter"], topic):
                 return True, ""
         return False, "no grant of this key covers that topic"
+    if kind == "instance":
+        return _instance_allows(rec, topic, what)
     if not tenant_allowed(topic, rec.get("tenant", "")):
         return False, "topic outside this principal's tenant"
     if what == "write":

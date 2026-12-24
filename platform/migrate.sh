@@ -815,13 +815,18 @@ if [ -f "$OAAP_DATA_DIR/apps/node.json" ] \
   if [ -n "$(docker ps -q -f name=^oaap-broker-1$ -f status=running)" ] \
      && docker exec oaap-broker-1 grep -q '^auth_plugin' /tmp/mosquitto.conf 2>/dev/null \
      && { ! docker exec oaap-broker-1 grep -q '^persistent_client_expiration' /tmp/mosquitto.conf 2>/dev/null \
-          || ! docker exec oaap-broker-1 grep -q '^auth_opt_cache true' /tmp/mosquitto.conf 2>/dev/null; }; then
+          || ! docker exec oaap-broker-1 grep -q '^auth_opt_cache true' /tmp/mosquitto.conf 2>/dev/null \
+          || ! docker exec oaap-broker-1 grep -q '^max_packet_size' /tmp/mosquitto.conf 2>/dev/null; }; then
     # 0.1.377 (RFC-0085 A4): auth_opt_cache -- identity's answers kept 60 s
     say ""
-    say "Restarting the MQTT broker for its new configuration (sessions expire after 7 days; identity's answers cached 60 s) ..."
+    say "Restarting the MQTT broker for its new configuration (at most 256 KB per message, identity asked by its full name) ..."
     docker restart oaap-broker-1 >/dev/null 2>&1 && say "  Done." \
       || say "  WARNING: could not restart the broker — check 'docker ps'."
   fi
+  # RFC-0162: a recreated broker has lost its links into the networks of
+  # apps with MQTT -- put back here, not only by the next minute run.
+  OAAP_DATA_DIR="$OAAP_DATA_DIR" python3 "$APP_DIR/appctl.py" broker sync \
+    || say "  WARNING: 'oaap broker sync' failed — the minute run tries again."
   # The outbox relay rides on the same profile (oaap.data.twin 0.3). Same
   # safety net as the broker's, '--no-deps' so it never touches 'broker'.
   if [ -z "$(docker ps -q -f name=^oaap-relay-1$ -f status=running)" ]; then

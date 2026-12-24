@@ -42,11 +42,17 @@ persistence_location /mosquitto/data/
 # for ever, and the broker asked identity about it for every matching
 # message. 7 days outlast an entry's 24-hour queue (D6) many times over.
 persistent_client_expiration 7d
+# 256 KB per message (RFC-0162 M2, oaap.events.broker 0.8): a larger one ends
+# the connection. Not message_size_limit: that drops it and confirms it.
+max_packet_size 262144
 log_dest stdout
 
 auth_plugin /mosquitto/go-auth.so
 auth_opt_backends http
-auth_opt_http_host identity
+# The full name (0.1.555): the broker is in networks of apps too, and a
+# container there that calls itself `identity` answered for the real one
+# while that was being recreated (measured 2026-12-24).
+auth_opt_http_host identity.oaap_default
 auth_opt_http_port 8000
 auth_opt_http_getuser_uri /mqtt-auth/getuser?k=__INTERNAL_API_KEY__
 auth_opt_http_aclcheck_uri /mqtt-auth/aclcheck?k=__INTERNAL_API_KEY__

@@ -1014,16 +1014,19 @@ KEYS_LIST_BODY = """
     <td><a class="rowaction" href="/keys/{{ k.id }}"><code>{{ k.id }}</code></a></td>
     <td>{% if kind == "node" %}<span class="badge">Knoten</span>
         {% elif kind == "operator" %}<span class="badge">Betreiber</span>
+        {% elif kind == "instance" %}<span class="badge">App</span>
         {% else %}Mandant{% endif %}</td>
-    <td>{{ k.principal if kind == "tenant" else "–" }}</td>
+    <td>{{ k.principal if kind in ("tenant", "instance") else "–" }}</td>
     <td class="muted">{{ k.label or "–" }}</td>
     <td>{{ k.roles|join(", ") if kind == "tenant" else "–" }}</td>
     <td class="muted">{% if kind == "node" %}schreibt <code>{{ root or "oaap-node" }}/{{ k.node }}/#</code>
         {% elif kind == "operator" %}{{ k.grants|length }} Recht{{ "" if k.grants|length == 1 else "e" }} am Broker
+        {% elif kind == "instance" %}{{ "eigener MQTT-Bereich" if k.own_tree else "" }}{{ ", " if k.own_tree and k.grants }}{% if k.grants %}{{ k.grants|length }} Freigabe{{ "" if k.grants|length == 1 else "n" }}{% endif %}
         {% else %}{{ k.instance or "alle Instanzen" }}{% endif %}{% if k.terminal %}
         <span class="badge">Terminal</span>{% endif %}</td>
     <td>{% if k.revoked %}<span class="badge off">entzogen</span>
         {% elif k.expired %}<span class="badge off">abgelaufen</span>
+        {% elif not k.expires %}endet mit der App
         {% else %}{{ k.expires[:10] }}{% endif %}</td>
     <td class="muted">{{ k.last_used[:10] if k.last_used else "nie" }}</td>
     <td><a class="rowaction" href="/keys/{{ k.id }}">Ansehen</a></td>
@@ -1209,7 +1212,7 @@ KEY_DETAIL_BODY = """
     <tr><td>Rollen</td><td>{{ k.roles|join(", ") }}</td></tr>
     <tr><td>Gilt für</td><td>{{ k.instance or "alle Instanzen dieses Mandanten" }}</td></tr>
     {% else %}
-    <tr><td>Art</td><td><strong>{{ "Knoten" if k.kind == "node" else "Betreiber" }}</strong>
+    <tr><td>Art</td><td><strong>{{ {"node": "Knoten", "instance": "App"}.get(k.kind, "Betreiber") }}</strong>
         — {{ k.principal.split(":", 1)[1] }}; nur für den MQTT-Broker, keine Seite, keine API</td></tr>
     <tr><td>Wofür</td><td>{{ k.label or "–" }}</td></tr>
     {% if k.kind == "node" %}
@@ -1219,6 +1222,8 @@ KEY_DETAIL_BODY = """
     <tr><td>Darf</td><td>
       <table>
         <tr><th>Themenfilter</th><th>Recht</th></tr>
+        {% if k.own_tree %}<tr><td><code>oaap-app/{{ k.tenant }}/{{ k.principal.split(":", 1)[1] }}/#</code></td>
+            <td>lesen und schreiben</td></tr>{% endif %}
         {% for g in k.grants %}
         <tr><td><code>{{ g.filter }}</code></td>
             <td>{{ {"read": "lesen", "write": "schreiben", "readwrite": "lesen und schreiben"}[g.access] }}</td></tr>
@@ -1227,7 +1232,7 @@ KEY_DETAIL_BODY = """
     {% endif %}
     {% endif %}
     <tr><td>Ausgestellt</td><td>{{ k.created[:10] }} von {{ k.created_by }}</td></tr>
-    <tr><td>Gültig bis</td><td>{{ k.expires[:10] }}</td></tr>
+    <tr><td>Gültig bis</td><td>{{ k.expires[:10] or "endet mit der App" }}</td></tr>
     <tr><td>Zuletzt benutzt</td>
         <td>{{ k.last_used[:10] if k.last_used else "nie" }}</td></tr>
   </table>
@@ -4774,8 +4779,18 @@ INSTANCE_EDIT_BODY = """
 {% if i.rights %}
 <div class="card" id="rechte">
   <h2>Rechte je Instanz</h2>
-  <p class="muted">Diese App ist ein allgemeines Werkzeug: Welche Daten sie im Zwilling liest
-     oder schreibt und welche Ereignisse sie sendet oder empfängt, legt der Mandant für
+  {% if i.rights.tree %}
+  <p>Eigener MQTT-Bereich: <code>{{ i.rights.tree }}</code><br>
+     <span class="muted">Hier tauscht diese App laufende Daten aus. Andere Apps des Mandanten
+     kommen nur hinein, wenn Du es bei ihnen freigibst; andere Mandanten nie.</span></p>
+  {% endif %}
+  {% if i.rights.no_broker %}
+  <p class="err">Diesem Knoten fehlt der MQTT-Broker (Profil <code>broker</code>). Bis der
+     Betreiber ihn einschaltet, erreicht die App über MQTT nichts.</p>
+  {% endif %}
+  {% if i.rights.grantable or i.rights.rows %}
+  <p class="muted">Diese App ist ein allgemeines Werkzeug: Welche Daten anderer sie liest oder
+     schreibt und welche Ereignisse sie sendet oder empfängt, legt der Mandant für
      jede Instanz fest — nicht das Paket. Jedes Recht gilt nur für diese Instanz und steht
      im Protokoll des Mandanten.</p>
   {% if i.rights.rows %}
@@ -4798,8 +4813,8 @@ INSTANCE_EDIT_BODY = """
     {% endfor %}
   </table>
   {% else %}
-  <p class="muted">Noch nichts vergeben: Die Instanz erreicht im Zwilling und bei den
-     Ereignissen nichts.</p>
+  <p class="muted">Noch nichts vergeben: Die Instanz erreicht im Zwilling, bei den
+     Ereignissen und in den MQTT-Bereichen anderer Apps nichts.</p>
   {% endif %}
   {% if i.rehearsal %}
   <p class="muted">Das ist eine Generalprobe: Sie bekommt keine Rechte je Instanz.</p>
@@ -4866,9 +4881,38 @@ INSTANCE_EDIT_BODY = """
     <button>Vergeben</button>
   </form>
   {% endif %}
+  {% if i.rights.mqtt %}
+  <form method="post" action="/instances/{{ i.key }}/rights">
+    <input type="hidden" name="tab" value="netz">
+    <input type="hidden" name="op" value="grant">
+    <h3>MQTT-Bereich einer anderen App</h3>
+    {% if i.rights.trees %}
+    <label>App
+      <select name="target">
+        {% for t in i.rights.trees %}<option value="{{ t }}">{{ t }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Teil (leer = alles)
+      <input name="part" placeholder="z. B. +/zustand" aria-label="Teil des Bereichs">
+    </label>
+    <label>Recht
+      <select name="kind">
+        <option value="mqtt-read">lesen</option>
+        <option value="mqtt-write">schreiben</option>
+      </select>
+    </label>
+    <p class="muted">Ein Teil gilt samt allem darunter; <code>+</code> steht für genau eine
+       beliebige Ebene. Bei jeder Änderung startet die Instanz einmal neu.</p>
+    <button>Vergeben</button>
+    {% else %}
+    <p class="muted">Keine andere App dieses Mandanten hat einen MQTT-Bereich.</p>
+    {% endif %}
+  </form>
+  {% endif %}
   <p class="muted">Vergeben und Entziehen dauert einen Moment: Beim ersten Recht bekommt
      die Instanz ihren Schlüssel und startet einmal neu. Auf der Kommandozeile heißt das
      <code>oaap app rights {{ i.key }} grant|revoke …</code></p>
+  {% endif %}
   {% endif %}
 </div>
 {% endif %}
@@ -6252,15 +6296,20 @@ def _rights_view(name, inst):
     tenant grant nothing and nothing is recorded. The record's own words
     -- `instance_rights` (the kinds) and `granted` -- never a door: the
     page only offers, the worker judges each grant again."""
-    rights = [k for k in inst.get("instance_rights") or [] if k in ("twin", "events")]
+    rights = [k for k in inst.get("instance_rights") or [] if k in ("twin", "events", "mqtt")]
     g = inst.get("granted") or {}
     reads = [t for t in g.get("reads") or [] if isinstance(t, str)]
     writes = [t for t in g.get("writes") or [] if isinstance(t, str)]
     wgroups = {t: gk for t, gk in (g.get("groups") or {}).items() if isinstance(gk, str)}
     pubs = [p for p in g.get("publishes") or [] if isinstance(p, dict)]
     subs = [s for s in g.get("subscribes") or [] if isinstance(s, dict)]
-    if not rights and not (reads or writes or pubs or subs):
+    # RFC-0162 (runtime 2.54): the own topic tree, and grants into others'
+    mqs = [x for x in g.get("mqtt") or [] if isinstance(x, dict)
+           and x.get("access") in ("read", "write") and isinstance(x.get("what"), str)]
+    own_tree = inst.get("mqtt") is True and not inst.get("rehearsal")
+    if not rights and not (reads or writes or pubs or subs or mqs or own_tree):
         return None
+    tid = resolve_tenant(inst.get("tenant")) or ""
     app_id = str(inst.get("app_id") or "")
     prefix = "app." + app_id.replace("-", "") + "." + str(name).replace("-", "") + "."
     rows = ([{"kind": "read", "label": "Zwilling lesen", "what": t, "note": ""} for t in reads]
@@ -6273,9 +6322,13 @@ def _rights_view(name, inst):
                                                   if p.get("audience") == "addressed" else "")}
                for p in pubs]
             + [{"kind": "subscribe", "label": "Ereignis empfangen", "what": s.get("type", ""),
-                "note": s.get("why") or ""} for s in subs])
+                "note": s.get("why") or ""} for s in subs]
+            + [{"kind": "mqtt-" + x["access"],
+                "label": "MQTT lesen" if x["access"] == "read" else "MQTT schreiben",
+                "what": x["what"], "note": "samt allem darunter"} for x in mqs])
     for r in rows:
-        need = "twin" if r["kind"] in ("read", "write") else "events"
+        need = ("mqtt" if r["kind"].startswith("mqtt-")
+                else "twin" if r["kind"] in ("read", "write") else "events")
         r["applied"] = need in rights
     # The type list for the form: the caller's own tenant's object types,
     # offered only when that is the instance's tenant (a server_admin on
@@ -6287,7 +6340,15 @@ def _rights_view(name, inst):
         # D11: the group types on those object types, for a write grant
         groups = sorted(t["key"] for t in got if t.get("kind") == "group_types"
                         and (t.get("definition") or {}).get("on") in types)
-    return {"twin": "twin" in rights, "events": "events" in rights, "rows": rows,
+    # The other instances of the SAME tenant that have a tree to be let into
+    trees = sorted(n for n, i in load_instances().items()
+                   if n != name and i.get("mqtt") is True and not i.get("rehearsal")
+                   and resolve_tenant(i.get("tenant")) == tid) if "mqtt" in rights else []
+    return {"mqtt": "mqtt" in rights, "trees": trees,
+            "tree": f"oaap-app/{tid}/{name}/" if own_tree else "",
+            "no_broker": (own_tree or "mqtt" in rights) and "broker" not in node_profiles(),
+            "grantable": bool(rights),
+            "twin": "twin" in rights, "events": "events" in rights, "rows": rows,
             "prefix": prefix, "types": types, "groups": groups}
 
 
@@ -14276,7 +14337,12 @@ def instance_rights(name):
     op = request.form.get("op", "")
     kind = request.form.get("kind", "")
     what = (request.form.get("what") or "").strip()
-    if op not in ("grant", "revoke") or kind not in ("read", "write", "publish", "subscribe"):
+    if kind in ("mqtt-read", "mqtt-write") and not what:
+        # RFC-0162: the form asks for the app and the part apart
+        part = (request.form.get("part") or "").strip().strip("/")
+        what = (request.form.get("target") or "").strip() + (f"/{part}" if part else "")
+    if op not in ("grant", "revoke") or kind not in ("read", "write", "publish", "subscribe",
+                                                     "mqtt-read", "mqtt-write"):
         return _inst_back(name, err="Unbekannte Aktion.")
     if not what:
         return _inst_back(name, err="Bitte einen Typ angeben.")

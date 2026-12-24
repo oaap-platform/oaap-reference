@@ -170,6 +170,10 @@ APP_PY = os.path.join(HERE, "..", "platform", "services", "portal", "app.py")
 src = io.open(APP_PY, encoding="utf-8").read()
 tree = ast.parse(src)
 ns = {"caller_scope": lambda: ("tenant_admin", KUNDE), "resolve_tenant": lambda t: t,
+      "node_profiles": lambda: ["broker"], "_twin_tenant": lambda: ns["caller_scope"]()[1],
+      "load_instances": lambda: {"kunde-halle": {"tenant": KUNDE, "mqtt": True}, "kunde-shop": {"tenant": KUNDE},
+                                 "andere-halle": {"tenant": ANDERE, "mqtt": True},
+                                 "kunde-p": {"tenant": KUNDE, "mqtt": True, "rehearsal": {"of": "x"}}},
       "_twin_types_or_error": lambda: ([{"kind": "object_types", "key": "StockArticle",
                                           "title": "Artikel"},
                                          {"kind": "group_types", "key": "G", "title": "G"},
@@ -214,6 +218,19 @@ html = TPL.render(i={"key": "kunde-flows", "rehearsal": None, "rights": v4})
 ok("nur die Arten, die das Paket zulässt", "Ereignis senden</h3>" not in html and "Zwilling</h3>" in html)
 html = TPL.render(i={"key": "kunde-flows-test", "rehearsal": {"of": "kunde-flows"}, "rights": v})
 ok("eine Generalprobe: keine Formulare", "<form" not in html and "Generalprobe" in html, html)
+v5 = view("kunde-flows", {"app_id": "node-red", "tenant": KUNDE, "instance_rights": ["mqtt"],
+                          "granted": {"mqtt": [{"access": "read", "what": "kunde-halle/+/zustand"}]}})
+ok("MQTT: angeboten werden nur Instanzen des Mandanten mit eigenem Bereich", v5["trees"] == ["kunde-halle"], v5)
+html = TPL.render(i={"key": "kunde-flows", "rehearsal": None, "rights": v5})
+ok("MQTT: Zeile, Entziehen und Formular", "MQTT lesen" in html and 'value="kunde-halle/+/zustand"' in html
+   and '<option value="kunde-halle">' in html and 'value="mqtt-write"' in html and "andere-halle" not in html, html)
+v6 = view("kunde-halle", {"app_id": "halle", "tenant": KUNDE, "mqtt": True})
+html = TPL.render(i={"key": "kunde-halle", "rehearsal": None, "rights": v6})
+ok("eine App nur mit eigenem Bereich: Karte nennt ihn, ohne Formular",
+   f"oaap-app/{KUNDE}/kunde-halle/" in html and "<form" not in html and "Noch nichts vergeben" not in html, html)
+ns["node_profiles"] = lambda: []
+html = TPL.render(i={"key": "kunde-halle", "rights": view("kunde-halle", {"tenant": KUNDE, "mqtt": True})})
+ok("ohne Broker am Knoten sagt es die Karte", "fehlt der MQTT-Broker" in html, html)
 ok("ohne Karte nichts", TPL.render(i={"key": "x", "rights": None}).strip() == "")
 
 print("")
