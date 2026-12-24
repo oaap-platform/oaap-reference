@@ -177,10 +177,11 @@ bait3(lambda d: d["needs"][gw_need].update(min_version="0.41.9"), "0.42.0",
       "Prompts mit zu alter Mindestversion")
 bait3(lambda d: d["needs"][gw_need].update(min_version="neu"), "x.y.z", "Mindestversion kein x.y.z")
 print("=== Stufe 3b: schreibende Werkzeuge der eigenen App, einzeln angehakt (D13) ===")
-ok("die Vorlage von Vorgänge nennt create_case und comment_case, je ein Häkchen ohne Vorgabe",
-   items(TPL)[2].get("writes") == {"create_case": "{darf_melden}", "comment_case": "{darf_kommentieren}"}
+ok("die Vorlage von Vorgänge nennt create_case, comment_case und card_move, je ein Häkchen ohne Vorgabe",
+   items(TPL)[2].get("writes") == {"create_case": "{darf_melden}", "comment_case": "{darf_kommentieren}",
+                                     "card_move": "{darf_verschieben}"}
    and all(TPL["params"][p]["kind"] == "bool" and "default" not in TPL["params"][p]
-           for p in ("darf_melden", "darf_kommentieren"))
+           for p in ("darf_melden", "darf_kommentieren", "darf_verschieben"))
    and items(TPL)[3].get("max_effect") == "write", items(TPL)[2])
 bait(lambda d: d["params"]["darf_melden"].update(default=True), "not ticked beforehand",
      "ein Häkchen vorab gesetzt")
@@ -199,17 +200,18 @@ bait(lambda d: items(d)[3].update(max_effect="execute"), "the profile reads, or 
      "Profil bis execute")
 _n, asked, shaped = rv.wizard_parts(TPL)
 wf = {f["name"]: f for f in asked if f.get("write_tool")}
-ok("der Assistent fragt beide als eigenes Häkchen im Schritt „Was fehlt“, keines gesetzt",
-   set(wf) == {"darf_melden", "darf_kommentieren"} and not any(f["checked"] for f in wf.values())
+ok("der Assistent fragt alle drei als eigenes Häkchen im Schritt „Was fehlt“, keines gesetzt",
+   set(wf) == {"darf_melden", "darf_kommentieren", "darf_verschieben"} and not any(f["checked"] for f in wf.values())
    and wf["darf_melden"]["write_tool"] == "create_case"
    and not any(f.get("write_tool") for f in shaped), (asked, shaped))
-ok("ein leeres Formular schickt beide als false", {k: v for k, v in rv.start_params(TPL, {}).items()
+ok("ein leeres Formular schickt alle als false", {k: v for k, v in rv.start_params(TPL, {}).items()
                                                    if k.startswith("darf_")}
-   == {"darf_melden": "false", "darf_kommentieren": "false"})
-vals = {"darf_melden": "true", "darf_kommentieren": "false", "source_key": "rzt-vorgaenge"}
+   == {"darf_melden": "false", "darf_kommentieren": "false", "darf_verschieben": "false"})
+vals = {"darf_melden": "true", "darf_kommentieren": "false", "darf_verschieben": "false",
+        "source_key": "rzt-vorgaenge"}
 row = tb.render_items([items(TPL)[2]], vals, "werkzeuge")[0]
 ok("eingesetzt: create_case true, comment_case false -- so geht es an die Einrichtungstür",
-   row["writes"] == {"create_case": "true", "comment_case": "false"}, row)
+   row["writes"] == {"create_case": "true", "comment_case": "false", "card_move": "false"}, row)
 print("=== RFC-0158 D11: Ansichten der App im Chat, eine Frage, nie vorab gesetzt ===")
 PV = copy.deepcopy(TPL)
 PV["params"]["karten"] = {"kind": "bool", "label": "Karten zeigen"}
@@ -348,7 +350,7 @@ row = next((r for r in view["recipes"] if r["id"] == "vorgaenge-ueberblick"), No
 _n, asked_v, _s = rv.wizard_parts(row)
 ok("die Häkchen „Darf schreiben“ stehen auch in dem, was das Portal wirklich bekommt (bis 0.1.551 fehlten sie)",
    {f["name"]: f.get("write_tool") for f in asked_v if f["kind"] == "bool"}
-   == {"darf_melden": "create_case", "darf_kommentieren": "comment_case"} and "items" not in json.dumps(row["steps"]), asked_v)
+   == {"darf_melden": "create_case", "darf_kommentieren": "comment_case", "darf_verschieben": "card_move"} and "items" not in json.dumps(row["steps"]), asked_v)
 cut = dict(PV, steps=[{"id": s["id"], "type": s["type"]} for s in PV["steps"]], tick_map=a.recipe_tick_map(PV))
 ok("die Frage nach den Ansichten auch, und Knoten und Portal lesen die Vorlage gleich",
    [f["name"] for f in rv.wizard_parts(cut)[1] if f.get("app_views")] == ["karten"] and rv.tick_map(PV) == a.recipe_tick_map(PV),
@@ -493,16 +495,16 @@ ok("die Seite listet ihn, „von der App Vorgänge“, ohne Hinweis", r0.get("ap
 ok("in pxx nicht", not any(r["id"] == st["id"] for r in rv.template_runs(view, "pxx")))
 pkg2 = tempfile.mkdtemp(prefix="oaap-pkg2-")
 os.makedirs(os.path.join(pkg2, "assistants"))
-json.dump(dict(copy.deepcopy(TPL), version="2.1.0"),
+json.dump(dict(copy.deepcopy(TPL), version="9.1.0"),
           open(os.path.join(pkg2, "assistants", "vorgaenge-ueberblick.json"), "w", encoding="utf-8"),
           ensure_ascii=False)
 a.app_templates_publish_instance("kunde-vorgaenge", dict(INST, version="0.19.0"), pkg2)
 view = json.load(open(a.RECIPE_VIEW, encoding="utf-8"))
 r0 = next((r for r in rv.template_runs(view, "kunde") if r["id"] == st["id"]), {})
-ok("nach dem Update der App: „Vorlage neuer (2.1.0)“, der Assistent bleibt",
-   "Vorlage neuer (2.1.0)" in r0.get("mark", ""), r0)
-ok("die Karte zeigt 2.1.0",
-   any(c["id"] == "vorgaenge-ueberblick" and c["version"] == "2.1.0"
+ok("nach dem Update der App: „Vorlage neuer (9.1.0)“, der Assistent bleibt",
+   "Vorlage neuer (9.1.0)" in r0.get("mark", ""), r0)
+ok("die Karte zeigt 9.1.0",
+   any(c["id"] == "vorgaenge-ueberblick" and c["version"] == "9.1.0"
        for c in rv.templates_for(view, "kunde", "tenant_admin")))
 a.app_templates_retire_instance("kunde-vorgaenge", INST)
 view = json.load(open(a.RECIPE_VIEW, encoding="utf-8"))
