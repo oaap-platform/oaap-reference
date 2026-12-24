@@ -11,6 +11,7 @@ Was ein tenant_admin sieht, entscheidet die Freigabe: nur Rezepte, die der
 Betreiber für SEINEN Mandanten freigegeben hat, und nur die Läufe seines
 Mandanten. Der Betreiber sieht am Ort eines Mandanten jedes Rezept.
 """
+import json
 import re
 
 import build_view
@@ -80,6 +81,8 @@ def _setup_mark(st, row):
     app = st.get("app") or {}
     if not app.get("origin") or st.get("state") != "done":
         return False, ""
+    if app["origin"].get("own") and row is None:
+        return False, ""              # ein eigener Inhalt, gelöscht: das hat ein Mensch hier getan
     if row is None:
         return True, ""
     was = app.get("contents") or {}
@@ -458,9 +461,13 @@ def import_plan(view, doc, label, role):
             continue
         rid, major = m.group(1), int(m.group(2))
         known = next((r for r in (view or {}).get("recipes") or []
-                      if r.get("id") == rid and not r.get("problem")), None)
+                      if r.get("id") == rid and not r.get("problem")
+                      and r.get("tenant") in (None, "", label)), None)     # nie etwas aus einem anderen Mandanten nennen
         recipe = find_template(view, rid, label, role)
-        if known is None or known.get("offers") != "assistant":
+        if known and known.get("offers") != "assistant" and not known.get("own"):
+            row["sentence"] = (f"Dieser Assistent kam mit der Einrichtung „{known.get('title') or rid}“ einer App; "
+                               "dort unter „Einrichten“ noch einmal anlegen, sie bringt alles mit, was er braucht.")
+        elif known is None or known.get("offers") != "assistant":
             row["sentence"] = f"Die Vorlage „{rid}“ gibt es auf diesem Knoten nicht."
         elif int(known.get("major") or 0) != major:
             row["sentence"] = (f"Die Datei kommt aus „{rid}“ Hauptversion {major}; hier liegt "
@@ -563,7 +570,60 @@ def requestable(view, label=""):
     freie Vorlage des eigenen braucht keine Anfrage."""
     return [{"id": r["id"], "title": r.get("title") or r["id"]}
             for r in (view or {}).get("recipes") or [] if not r.get("problem")
+            and not r.get("own")
             and (not r.get("tenant") or (r["tenant"] == label and not r.get("free")))]
+
+
+# --- Eigene Inhalte (RFC-0161 Stufe 2) ---------------------------------------
+
+def own_contents(view, label, role):
+    """Was der Mandant hochgeladen oder aus einer App gespeichert hat. `usable`:
+    diese Person darf es hier einrichten; `why`: sonst der Satz dazu."""
+    out = []
+    for c in ((view or {}).get("own_contents") or {}).get(label) or []:
+        c = dict(c, usable=False, why="")
+        if c.get("problem"):
+            c["why"] = c["problem"]
+        elif c.get("wizard"):
+            c["why"] = "steht unter „Assistenten“ bei den eigenen Vorlagen"
+        elif not c.get("receivers"):
+            c["why"] = "in diesem Mandanten nimmt noch keine App solche Inhalte an"
+        elif role != "server_admin" and not c.get("allowed"):
+            c["why"] = "enthält eigenen Programmcode; der Betreiber erlaubt diese Art einmal je Mandant"
+            c["ask"] = f"Bitte erlaube unserem Mandanten eigene Inhalte der Art „{c.get('type_title')}“ (content:{c.get('type')})."
+        else:
+            c["usable"] = True
+        out.append(c)
+    return out
+
+
+def own_assistants(view, label, role):
+    """Die eigenen Vorlagen für Assistenten, je mit dem Weg wie „Aus Datei“."""
+    out = []
+    for c in own_contents(view, label, role):
+        if c.get("wizard"):
+            rows, problem = import_plan(view, dict(c.get("body") or {}, v=1), label, role)
+            row = rows[0] if rows else {"rid": "", "prefill": {}, "sentence": problem}
+            out.append(dict(row, content=c["id"], title=c["title"], version=c["version"], summary=c.get("summary", "")))
+    return out
+
+
+def piece_value(p):
+    return json.dumps([p.get("instance"), p.get("type"), p.get("piece")])
+
+
+def piece_of(value):
+    """Die Auswahl zurück zu (Instanz, Art, Stück); der Host prüft sie noch einmal."""
+    try:
+        v = json.loads(value or "")
+    except ValueError:
+        return None
+    return v if isinstance(v, list) and len(v) == 3 and all(isinstance(x, str) and 0 < len(x) <= 128 for x in v) else None
+
+
+def programs(view):
+    """Für den Betreiber: Inhaltsarten, die Programme sind, und wer eigene darf."""
+    return [dict(v, type=k) for k, v in sorted(((view or {}).get("content_types") or {}).items())]
 
 
 def request_form(form, view, label=""):

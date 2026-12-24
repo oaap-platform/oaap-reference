@@ -19053,6 +19053,25 @@ braucht eine neue Freigabe.</p>
 </table>
 </div>
 {% endif %}
+{% if programs %}
+<div class="card" style="overflow-x:auto">
+<h2>Eigene Inhalte mit Programmcode</h2>
+<p class="muted">Ein Mandant kann eigene Vorlagen speichern und hochladen. Ist die Art ein Programm, zum Beispiel ein Flow,
+richtet sein Mandanten-Admin sie erst ein, wenn Du die Art hier einmal erlaubst. Danach entscheidet er allein.</p>
+<table>
+  <tr><th>Art</th><th>Erlaubt für</th><th></th></tr>
+  {% for p in programs %}
+  <tr><td><strong>{{ p.title }}</strong><br><span class="muted">{{ p.type }}</span></td>
+    <td>{{ p.allowed|join(', ') or 'niemand (nur der Betreiber)' }}</td>
+    <td><form method="post" action="/aufbau/inhalte/freigabe" style="display:inline">
+      <input type="hidden" name="type" value="{{ p.type }}">
+      <select name="tenant" aria-label="Mandant">{% for t in recipe_tenants %}<option value="{{ t.label }}">{{ t.label }}{% if t.name %} – {{ t.name }}{% endif %}</option>{% endfor %}</select>
+      <button class="btn" name="op" value="content-allow">Erlauben</button>
+      <button class="rowaction" name="op" value="content-disallow">Zurücknehmen</button></form></td></tr>
+  {% endfor %}
+</table>
+</div>
+{% endif %}
 <div class="card" id="anfragen" style="overflow-x:auto;padding:.4rem 1.4rem">
 <h2>Anfragen der Mandanten</h2>
 <p class="muted">Ein <code>tenant_admin</code> fragt unter „Einrichten“ beim Betreiber an. Die
@@ -19329,13 +19348,33 @@ def build_page():
                 # an app's assistant template is free (RFC-0119); its setup
                 # recipe is released here, for its tenant only (RFC-0161)
                 recipes=[dict(r, released_text=recipe_view.released_text(r))
-                         for r in rv.get("recipes") or [] if not (r.get("tenant") and r.get("offers"))],
+                         for r in rv.get("recipes") or []
+                         if not r.get("own") and not (r.get("tenant") and r.get("offers"))],
+                programs=recipe_view.programs(rv),
                 recipe_tenants=rv.get("tenants") or [],
                 recipe_requests=recipe_view.open_requests(rv),
                 recipe_inbox=rv.get("inbox") or "",
                 recipe_inbox_choices=rv.get("inbox_choices") or [],
                 job=_build_job_note(sc[0], sc[1], request.args.get("job", "")),
                 error=request.args.get("err"))
+
+
+@app.post("/aufbau/inhalte/freigabe")
+def content_type_allow_page():
+    """RFC-0161 D6: eigene Inhalte einer Art, die ein Programm ist, erlaubt der
+    Betreiber einmal je Mandant."""
+    sc = _build_scope()
+    if sc is None:
+        return _build_denied()
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    op, typ, label = (request.form.get(k, "") for k in ("op", "type", "tenant"))
+    rv = _recipe_view()
+    if (op not in ("content-allow", "content-disallow") or typ not in {p["type"] for p in recipe_view.programs(rv)}
+            or label not in {t.get("label") for t in rv.get("tenants") or []}):
+        return redirect("/aufbau?err=" + quote("Art oder Mandant unbekannt; nichts geändert."))
+    jid = management_api.enqueue(sc[0], sc[1], op, {"type": typ, "tenant": label}, action="tenant-recipe")
+    return redirect(f"/aufbau?job={jid}")
 
 
 @app.post("/aufbau/rezepte/freigabe")
@@ -19810,6 +19849,9 @@ def build_act_page(bid, verb):
 RECIPE_VIEW_FILE = "/apps-registry/recipe-view.json"
 
 
+OWN_CONTENT_MAX = 1024 * 1024
+
+
 def _recipe_view():
     try:
         with open(RECIPE_VIEW_FILE, encoding="utf-8") as f:
@@ -19870,6 +19912,8 @@ def _recipe_job(tid, role, rid):
     good = bool(res.get("ok"))
     return {"done": True, "failed": not good, "run": str(res.get("run") or ""),
             "preview": res.get("preview") if isinstance(res.get("preview"), dict) else None,
+            "pieces": res.get("pieces") if isinstance(res.get("pieces"), list) else None,
+            "content": res.get("content") if isinstance(res.get("content"), dict) else None, "id": rid,
             "text": res.get("message") or ("Erledigt." if good else "Fehlgeschlagen.")}
 
 
@@ -19877,6 +19921,7 @@ RECIPE_BANNER = """
 {% if job %}
 <div class="card"><p class="{{ 'err' if job.failed else 'ok' if job.done else 'muted' }}" style="white-space:pre-wrap">{{ job.text }}</p>
 {% if job.run and job.done %}<p><a class="btn" href="/einrichten/lauf/{{ job.run }}">Zum Lauf</a></p>{% endif %}
+{% if job.content %}<p><a class="btn" href="/einrichten/inhalte/datei?job={{ job.id }}">{{ job.content.id }}.json herunterladen</a></p>{% endif %}
 </div>
 {% if not job.done %}<script>setTimeout(function(){location.reload();}, 3000);</script>{% endif %}
 {% endif %}
@@ -19927,6 +19972,52 @@ gibt Rezepte frei; brauchst Du eines, frag ihn.</p>{% endif %}
   {% endfor %}
 </table>
 {% else %}<p class="muted">Noch kein Lauf in diesem Mandanten.</p>{% endif %}
+</div>
+<div class="card" id="inhalte" style="overflow-x:auto;padding:.4rem 1.4rem">
+<h2>Eigene Inhalte</h2>
+<p class="muted">Vorlagen, die Ihr selbst hochladet oder aus einer App speichert, zum Beispiel ein Flow aus
+Node-RED oder ein Assistent. Mit der Datei lassen sie sich in einem anderen Mandanten wieder hochladen.</p>
+{% if own %}
+<table>
+  <tr><th>Inhalt</th><th>Herkunft</th><th></th></tr>
+  {% for c in own %}
+  <tr>
+    <td><strong>{{ c.title }}</strong> <span class="muted">{{ c.version }}</span><br><span class="muted">{{ c.type_title or c.type }}{% if c.runs_code %}, enthält eigenen Programmcode{% endif %} · {{ c.id }}</span>
+      {% if c.summary %}<br><span class="muted">{{ c.summary }}</span>{% endif %}
+      {% if c.why %}<br><span class="{{ 'err' if c.problem else 'muted' }}">{{ c.why }}</span>{% endif %}
+      {% if c.wizard %} <a class="rowaction" href="/assistenten#eigene">Öffnen</a>{% endif %}
+      {% if c.ask %}<form method="post" action="/einrichten/anfrage"><input type="hidden" name="text" value="{{ c.ask }}"><button class="rowaction">Beim Betreiber anfragen</button></form>{% endif %}</td>
+    <td>{{ c.origin }}<br><span class="muted">{{ c.by }}, {{ c.at[:16]|replace('T', ' ') }}</span></td>
+    <td>{% if c.usable and c.recipe %}<a class="btn" href="/einrichten/rezept/{{ c.recipe }}">Was fehlt noch?</a>{% endif %}
+      <form method="post" action="/einrichten/inhalte/content-read" style="display:inline"><input type="hidden" name="id" value="{{ c.id }}"><button class="rowaction">Datei holen</button></form>
+      <form method="post" action="/einrichten/inhalte/content-delete" style="display:inline" onsubmit="return confirm('Diesen Inhalt löschen? Was damit eingerichtet wurde, bleibt.')"><input type="hidden" name="id" value="{{ c.id }}"><button class="rowaction">Löschen</button></form></td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}<p class="muted">Noch keine eigenen Inhalte.</p>{% endif %}
+<h3>Als Vorlage speichern</h3>
+{% if pieces %}
+<form method="post" action="/einrichten/inhalte/content-save">
+  <p><label for="c-piece"><strong>Was speichern?</strong></label><br>
+  <select id="c-piece" name="piece" required><option value="">– bitte wählen –</option>
+    {% for p in pieces %}<option value="{{ p.value }}"{% if not p.can %} disabled{% endif %}>{{ p.instance }}: {{ p.title }}{% if p.note %} – {{ p.note }}{% endif %}</option>{% endfor %}
+  </select></p>
+  <p><label for="c-title"><strong>Titel</strong> (leer: wie in der App)</label><br><input id="c-title" name="title" maxlength="120"></p>
+  <p><label for="c-id"><strong>Kennung</strong></label><br><input id="c-id" name="id" required maxlength="35" pattern="[a-z0-9][a-z0-9-]*" placeholder="z. B. boden-anzeige">
+  <br><span class="muted">Gibt es sie schon, entsteht eine neue Fassung.</span></p>
+  <p><label for="c-sum"><strong>Beschreibung</strong></label><br><input id="c-sum" name="summary" maxlength="400" style="width:100%"></p>
+  <button class="btn">Als Vorlage speichern</button>
+</form>
+{% else %}
+<form method="post" action="/einrichten/inhalte/content-pieces"><button class="btn">Zeigen, was sich speichern lässt</button>
+<span class="muted">Fragt die Apps dieses Mandanten; ändert nichts.</span></form>
+{% endif %}
+<h3>Hochladen</h3>
+<form method="post" action="/einrichten/inhalte/content-upload" enctype="multipart/form-data">
+  <input type="file" name="datei" accept="application/json,.json" aria-label="Inhaltsdatei" required>
+  <button class="btn">Hochladen</button>
+  <span class="muted">Höchstens 1 MB. Eine Datei mit Kennwörtern oder Schlüsseln wird abgelehnt.</span>
+</form>
 </div>
 <div class="card" id="anfragen" style="overflow-x:auto;padding:.4rem 1.4rem">
 <h2>Anfragen an den Betreiber</h2>
@@ -20106,13 +20197,65 @@ def recipe_page():
         return _recipe_denied()
     tid, label, role = sc
     rv = _recipe_view()
+    job = _recipe_job(tid, role, request.args.get("job", ""))
     return page(RECIPE_LIST_BODY, "Einrichten", "setup", label=label, role=role,
-                recipes=recipe_view.recipes_for(rv, label, role),
+                recipes=[r for r in recipe_view.recipes_for(rv, label, role) if not r.get("own")],
+                own=recipe_view.own_contents(rv, label, role),
+                pieces=[dict(p, value=recipe_view.piece_value(p)) for p in (job or {}).get("pieces") or []],
                 runs=recipe_view.runs_for(rv, label),
                 requests=recipe_view.requests_for(rv, label),
                 requestable=recipe_view.requestable(rv, label), inbox=rv.get("inbox") or "",
-                job=_recipe_job(tid, role, request.args.get("job", "")),
-                error=request.args.get("err"))
+                job=job, error=request.args.get("err"))
+
+
+@app.get("/einrichten/inhalte/datei")
+def own_content_file():
+    """RFC-0161 Stufe 2: der eben geholte eigene Inhalt als Datei. Die Datei
+    liegt beim Mandanten auf dem Host; das Portal hat sie nur im Ergebnis des
+    Auftrags, den diese Person gestellt hat."""
+    sc = _recipe_scope()
+    if sc is None:
+        return _recipe_denied()
+    doc = (_recipe_job(sc[0], sc[2], request.args.get("job", "")) or {}).get("content")
+    if not doc or not recipe_view.RECIPE_RE.match(str(doc.get("id") or "")):
+        return redirect("/einrichten?err=" + quote("Die Datei ist nicht mehr da; bitte noch einmal holen.") + "#inhalte")
+    return Response(json.dumps(doc, ensure_ascii=False, indent=1), mimetype="application/json", headers={
+        "Content-Disposition": f'attachment; filename="{doc["id"]}.json"', "Cache-Control": "no-store"})
+
+
+@app.post("/einrichten/inhalte/<op>")
+def own_content_page(op):
+    """Speichern, hochladen, holen, löschen -- nur ein Auftrag; der Host prüft
+    Rolle, Mandant und Inhalt."""
+    sc = _recipe_scope()
+    if sc is None:
+        return _recipe_denied()
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    tid, label, role = sc
+    args, bad = {"tenant": label}, ""
+    if op == "content-upload":
+        up = request.files.get("datei")
+        raw = up.read(OWN_CONTENT_MAX + 1) if up else b""
+        if not raw or len(raw) > OWN_CONTENT_MAX:
+            bad = "Die Datei ist größer als 1 MB." if raw else "Keine Datei gewählt."
+        try:
+            args["file"] = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            bad = bad or "Die Datei ist kein JSON in UTF-8."
+    elif op == "content-save":
+        hit = recipe_view.piece_of(request.form.get("piece"))
+        bad = "" if hit else "Bitte auswählen, was gespeichert werden soll."
+        args.update(zip(("instance", "type", "piece"), hit or ()),
+                    **{k: request.form.get(k, "").strip()[:400] for k in ("id", "title", "summary")})
+    elif op in ("content-read", "content-delete"):
+        args["id"] = request.form.get("id", "")[:64]
+    elif op != "content-pieces":
+        return "Unbekannt.", 404
+    if bad:
+        return redirect("/einrichten?err=" + quote(bad + " Nichts wurde gespeichert.") + "#inhalte")
+    jid = management_api.enqueue(tid, role, op, args, action="tenant-recipe")
+    return redirect(f"/einrichten?job={jid}" + ("#inhalte" if op == "content-pieces" else ""))
 
 
 def _recipe_form(sc, rid, status=200, error=None):
@@ -20328,6 +20471,26 @@ Assistenten pflegst Du im Chat oder im MCP-Gateway.</p>
 {% elif q %}<p class="muted">Keine Vorlage passt zu „{{ q }}“. <a href="/assistenten">Alle zeigen</a></p>
 {% else %}<p class="muted">Auf diesem Knoten gibt es keine Vorlage für Assistenten.</p>{% endif %}
 </div>
+{% if own %}
+<div class="card" id="eigene" style="overflow-x:auto">
+<h2>Eigene Vorlagen</h2>
+<p class="muted">In diesem Mandanten gespeichert. Schreibrechte und Ampeln stehen nie in einer Vorlage; Du wählst sie beim Anlegen.
+Speichern, herunterladen und löschen unter <a href="/einrichten#inhalte">Einrichten, Eigene Inhalte</a>.</p>
+<table>
+  <tr><th>Vorlage</th><th>Weg</th><th></th></tr>
+  {% for r in own %}
+  <tr><td><strong>{{ r.title }}</strong> <span class="muted">{{ r.version }}</span>{% if r.summary %}<br><span class="muted">{{ r.summary }}</span>{% endif %}</td>
+    {% if r.rid %}
+    <td>aus <strong>{{ r.template }}</strong>, vorausgefüllt</td>
+    <td><form method="post" action="/assistenten/neu/{{ r.rid }}">
+      {% for k, v in r.prefill.items() %}<textarea name="{{ k }}" hidden>{{ v }}</textarea>{% endfor %}
+      <button class="btn">Vorlage öffnen</button></form></td>
+    {% else %}<td colspan="2" class="muted">{{ r.sentence }}</td>{% endif %}
+  </tr>
+  {% endfor %}
+</table>
+</div>
+{% endif %}
 <div class="card">
 <h2>Aus Datei</h2>
 <p class="muted">Eine exportierte Datei (aus dem Chat oder dem MCP-Gateway): Nennt sie ihre Vorlage, öffnet
@@ -20474,6 +20637,7 @@ def assistant_templates_page():
     q = (request.args.get("q") or "").strip()[:80]
     return page(ASSISTANT_LIST_BODY, "Assistenten", "assistants", label=label, role=role,
                 cards=recipe_view.filter_templates(cards, q), q=q, total=len(cards),
+                own=recipe_view.own_assistants(rv, label, role),
                 runs=recipe_view.template_runs(rv, label),
                 job=_recipe_job(tid, role, request.args.get("job", "")),
                 error=request.args.get("err"))

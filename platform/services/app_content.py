@@ -125,7 +125,8 @@ def secrets_in(value, where="body"):
 
 
 def problems(doc, app_id):
-    """Why this content may not come from the app `app_id` -> sentences."""
+    """Why this content may not come from the app `app_id` -> sentences.
+    None = a tenant's own content (stage 2): its id belongs to no app."""
     if not isinstance(doc, dict):
         return ["a content is a JSON object"]
     out = []
@@ -139,7 +140,7 @@ def problems(doc, app_id):
     cid = str(doc.get("id") or "")
     if not tb.ID_RE.match(cid):
         out.append("'id' is a short lowercase word")
-    elif not cid.startswith(app_id + "-") or len(cid) <= len(app_id) + 1:
+    elif app_id is not None and (not cid.startswith(app_id + "-") or len(cid) <= len(app_id) + 1):
         out.append(f"the id must begin with '{app_id}-' (RFC-0161 section 4)")
     if not tb.VERSION_RE.match(str(doc.get("version") or "")):
         out.append("'version' is x.y.z (e.g. 1.0.0)")

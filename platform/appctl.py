@@ -111,6 +111,7 @@ import bindings  # noqa: E402
 import docs_publish  # noqa: E402
 # RFC-0119: the assistant templates an app brings -- pure rules, tested on paper.
 import app_content  # noqa: E402 -- manifest 0.38 content (RFC-0161)
+import own_content  # noqa: E402 -- a tenant's own content (RFC-0161 stage 2)
 import app_templates  # noqa: E402
 import app_apis  # noqa: E402 -- manifest 0.30 apis (RFC-0147 §11)
 import displays  # noqa: E402 -- manifest 0.36 display (RFC-0159 §14)
@@ -2754,6 +2755,8 @@ def tenant_set_admin_may(tid, what, on, who="root", role="root"):
     if str(what).startswith("recipe:"):
         # RFC-0109 section 5: a recipe's release lives in the same list
         return tenant_recipe_release(tid, what, on, who=who, role=role)
+    if str(what).startswith("content:"):
+        return own_content_allow(tid, str(what)[len("content:"):], on, who=who, role=role)
     if what not in TENANT_ADMIN_MAY:
         return False, (f"there is no right '{what}' to hand over -- known: "
                        + ", ".join(sorted(TENANT_ADMIN_MAY)))
@@ -11732,7 +11735,7 @@ if q.get("recipe"):
 op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 try:
     with op.open(req, timeout=60) as r:
-        status, raw = r.status, r.read(1048576)
+        status, raw = r.status, r.read(1310720)   # a content of 1 MB and its envelope
 except urllib.error.HTTPError as e:
     status, raw = e.code, e.read(65536)
 except Exception as e:
@@ -12882,7 +12885,12 @@ class _BuildDrivers:
             if not self.origin.get("id"):
                 return None, f"der Inhalt {it.get('id')} hat keine Herkunft: nur die Einrichtung einer App bringt Inhalte mit"
             tid, _t = self._tenant()
-            doc = app_content.load(app_content_root(tid), self.origin["id"], it.get("id"))
+            if self.origin.get("own"):       # stage 2: the tenant's own
+                doc = own_content.load(own_content_root(tid), it.get("id"))
+                if doc is None:
+                    return None, f"den eigenen Inhalt {it.get('id')} gibt es nicht mehr"
+            else:
+                doc = app_content.load(app_content_root(tid), self.origin["id"], it.get("id"))
             if doc is None:
                 return None, f"den Inhalt {it.get('id')} bringt '{self.origin.get('key')}' nicht mit"
             if doc["type"] != it.get("type"):
@@ -14216,6 +14224,9 @@ def tenant_recipe_path(rid, tid=None):
     own = os.path.join(RECIPE_DIR, rid + ".json")
     shipped = os.path.join(SHIPPED_RECIPE_DIR, rid + ".json")
     if tid and not os.path.isfile(own) and not os.path.isfile(shipped):
+        mine = own_recipe_file(tid, rid)                        # RFC-0161 stage 2
+        if mine:
+            return mine
         from_app = (app_templates.find(app_templates_root(tid), rid)
                     or app_templates.find(app_recipes_root(tid), rid))   # RFC-0161
         if from_app:
@@ -14330,6 +14341,270 @@ def app_recipe_meta(doc, tid):
     return meta
 
 
+def own_content_root(tid):
+    """RFC-0161 stage 2: what the tenant uploaded or saved. Below the tenant's
+    folder, so it travels in the node's backup and leaves with the tenant."""
+    return os.path.join(tenant_dir(tid), "own-content")
+
+
+def own_content_types(tid):
+    """{type: {app_id, title, runs_code, receivers}} the tenant's instances
+    take. A type nobody here declares is not in it (and counts as a program)."""
+    out = {}
+    for key, i in sorted(tenant_instances(load_registry(), tid).items()):
+        for x in i.get("content_types") or []:
+            r = out.setdefault(x["type"], {"app_id": i.get("app_id", ""), "title": x.get("title") or x["type"],
+                                           "runs_code": False, "receivers": []})
+            r["runs_code"] = r["runs_code"] or x.get("runs_code") is True
+            r["receivers"].append(instance_name(key, i))
+    return out
+
+
+def _own_content_row(tid, t, doc, types):
+    """What a person sees of one own content, and whether the tenant_admin
+    may use it (section 7.3)."""
+    typ, k = doc["type"], types.get(doc["type"]) or {}
+    wizard = typ == own_content.WIZARD_TYPE
+    runs = False if wizard else k.get("runs_code", True)
+    return {"id": doc["id"], "type": typ, "type_title": "Vorlage für Assistenten" if wizard else k.get("title") or typ,
+            "version": doc["version"], "title": doc["title"], "summary": doc.get("summary") or "",
+            "runs_code": runs, "receivers": k.get("receivers") or [], "wizard": wizard,
+            "allowed": not runs or f"content:{typ}" in (t.get("tenant_admin_may") or [])}
+
+
+def _own_recipe_doc(tid, cid, types=None):
+    doc = own_content.load(own_content_root(tid), cid)
+    if not doc:
+        return None, None
+    k = (own_content_types(tid) if types is None else types).get(doc["type"]) or {}
+    app = k.get("app_id") or app_content.NAMED_TYPES.get(doc["type"], "")
+    return own_content.recipe(doc, app, k.get("title", "")), doc
+
+
+def own_recipe_file(tid, rid):
+    """The generated recipe of an own content as a file, written again only
+    when it differs; None when there is no such content."""
+    if not str(rid).startswith(own_content.PREFIX):
+        return None
+    doc, _c = _own_recipe_doc(tid, rid[len(own_content.PREFIX):])
+    if doc is None:
+        return None
+    folder = os.path.join(own_content_root(tid), "recipes")
+    path, raw = os.path.join(folder, rid + ".json"), own_content.encode(doc)
+    try:
+        with open(path, "rb") as f:
+            if f.read() == raw:
+                return path
+    except OSError:
+        pass
+    os.makedirs(folder, mode=0o750, exist_ok=True)
+    with open(path + ".new", "wb") as f:
+        f.write(raw)
+    os.replace(path + ".new", path)
+    return path
+
+
+def own_recipe_meta(doc, tid):
+    """The row of the own content when `doc` is, in content, the recipe the
+    node generates for it now; else None."""
+    rid = str((doc or {}).get("id") or "")
+    if not tid or not rid.startswith(own_content.PREFIX) or \
+            os.path.isfile(os.path.join(RECIPE_DIR, rid + ".json")) or \
+            os.path.isfile(os.path.join(SHIPPED_RECIPE_DIR, rid + ".json")):
+        return None
+    types = own_content_types(tid)
+    have, content = _own_recipe_doc(tid, rid[len(own_content.PREFIX):], types)
+    if have is None or have != doc:
+        return None
+    return _own_content_row(tid, load_tenants().get(tid) or {}, content, types)
+
+
+def own_content_allow(tid, typ, on, who="root", role="root"):
+    """D6: the operator allows a content type that is a program, once per
+    tenant -> (ok, sentence)."""
+    if role not in ("root", "server_admin"):
+        return False, "Das erlaubt nur der Betreiber (RFC-0161 D6)."
+    if not app_content.TYPE_RE.match(str(typ or "")):
+        return False, f"'{typ}' is not a content type"
+    tenants = load_tenants()
+    t = tenants.get(tid)
+    if not t or tid == default_tenant_id():
+        return False, "no such tenant (the node's own tenant is the operator's)"
+    word, have = f"content:{typ}", set(t.get("tenant_admin_may") or [])
+    new = (have | {word}) if on else (have - {word})
+    if new == have:
+        return True, f"Unverändert: eigene Inhalte „{typ}“ sind in '{t.get('label')}' {'' if on else 'nicht '}erlaubt."
+    t["tenant_admin_may"] = sorted(new)
+    tenants[tid] = t
+    save_tenants(tenants)
+    audit_tenant("tenant.content.allow" if on else "tenant.content.disallow", tid, subject=word, who=who, role=role,
+                 detail=("the tenant_admin may set up own content of this type, which is a program" if on else
+                         "the tenant_admin may no longer set up own content of this type; what was set up stays"))
+    tenant_recipe_view_write()
+    return True, (f"'{t.get('label')}' darf jetzt eigene Inhalte „{typ}“ einrichten." if on else
+                  f"'{t.get('label')}' darf keine eigenen Inhalte „{typ}“ mehr einrichten. Eingerichtetes bleibt.")
+
+
+def _own_content_doors(tid):
+    """[(key, name, inst)] of the tenant's instances that may hand out pieces:
+    with a setup door, and a receiver of a content type."""
+    out = []
+    for key, i in sorted(tenant_instances(load_registry(), tid).items()):
+        if setup_door(i) and not is_rehearsal(i) and (
+                i.get("content_types") or i.get("app_id") in app_content.NAMED_TYPES.values()):
+            out.append((key, instance_name(key, i), i))
+    return out
+
+
+def own_content_pieces(tid, who):
+    """What could be saved as a template: every receiver names its pieces."""
+    rows, notes = [], []
+    for key, name, i in _own_content_doors(tid):
+        doc, why = setup_call(key, i, "GET", None, "kind=content-export", actor=who)
+        items = (doc or {}).get("items")
+        if why or not isinstance(items, list):
+            if i.get("content_types"):
+                notes.append(f"{name}: " + (why or "diese Fassung der App kann noch nichts herausgeben; bitte aktualisieren"))
+            continue
+        for x in items[:200]:
+            if isinstance(x, dict) and _own_type_ok(i, x.get("type")) and isinstance(x.get("id"), str) and len(x["id"]) <= 128:
+                rows.append({"instance": name, "type": x["type"], "piece": x["id"], "title": str(x.get("title") or x["id"])[:120],
+                             "note": str(x.get("note") or "")[:300], "can": x.get("can") is not False})
+    return rows, notes
+
+
+def _own_type_ok(inst, typ):
+    """An instance hands out only what is its own type."""
+    return typ in {x.get("type") for x in inst.get("content_types") or []} or \
+        app_content.NAMED_TYPES.get(str(typ)) == inst.get("app_id")
+
+
+def own_content_save(tid, name, typ, piece, cid, title, summary, who):
+    """"Als Vorlage speichern": the receiver hands the piece out, the node
+    checks and stores it -> (ok, sentence)."""
+    hit = next(((k, i) for k, n, i in _own_content_doors(tid) if n == name), None)
+    if not hit or not _own_type_ok(hit[1], typ):
+        return False, f"„{name}“ gibt solche Inhalte nicht heraus."
+    if not piece or len(piece) > 128:
+        return False, "Bitte auswählen, was gespeichert werden soll."
+    got, why = setup_call(hit[0], hit[1], "GET", None, "kind=content-export&" + urllib.parse.urlencode(
+        {"type": typ, "id": piece}), actor=who)
+    if why:
+        return False, why
+    if not got.get("piece"):
+        return False, str(got.get("note") or "Das Stück gibt es dort nicht mehr.")[:600]
+    doc, why = own_content.from_piece(got["piece"], typ, cid, title, summary)
+    if why:
+        return False, "Nicht gespeichert. " + why
+    notes = [str(x)[:300] for x in got.get("notes") or [] if isinstance(x, str)][:10]
+    return _own_content_put(tid, doc, who, f"gespeichert aus {name}", True, notes)
+
+
+def _own_content_put(tid, doc, who, origin, grow, notes=()):
+    kept, said = own_content.put(own_content_root(tid), doc, who, _iso_now(), origin, grow)
+    if kept is None:
+        return False, "Nicht gespeichert. " + said
+    audit_tenant("tenant.content.save", tid, subject=f"{kept['id']} {kept['version']}", who=who,
+                 detail=f"{kept['type']} · {origin}")
+    tenant_recipe_view_write()
+    return True, said + "".join("\n" + n for n in notes)
+
+
+def own_content_job(op, a, act_tenant, role, actor):
+    """The page Einrichten, "Eigene Inhalte" -> (ok, sentence, extra). A
+    tenant_admin works in the own tenant only; the operator in any."""
+    tid, _t = tenant_by_label(str(a.get("tenant") or "").strip().lower(), include_former=False)
+    if not tid:
+        return False, "Diesen Mandanten gibt es nicht.", {}
+    if op in ("content-allow", "content-disallow"):
+        ok, msg = own_content_allow(tid, str(a.get("type") or ""), op == "content-allow", who=actor, role=role)
+        return ok, msg, {}
+    if role == "tenant_admin" and (tid != act_tenant or tid == default_tenant_id()):
+        return False, "Eigene Inhalte verwaltest du nur im eigenen Mandanten.", {}
+    word = lambda k, n=400: str(a.get(k) or "")[:n]                                                   # noqa: E731
+    root = own_content_root(tid)
+    if op == "content-pieces":
+        rows, notes = own_content_pieces(tid, actor)
+        return True, "\n".join([f"{len(rows)} Stück gefunden; auswählen und speichern." if rows else
+                                "Hier gibt es noch nichts zu speichern."] + notes), {"pieces": rows}
+    if op == "content-save":
+        ok, msg = own_content_save(tid, word("instance"), word("type"), word("piece"), word("id"), word("title"),
+                                   word("summary"), actor)
+        return ok, msg, {}
+    if op == "content-upload":
+        doc, why = own_content.read_file(str(a.get("file") or ""))
+        if why:
+            return False, "Nicht gespeichert. " + why, {}
+        ok, msg = _own_content_put(tid, doc, actor, "hochgeladen", False)
+        return ok, msg, {}
+    if op == "content-read":
+        doc = own_content.load(root, word("id"))
+        return (True, "Die Datei liegt bereit.", {"content": doc}) if doc else (
+            False, "Diesen Inhalt gibt es nicht mehr.", {})
+    if op == "content-delete":
+        gone = own_content.delete(root, word("id"))
+        if not gone:
+            return False, "Diesen Inhalt gibt es nicht mehr.", {}
+        try:
+            os.remove(os.path.join(root, "recipes", own_content.recipe_id(gone["id"]) + ".json"))
+        except OSError:
+            pass
+        audit_tenant("tenant.content.delete", tid, subject=f"{gone['id']} {gone['version']}", who=actor,
+                     detail="the file only; what was set up from it stays")
+        return True, f"„{gone['title']}“ ist gelöscht. Was damit eingerichtet wurde, bleibt.", {}
+    return False, f"unknown content operation '{op}'", {}
+
+
+OWN_CONTENT_OPS = ("content-pieces", "content-save", "content-upload", "content-read", "content-delete",
+                   "content-allow", "content-disallow")
+
+
+def _own_content_view(tenants, dflt):
+    """-> (recipe rows, contents per tenant label, types that are programs)."""
+    recipes, contents, programs = [], {}, {}
+    for tid, t in sorted(tenants.items()):
+        label = t.get("label", "")
+        if not label or t.get("former"):
+            continue
+        types = own_content_types(tid)
+        if tid != dflt:
+            for typ, k in types.items():
+                if k["runs_code"]:
+                    programs.setdefault(typ, {"title": k["title"], "allowed": []})
+            for w in t.get("tenant_admin_may") or []:
+                if str(w).startswith("content:"):
+                    programs.setdefault(w[8:], {"title": w[8:], "allowed": []})["allowed"].append(label)
+        for x in own_content.listing(own_content_root(tid)):
+            doc = x.pop("doc")
+            if doc is None:
+                contents.setdefault(label, []).append(dict(x, problem="die Datei ist nicht mehr gültig"))
+                continue
+            row = dict(x, **_own_content_row(tid, t, doc, types))
+            if row["wizard"]:
+                row["body"] = doc["body"]          # the portal opens the template with it
+            rdoc, _c = _own_recipe_doc(tid, doc["id"], types)
+            row["recipe"] = rdoc["id"] if rdoc and row["receivers"] else ""
+            contents.setdefault(label, []).append(row)
+            if rdoc is None or tenant_recipe.recipe_problems(rdoc):
+                continue
+            recipes.append({
+                "id": rdoc["id"], "tenant": label, "own": True, "app": {}, "blocked": False, "problem": "",
+                "title": rdoc["title"], "version": rdoc["version"], "major": tenant_recipe.major_of(rdoc["version"]),
+                "description": rdoc.get("description", ""), "params": rdoc["params"], "offers": "", "card": None,
+                "needs": {n: {"app": sp["app"], "label": sp["label"], "install": False} for n, sp in rdoc["needs"].items()},
+                "free": row["allowed"], "contents": [dict(row, type=row["type_title"], missing=False)],
+                "assistant_map": {}, "tick_map": {}, "shipped": False,
+                "steps": [{"id": s["id"], "type": s["type"]} for s in rdoc["steps"]], "released_for": [], "releases": {}})
+    return recipes, contents, programs
+
+
+def _run_origin(doc, tid, values):
+    """Where a run's contents come from: the app's instance, or the tenant."""
+    if own_recipe_meta(doc, tid) is not None:
+        return {"id": own_content.ORIGIN_ID, "key": "Eigene Inhalte", "own": True}
+    return _recipe_origin(app_recipe_meta(doc, tid), tid, values)
+
+
 def _recipe_origin(meta, tid, values):
     """Where a run's contents come from: the instance the person chose as
     `source` -> {id, key}. Two halls in a tenant bring the same recipe; the
@@ -14416,6 +14691,16 @@ def _recipe_tenant_gate(role, actor_tid, tid, t, doc):
                                    "tenant only")
     if tid == default_tenant_id():
         raise tenant_build.Refusal("the node's own tenant is the operator's")
+    if str(doc.get("id") or "").startswith(own_content.PREFIX):
+        own = own_recipe_meta(doc, tid)
+        if own is not None:
+            # D6: the TYPE is what the operator allows, never the single file
+            # -- a release of this recipe would outlive a changed content
+            if not own["allowed"]:
+                raise tenant_build.Refusal(
+                    f"„{own['title']}“ enthält eigenen Programmcode ({own['type_title']}). Der Betreiber erlaubt "
+                    f"diese Art einmal je Mandant, für '{t.get('label')}' ist sie noch nicht erlaubt")
+            return
     meta = app_template_meta(doc, tid) or app_recipe_meta(doc, tid)
     if meta is not None and (meta.get("app_id") in set(t.get("app_templates_blocked") or [])
                              or app_templates_blocked(tid, meta.get("app_id"))):
@@ -14651,7 +14936,7 @@ def tenant_recipe_preview(rid, label, given, who, role, drivers=None,
     drivers = drivers or _BuildDrivers(values["label"], who, role)
     drivers.recipe = setup_recipe_ref(doc["id"], doc.get("version"))
     tid = tenant_by_label(values["label"], include_former=False)[0]
-    drivers.origin = _recipe_origin(app_recipe_meta(doc, tid), tid, values)
+    drivers.origin = _run_origin(doc, tid, values)
     rows = tenant_recipe.preview(profile, values, drivers, _recipe_ctx(values, doc["id"]))
     return dict(base, rows=rows, params={k: v for k, v in values.items()
                                          if k not in ("label", "tenant")
@@ -14674,7 +14959,7 @@ def tenant_recipe_run(rid, label, given, who, role, drivers=None,
     drivers.recipe = setup_recipe_ref(doc["id"], doc.get("version"))
     run_tid = tenant_by_label(values["label"], include_former=False)[0]
     from_app = app_recipe_meta(doc, run_tid)
-    drivers.origin = _recipe_origin(from_app, run_tid, values)
+    drivers.origin = _run_origin(doc, run_tid, values)
     blockers = tenant_recipe.preview_blockers(
         tenant_recipe.preview(profile, values, drivers, _recipe_ctx(values, doc["id"])))
     if blockers:
@@ -14688,7 +14973,10 @@ def tenant_recipe_run(rid, label, given, who, role, drivers=None,
     if meta is not None:
         state["app"] = {"id": meta.get("app_id", ""), "name": meta.get("app_name", ""),
                         "instance": meta.get("name", "")}
-    if drivers.origin:
+    if drivers.origin.get("own"):
+        state["app"] = {"id": "", "name": "Eigene Inhalte", "origin": drivers.origin, "contents": {
+            it["id"]: doc.get("version", "") for st in doc["steps"] for it in st["items"]}}
+    elif drivers.origin:
         state["app"].update(instance=values[app_templates.APP_NEED], origin=drivers.origin,
                             contents={c["id"]: c["version"] for c in _recipe_contents(
                                 doc, run_tid, {"instance_id": drivers.origin["id"]})})
@@ -14951,6 +15239,8 @@ def tenant_recipe_view_write():
                         if tenant_recipe.releases_of(t.get("tenant_admin_may"), rid)})
             recipes.append(row)
         recipes += _app_template_rows(tenants, dflt)
+        own_recipes, own_rows, own_types = _own_content_view(tenants, dflt)
+        recipes += own_recipes
         runs = sorted(tenant_build.list_states(RECIPE_RUN_DIR),
                       key=lambda st: st.get("created", ""), reverse=True)
         # RFC-0109 section 13: the requests, without what the portal does
@@ -14969,6 +15259,7 @@ def tenant_recipe_view_write():
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"schema": "0.2", "written": _iso_now(), "tenants": tlist,
                        "recipes": recipes, "runs": runs[:RECIPE_VIEW_KEEP],
+                       "own_contents": own_rows, "content_types": own_types,
                        "requests": requests_, "inbox": inbox_key,
                        "inbox_choices": sorted(
                            k for k, i in (load_registry().get("instances") or {}).items()
@@ -14995,6 +15286,9 @@ def tenant_recipe_release(tid, what, on, who="root", role="root"):
     if not m:
         return False, "a release is recipe:<id> or recipe:<id>@<major>"
     rid, major = m.group(1), m.group(2)
+    if on and rid.startswith(own_content.PREFIX) and own_recipe_file(tid, rid):
+        return False, ("own content is allowed by its type, once per tenant: "
+                       "oaap tenant allow <tenant> content:<type> (RFC-0161 D6)")
     tenants = load_tenants()
     t = tenants.get(tid)
     if not t:
@@ -15379,6 +15673,8 @@ def tenant_recipe_job(req, act_tenant, role, actor):
     if role not in RECIPE_ROLES:
         return False, "a recipe needs server_admin or tenant_admin", {}
     try:
+        if op in OWN_CONTENT_OPS:
+            return own_content_job(op, a, act_tenant, role, actor)
         if op == "preview":
             p = tenant_recipe_preview(rid, label, params, actor, role,
                                       actor_tid=act_tenant)
@@ -15990,8 +16286,9 @@ def cmd_tenant(args):
         if not what:
             die(f"which right? oaap tenant {args.action} {label} <right> -- known: "
                 + ", ".join(f"{k} ({v})" for k, v in sorted(TENANT_ADMIN_MAY.items()))
-                + "; and recipe:<id>[@<major>] (RFC-0109: release a setup recipe "
-                "for this tenant's tenant_admin)")
+                + "; recipe:<id>[@<major>] (RFC-0109: release a setup recipe "
+                "for this tenant's tenant_admin); and content:<type>, e.g. "
+                "content:nodered-flow (RFC-0161: own content that is a program)")
         ok, msg = tenant_set_admin_may(tid, what, args.action == "allow",
                                        who=os.environ.get("SUDO_USER") or getpass.getuser())
         if not ok:
