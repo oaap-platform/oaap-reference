@@ -99,6 +99,11 @@ ok("ein gültiges Rezept, eine Vorlage für einen Assistenten",
    tr.recipe_problems(TPL) == [] and TPL["offers"] == "assistant", tr.recipe_problems(TPL))
 ok("hält die Regeln einer App-Vorlage (§4.2-4.4)",
    at.template_problems(TPL, "vorgaenge") == [], at.template_problems(TPL, "vorgaenge"))
+for _f in sorted(os.listdir(os.path.join(APP, "assistants"))):
+    with open(os.path.join(APP, "assistants", _f), encoding="utf-8") as f:
+        _d = json.load(f)
+    _p = tr.recipe_problems(_d) + at.template_problems(_d, "vorgaenge")
+    ok(f"jede Vorlage der App ist gültig: {_f}", not _p and _d["id"] + ".json" == _f, _p)
 ok("…aber nicht als Vorlage einer anderen App",
    any("begin with 'projekt-'" in p for p in at.template_problems(TPL, "projekt")))
 ok("die Ampel der eigenen Quelle ist ein Wert ohne Vorgabe",
