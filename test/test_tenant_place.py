@@ -107,7 +107,7 @@ caddy = _io.open(os.path.join(m.CADDY_APPS_DIR, "external.caddy"),
 ok("es gibt eine Site fuer den Ort", f"https://clausen.{HOST} {{" in caddy)
 ok("und eine fuer den frueheren Namen", f"https://cls.{HOST} {{" in caddy)
 ok("sie zeigt auf dasselbe Portal wie die Wurzel",
-   caddy.count("reverse_proxy portal:8000")
+   caddy.count("reverse_proxy portal.oaap_default:8000")
    >= 4 * (1 + len(m.tenant_place_hosts(HOST))),
    "derselbe Rumpf, kein zweiter Weg -- sonst traegt eine der beiden "
    "Stellen irgendwann eine Regel nicht")

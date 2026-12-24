@@ -150,9 +150,9 @@ ok("... nimmt Schluessel und Act-Zusicherung weg, setzt X-OAAP-AI-Client selbst"
    and "request_header X-OAAP-AI-Client kit1-chat" in d, d)
 ok("... schreibt auf /v1/ um und geht zum Container des KI-Gateways",
    "uri replace /platform/ai/via/kit1-modelle/ /v1/ 1" in d
-   and "reverse_proxy oaap-app-kit1-modelle:8000 {" in d, d)
+   and "reverse_proxy oaap-app-kit1-modelle.oaap-inst-kit1-modelle:8000 {" in d, d)
 ok("... forward_auth vor dem Wegnehmen",
-   d and d.index("forward_auth identity:8000 {") < d.index("request_header -Authorization"), d)
+   d and d.index("forward_auth identity.oaap_default:8000 {") < d.index("request_header -Authorization"), d)
 body = site("kit1-chat")
 ok("KOEDER 8: keine Tuer zum KI-Gateway eines anderen Mandanten",
    "/platform/ai/via/fremd-modelle/" not in body)

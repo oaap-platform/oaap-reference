@@ -122,7 +122,7 @@ for opener, kind in (("handle /platform/mcp/to/twin {", "act"),
        and "instance=twin" in fa and f"{kind}=oaap.mcp.sources:gw" in fa
        and "groups=" not in fa, fa)
     ok("… geht zu twin:8000 auf /mcp",
-       "rewrite * /mcp" in d and "reverse_proxy twin:8000 {" in d, d)
+       "rewrite * /mcp" in d and "reverse_proxy twin.oaap_default:8000 {" in d, d)
     sets = [x for x in d if x.startswith("request_header X-OAAP-Twin-Tenant")]
     ok("… SETZT X-OAAP-Twin-Tenant auf den Mandanten des Gateways, nach forward_auth",
        sets == [f"request_header X-OAAP-Twin-Tenant {tid}"]
@@ -146,7 +146,7 @@ ok("eine Instanz twin mit Tür behält den Namen: eine Quelle, die App",
    len(tws) == 1 and tws[0]["app"] == "twin-app", tws)
 d = block(site("gw"), "handle /platform/mcp/to/twin {") or []
 ok("… und ihre Tür geht zur App, ohne Zwillings-Kopfzeile",
-   any("oaap-app-twin:8000" in x for x in d) and not any("Twin-Tenant" in x for x in d), d)
+   any("oaap-app-twin.oaap-inst-twin:8000" in x for x in d) and not any("Twin-Tenant" in x for x in d), d)
 reg = a.load_registry()
 del reg["instances"]["twin"]
 reg["instances"]["gw"]["maintenance"] = {"since": "2026-11-21T00:00:00Z", "by": "root"}

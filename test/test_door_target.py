@@ -76,14 +76,14 @@ os.makedirs(m.CADDY_APPS_DIR, exist_ok=True)
 m.write_internal_health_caddy()
 with open(os.path.join(m.CADDY_APPS_DIR, "_internal-health.caddy"), encoding="utf-8") as f:
     caddy = f.read()
-ok("/s/w -> oaap-app-w-oaap:8000",
-   "handle /s/w {\n\t\t\trewrite * /oaap/setup?{query}\n\t\t\treverse_proxy oaap-app-w-oaap:8000" in caddy, caddy)
-ok("/a/w -> oaap-app-w-oaap:8000",
-   "handle /a/w {\n\t\t\trewrite * /oaap/assets\n\t\t\treverse_proxy oaap-app-w-oaap:8000" in caddy, caddy)
+ok("/s/w -> oaap-app-w-oaap.oaap-inst-w:8000",
+   "handle /s/w {\n\t\t\trewrite * /oaap/setup?{query}\n\t\t\treverse_proxy oaap-app-w-oaap.oaap-inst-w:8000" in caddy, caddy)
+ok("/a/w -> oaap-app-w-oaap.oaap-inst-w:8000",
+   "handle /a/w {\n\t\t\trewrite * /oaap/assets\n\t\t\treverse_proxy oaap-app-w-oaap.oaap-inst-w:8000" in caddy, caddy)
 ok("/h/w bleibt am primären Dienst",
-   "handle /h/w {\n\t\t\trewrite * /status\n\t\t\treverse_proxy oaap-app-w-wiki:80" in caddy, caddy)
+   "handle /h/w {\n\t\t\trewrite * /status\n\t\t\treverse_proxy oaap-app-w-wiki.oaap-inst-w:80" in caddy, caddy)
 ok("eine App mit einem Dienst wie bisher",
-   "handle /s/help {\n\t\t\trewrite * /oaap/setup?{query}\n\t\t\treverse_proxy oaap-app-help:8000" in caddy, caddy)
+   "handle /s/help {\n\t\t\trewrite * /oaap/setup?{query}\n\t\t\treverse_proxy oaap-app-help.oaap-inst-help:8000" in caddy, caddy)
 
 print("")
 print("OK" if not fails else f"{fails} FAIL")

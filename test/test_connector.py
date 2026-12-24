@@ -125,7 +125,7 @@ site = read(os.path.join(m.CADDY_APPS_DIR, m.DEST_SITE))
 gw_key = read(m.CONNECT_GATEWAY_KEY_FILE).strip()
 ok("the gateway key exists after the first via binding", len(gw_key) > 30)
 ok("the listener proxies a via call to the connector service",
-   "reverse_proxy connect:8000 {" in site, site)
+   "reverse_proxy connect.oaap_default:8000 {" in site, site)
 ok("... rewritten to /via/<tunnel>/<offer>{uri}", "rewrite * /via/x01/erp{uri}" in site, site)
 ok("... AFTER the need's prefix is stripped (the route order of stage 1)",
    site.find("uri strip_prefix /destinations/erp") < site.find("rewrite * /via/x01/erp"))
@@ -194,7 +194,8 @@ if sys.platform != "win32":
 m.tunnel_connector_add("lan", "http://oaap-test.lan", K, plain=True)
 ok("--plain is recorded and visible", m.load_connect()["connectors"]["lan"]["plain"] is True)
 
-for bad, why in (("http://portal:8000/", "platform"), ("http://localhost:9/", "platform"),
+for bad, why in (("http://portal:8000/", "platform"), ("http://portal.oaap_default:8000/", "platform"),
+                 ("http://localhost:9/", "platform"),
                  ("http://oaap-gateway-1:8098/", "public ports"),
                  ("http://u:p@erp.lan/", "user")):
     ok(f"offer {bad} refused", why in refused(m.tunnel_offer_add, "up", "erp", bad), bad)

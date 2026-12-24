@@ -154,7 +154,7 @@ m.destination_bind(reg, "gw", "gaming", need="llm")
 text = site()
 b = block(text)
 ok("der Aufruf geht an den Tunnel-Container dieses Mandanten",
-   "reverse_proxy http://oaap-app-vpn:8080" in b
+   "reverse_proxy http://oaap-app-vpn.oaap-inst-vpn:8080" in b
    and "oaap-app-meier-vpn" not in b, b)
 ok("... unter /t/<name>/, nach dem Abschneiden des eigenen Praefix",
    "uri strip_prefix /destinations/llm" in b and "rewrite * /t/gaming{uri}" in b
@@ -201,7 +201,7 @@ reg = m.load_registry()
 reg["instances"]["vpn"].pop("rehearsal")
 m.save_registry(reg)
 ok("wieder wach: die Weiterleitung ist zurueck",
-   "reverse_proxy http://oaap-app-vpn:8080" in block(site()))
+   "reverse_proxy http://oaap-app-vpn.oaap-inst-vpn:8080" in block(site()))
 
 # ------------------------------------------------------------------ entfernen
 print("")

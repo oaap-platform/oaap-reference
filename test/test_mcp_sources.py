@@ -193,9 +193,9 @@ ok("… kopiert die sechs Kopfzeilen der Person", d and m._COPY_IDENTITY.strip()
 ok("… nimmt Schluessel und Act-Token weg, bevor die App sie sieht",
    d and "request_header -Authorization" in d and "request_header -X-OAAP-Act-Token" in d, d)
 ok("… schreibt auf den erklaerten MCP-Pfad um und geht zum Container von kp",
-   d and "rewrite * /mcp" in d and "reverse_proxy oaap-app-kp:8000 {" in d, d)
+   d and "rewrite * /mcp" in d and "reverse_proxy oaap-app-kp.oaap-inst-kp:8000 {" in d, d)
 ok("… in Caddys Reihenfolge: forward_auth vor dem Wegnehmen (sonst saehe identity nichts)",
-   d and d.index("forward_auth identity:8000 {") < d.index("request_header -Authorization"), d)
+   d and d.index("forward_auth identity.oaap_default:8000 {") < d.index("request_header -Authorization"), d)
 body = site("gw")
 ok("die Tuer steht vor /platform/* und vor der App-Route",
    body.index("handle /platform/mcp/to/kp {") < body.index("handle /platform/* {")

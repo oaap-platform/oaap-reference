@@ -124,7 +124,7 @@ for opener, kind in (("handle /platform/mcp/to/lage {", "act"),
        and "instance=lage" in fa and f"{kind}=oaap.mcp.sources:gw" in fa
        and "groups=" not in fa, fa)
     ok("… geht zum Portal auf /situation/mcp",
-       "rewrite * /situation/mcp" in d and "reverse_proxy portal:8000 {" in d, d)
+       "rewrite * /situation/mcp" in d and "reverse_proxy portal.oaap_default:8000 {" in d, d)
     sets = [x for x in d if x.startswith("request_header X-OAAP-Lage-Tenant")]
     ok("… SETZT X-OAAP-Lage-Tenant auf den Mandanten des Gateways, nach forward_auth",
        sets == [f"request_header X-OAAP-Lage-Tenant {tid}"]
@@ -152,7 +152,7 @@ ok("eine Instanz lage mit Tür behält den Namen: eine Quelle, die App",
    len(lgs) == 1 and lgs[0]["app"] == "lage-app", lgs)
 d = block(site("gw"), "handle /platform/mcp/to/lage {") or []
 ok("… und ihre Tür geht zur App, ohne Lage-Kopfzeile",
-   any("oaap-app-lage:8000" in x for x in d) and not any("Lage-Tenant" in x for x in d), d)
+   any("oaap-app-lage.oaap-inst-lage:8000" in x for x in d) and not any("Lage-Tenant" in x for x in d), d)
 reg = a.load_registry()
 del reg["instances"]["lage"]
 reg["instances"]["gw"]["rehearsal"] = {"of": "gw-prod", "since": "2026-11-21T00:00:00Z"}

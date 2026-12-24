@@ -37,14 +37,14 @@ import appctl as ac  # noqa: E402
 
 ok("G1 Präfixe des Portals", ac.PORTAL_API_PREFIXES == ("/api/v1/tenant", "/api/v1/operator"),
    ac.PORTAL_API_PREFIXES)
-body = "\n".join(ac._portal_site_body())
+body = ac.upstream_once("\n".join(ac._portal_site_body()))
 last = body[body.rindex("\thandle {"):]
 ok("G2 Portal-Site: die Standard-Route nennt apis",
-   f"uri {ac.PORTAL_VERIFY_URI}" in last and "reverse_proxy portal:8000" in last, last)
+   f"uri {ac.PORTAL_VERIFY_URI}" in last and "reverse_proxy portal.oaap_default:8000" in last, last)
 caddy = open(os.path.join(PLATFORM, "Caddyfile"), encoding="utf-8").read()
 tail = caddy[caddy.rindex("\n\thandle {"):]
 ok("G3 Grund-Caddyfile: dieselbe Prüfadresse wie appctl",
-   f"uri {ac.PORTAL_VERIFY_URI}\n" in tail and "reverse_proxy portal:8000" in tail, tail[:300])
+   f"uri {ac.PORTAL_VERIFY_URI}\n" in tail and "reverse_proxy portal.oaap_default:8000" in tail, tail[:300])
 ok("G4 jedes Präfix ist für identity gültig",
    all(not __import__("app_apis").path_error(p) for p in ac.PORTAL_API_PREFIXES))
 

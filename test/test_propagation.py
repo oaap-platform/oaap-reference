@@ -311,7 +311,7 @@ site = m._read_file(os.path.join(m.CADDY_APPS_DIR, m.DEST_SITE)) or ""
 start = site.find("path /destinations/a4h")
 blk = site[start:site.find("path /destinations/erp")] if "path /destinations/erp" in site[start:] else site[start:]
 ok("mit Freigabe: weiter an connect /propagate/a4h",
-   "rewrite * /propagate/a4h{uri}" in blk and f"reverse_proxy {m.CONNECT_SERVICE}" in blk, blk)
+   "rewrite * /propagate/a4h{uri}" in blk and "reverse_proxy connect.oaap_default:8000" in blk, blk)
 ok("... den Aufrufer nennt das Gateway, nicht die App",
    f'header_up X-OAAP-Connect-Caller "{key}"' in blk
    and f'header_up X-OAAP-Connect-Destination "{DEFAULT}/a4h"' in blk)

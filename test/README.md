@@ -37,6 +37,7 @@ python3 test/test_data_model.py
 python3 test/test_data_twin.py
 python3 test/test_broker_profile.py  # Identity-Teil braucht flask
 python3 test/test_mqtt_apps.py       # MQTT für Apps (RFC-0162)
+python3 test/test_full_names.py      # Gateway nennt jeden Dienst mit vollem Namen (CS 1325)
 python3 test/test_event_relay.py     # Identity-Teil braucht flask
 
 python3 test/test_cli_routes.py      # der Befehlsaufsatz bin/oaap

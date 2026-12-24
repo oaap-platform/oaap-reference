@@ -104,7 +104,7 @@ m.write_internal_health_caddy()
 with open(os.path.join(m.CADDY_APPS_DIR, "_internal-health.caddy"), encoding="utf-8") as f:
     caddy = f.read()
 ok("/l/ais-ovc -> /oaap/links, auf den Dienst der App",
-   "handle /l/ais-ovc {\n\t\t\trewrite * /oaap/links\n\t\t\treverse_proxy oaap-ais-ovc:8080" in caddy,
+   "handle /l/ais-ovc {\n\t\t\trewrite * /oaap/links\n\t\t\treverse_proxy oaap-ais-ovc.oaap-inst-ais-ovc:8080" in caddy,
    caddy)
 ok("/h/ais-ovc bleibt, wie es war", "handle /h/ais-ovc {\n\t\t\trewrite * /healthz" in caddy)
 ok("ohne Tür kein /l/ -- auch nicht für eine Instanz mit Partnerliste",

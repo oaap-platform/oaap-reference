@@ -31,7 +31,9 @@ def manifest_errors(m):
 
 
 def service_name_error(name):
-    if name in RESERVED_SERVICES:
+    # `oaap-…` (0.1.556): the containers' own names -- `oaap-app-<other>` took
+    # that app's calls at the gateway, running or not.
+    if name in RESERVED_SERVICES or name.startswith("oaap-"):
         return (f"service name '{name}' is one of the platform's own services -- it would answer "
                 "for it inside the instance's network; choose another")
     return ""

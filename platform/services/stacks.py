@@ -158,6 +158,24 @@ def discover(containers, own_containers=()):
     return stacks, sorted(singles)
 
 
+def forged_names(containers, net, others):
+    """The names in `net` that spell out a full name of ANOTHER network
+    (`identity.oaap_default`, `oaap-app-x.oaap-inst-x`). Docker looks up an
+    alias before it reads the part after the dot as a network, so such an
+    alias wins over the real container, always (measured 2026-12-24)."""
+    bad = set()
+    for c in containers or []:
+        link = (((c.get("NetworkSettings") or {}).get("Networks") or {}).get(net))
+        if link is None:
+            continue
+        for n in [_name(c), *(link.get("Aliases") or []), *(link.get("DNSNames") or [])]:
+            parts = str(n).split(".")
+            tails = [".".join(parts[i:]) for i in range(1, len(parts))]
+            if any(t in others or t.startswith("oaap-inst-") for t in tails):
+                bad.add(str(n))
+    return sorted(bad)
+
+
 def stack_network(found_stack, service):
     """The network the gateway joins to reach `service` -- the project's
     own network (`<project>_...`), never Docker's shared `bridge`."""

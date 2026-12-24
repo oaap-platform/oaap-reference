@@ -260,7 +260,7 @@ if appctl is not None:
         ok(f"{label}: der Preflight (OPTIONS) geht an identity, ohne Kopfzeilen des Clients",
            "@m_api_preflight method OPTIONS" in b and pre
            and f"rewrite * {appctl.DEVICE_PREFLIGHT}" in pre.group(1)
-           and "reverse_proxy identity:8000" in pre.group(1)
+           and re.search(r"reverse_proxy identity(\.oaap_default)?:8000", pre.group(1))
            and all(f"request_header -{h}" in pre.group(1) for h in appctl.IDENTITY_HEADERS),
            pre.group(1) if pre else b)
         ok(f"{label}: der Aufruf kopiert die Herkunft aus /verify, und nur hier",

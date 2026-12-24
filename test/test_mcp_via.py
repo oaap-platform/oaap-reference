@@ -173,9 +173,9 @@ ok("… nimmt Schluessel und Act-Zusicherung weg",
 ok("… setzt den Namen des Chats selbst (nie aus der Anfrage)",
    "request_header X-OAAP-MCP-Client chat" in d, d)
 ok("… schreibt auf /mcp/ um und geht zum Container von gw",
-   "uri replace /platform/mcp/via/gw/ /mcp/ 1" in d and "reverse_proxy oaap-app-gw:8000 {" in d, d)
+   "uri replace /platform/mcp/via/gw/ /mcp/ 1" in d and "reverse_proxy oaap-app-gw.oaap-inst-gw:8000 {" in d, d)
 ok("… forward_auth vor dem Wegnehmen (sonst saehe identity nichts)",
-   d and d.index("forward_auth identity:8000 {") < d.index("request_header -Authorization"), d)
+   d and d.index("forward_auth identity.oaap_default:8000 {") < d.index("request_header -Authorization"), d)
 body = site("chat")
 ok("die Bloecke stehen vor /platform/* und vor der App-Route",
    body.index("handle /platform/mcp/via/gw/* {") < body.index("handle /platform/* {")

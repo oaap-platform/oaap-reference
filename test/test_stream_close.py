@@ -106,7 +106,7 @@ ok("Edge ueberschreibt X-Forwarded-For weiterhin",
 print("\n=== Broker im festen Caddyfile ===")
 cf = open(os.path.join(HERE, "..", "platform", "Caddyfile"),
           encoding="utf-8").read()
-bb = [b for t, b in proxy_blocks(cf) if t == "broker:9001"]
+bb = [b for t, b in proxy_blocks(cf) if t == "broker.oaap_default:9001"]
 ok("Broker-WebSocket traegt dieselbe Verzoegerung",
    bb and DELAY in bb[0], bb)
 
@@ -215,6 +215,60 @@ ok("und er meldet sich, statt lautlos zu greifen",
 ok("und sagt auch, was er gekostet hat",
    "cut" in tail.split(RESTART)[0].lower(),
    "der Betreiber muss wissen, dass Verbindungen abgerissen sind")
+
+# 0.1.556: Hat compose das Gateway NEU angelegt, gibt es nichts neu zu
+# laden (der Admin-Port ist noch zu, der Notnagel startete es ein zweites
+# Mal), aber alle Instanznetze fehlen. Der Block laeuft hier wirklich,
+# mit einem docker und einem python3, die nur mitschreiben.
+import subprocess
+import tempfile
+
+block = up_src[up_src.index('gw_after="$('):up_src.index('echo "$new_rev" >')]
+
+
+def update_block(vorher, nachher, caddy_neu, reload_rc=0):
+    with tempfile.TemporaryDirectory() as d:
+        log = os.path.join(d, "log")
+        for name, body in (
+                ("docker", f'case "$1" in inspect) echo {nachher};; '
+                           f'*) echo "$*" >> {log}; [ "$1" = exec ] && exit {reload_rc};; esac; exit 0'),
+                ("python3", f'echo "$*" >> {log}')):
+            f = os.path.join(d, name)
+            with open(f, "w", encoding="utf-8") as h:
+                h.write("#!/bin/bash\n" + body + "\n")
+            os.chmod(f, 0o755)
+        head = (f'set -euo pipefail\nsay() {{ echo "$*"; }}\nAPP_DIR=/x\n'
+                f'OAAP_DATA_DIR=/d\ngw_before={vorher}\ncaddy_before=a\n'
+                f'caddy_after={"b" if caddy_neu else "a"}\n')
+        r = subprocess.run(["bash", "-c", head + block], text=True,
+                           env={**os.environ, "PATH": d + ":" + os.environ["PATH"]},
+                           capture_output=True)
+        done = open(log, encoding="utf-8").read() if os.path.exists(log) else ""
+        return r.returncode, done
+
+
+rc, done = update_block("g1", "g2", True)
+ok("neues Gateway: sofort in die Instanznetze, kein Neuladen, kein Neustart",
+   rc == 0 and "migrate-networks" in done
+   and "reload" not in done and "restart" not in done, done)
+rc, done = update_block("g1", "g2", False)
+ok("auch wenn sich das Caddyfile gar nicht geaendert hat",
+   rc == 0 and "migrate-networks" in done, done)
+rc, done = update_block("g1", "g1", True)
+ok("dasselbe Gateway, neues Caddyfile: neu laden wie bisher",
+   rc == 0 and "caddy reload" in done and "restart" not in done
+   and "migrate-networks" not in done, done)
+rc, done = update_block("g1", "g1", True, reload_rc=1)
+ok("und der Notnagel greift dort weiter", rc == 0 and "restart" in done, done)
+rc, done = update_block("g1", "g1", False)
+ok("nichts geaendert: nichts angefasst", rc == 0 and done == "", done)
+
+comp = open(os.path.join(SH, "docker-compose.yml"), encoding="utf-8").read()
+gw = comp.split("\n  gateway:\n", 1)[1].split("\n  identity:\n", 1)[0]
+ok("das Gateway raeumt frueher auf, als Anteil und uebersteuerbar",
+   'GOGC: "${OAAP_GATEWAY_GOGC:-30}"' in gw)
+ok("und NICHT mit fester Grenze (300 MiB: zwei Kerne Dauerlast, 2026-12-24)",
+   not any(ln.strip().startswith("GOMEMLIMIT") for ln in gw.splitlines()))
 
 print()
 print("ALLE PRUEFUNGEN BESTANDEN" if not fails else f"{fails} FEHLSCHLAG(E)")

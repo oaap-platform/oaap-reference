@@ -50,7 +50,7 @@ os.makedirs(m.CADDY_APPS_DIR, exist_ok=True)
 m.write_internal_health_caddy()
 caddy = open(os.path.join(m.CADDY_APPS_DIR, "_internal-health.caddy"), encoding="utf-8").read()
 ok("/r/sgl-web -> / auf den Dienst der App",
-   "handle /r/sgl-web {\n\t\t\trewrite * /\n\t\t\treverse_proxy oaap-sgl-web:3000" in caddy, caddy)
+   "handle /r/sgl-web {\n\t\t\trewrite * /\n\t\t\treverse_proxy oaap-sgl-web.oaap-inst-sgl-web:3000" in caddy, caddy)
 ok("/h/sgl-web bleibt auf /healthz",
    "handle /h/sgl-web {\n\t\t\trewrite * /healthz" in caddy, caddy)
 ok("kein /r/ wo /h/ schon die Startseite ist", "/r/plain" not in caddy and "/r/none" not in caddy)

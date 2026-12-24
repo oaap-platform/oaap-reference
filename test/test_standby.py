@@ -100,7 +100,7 @@ def site(name="crm"):
 print("")
 print("Eine laufende Instanz bleibt, wie sie war")
 run_site = site()
-ok("sie geht zur App", "reverse_proxy oaap-app-crm:8000" in run_site, run_site)
+ok("sie geht zur App", "reverse_proxy oaap-app-crm.oaap-inst-crm:8000" in run_site, run_site)
 ok("und keine Weckseite", "/wake/" not in run_site)
 
 print("")
@@ -109,9 +109,9 @@ reg = m.load_registry()
 reg["instances"]["crm"]["state"] = "standby"
 m.save_registry(reg)
 sl = site()
-ok("kein Weg fuehrt mehr zur App", "oaap-app-crm:8000" not in sl, sl)
+ok("kein Weg fuehrt mehr zur App", "oaap-app-crm.oaap-inst-crm:8000" not in sl, sl)
 ok("jede Route geht zur Weckseite der Plattform",
-   sl.count("rewrite * /wake/crm") == 2 and sl.count("reverse_proxy portal:8000") >= 2, sl)
+   sl.count("rewrite * /wake/crm") == 2 and sl.count("reverse_proxy portal.oaap_default:8000") >= 2, sl)
 ok("hinter der Anmeldung der Route weckt sie (auto)",
    "X-OAAP-Wake auto" in sl)
 ok("die oeffentliche Route weckt NIE (D4)",
@@ -202,7 +202,7 @@ ok("der Zustand ist weg", "state" not in cur and "standby" not in cur, cur)
 ok("docker start lief", any(c.startswith("docker start") for c in CALLS), CALLS)
 ok("die Statusdatei nennt keinen schlafenden Container mehr",
    json.load(open(m.MODES_FILE, encoding="utf-8"))["standby_containers"] == [])
-ok("die Seite geht wieder zur App", "reverse_proxy oaap-app-crm:8000" in site())
+ok("die Seite geht wieder zur App", "reverse_proxy oaap-app-crm.oaap-inst-crm:8000" in site())
 ok("wecken ohne Standby ist eine Meldung",
    "not in standby" in m.wake_instance("crm", cur))
 

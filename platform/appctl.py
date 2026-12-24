@@ -441,12 +441,66 @@ def connect_gateway(net):
     oaap-demo lost its own node after an unrelated instance was
     removed). Older Docker has no --gw-priority; there the historic
     behaviour remains."""
+    why = forged_in(net)
+    if why:
+        return why
     cmd = ["docker", "network", "connect"]
     if _gw_priority_supported():
         cmd.append("--gw-priority=-1")
     r = subprocess.run(cmd + [net, GATEWAY_CONTAINER],
                        capture_output=True, text=True)
     return "" if r.returncode == 0 else (r.stderr or "").strip()
+
+
+# 0.1.556 (oaap.core.gateway 0.2.40): the gateway is in every instance network,
+# and a short name is asked of ALL of them. A foreign container with the alias
+# `oaap-app-<other>` answered for that app every time, one called `identity`
+# whenever the real one was away (measured 2026-12-24). `<name>.<network>` is
+# asked of that one network only. The one thing that still beats it is an
+# alias that spells the full name out, dot included: a manifest cannot write
+# one, a guest stack can -- forged_in() keeps the gateway out of its network.
+PLATFORM_UPSTREAMS = ("identity", "portal", "connect", "twin", "broker")
+_TARGET_RE = re.compile(r"(?<=\s)((?:http://)?)([A-Za-z0-9][A-Za-z0-9_-]*)(:\d+)(?=\s|$)")
+
+
+def container_nets(reg=None):
+    """{container: network} of everything the gateway proxies to besides the
+    platform's own services: instances and the exposures of guest stacks."""
+    reg = load_registry() if reg is None else reg
+    out = {}
+    for name, inst in (reg.get("instances") or {}).items():
+        for c in [inst.get("container")] + [s.get("container") for s in inst.get("services") or []
+                                            if isinstance(s, dict)]:
+            if c:
+                out[c] = app_network(name)
+    for rec in load_stacks().values():
+        for e in rec.get("exposures") or []:
+            if e.get("container") and e.get("network"):
+                out.setdefault(e["container"], e["network"])
+    return out
+
+
+def full_name(host, nets):
+    """`host` as `<host>.<network>`, or unchanged when its network is unknown."""
+    net = PLATFORM_NETWORK if host in PLATFORM_UPSTREAMS else nets.get(host)
+    return f"{host}.{net}" if net else host
+
+
+def full_targets(line, nets):
+    """One `reverse_proxy` or `forward_auth` line with full names."""
+    return _TARGET_RE.sub(lambda m: m[1] + full_name(m[2], nets) + m[3], line)
+
+
+def forged_in(net, containers=None):
+    """Why the gateway must not be in this foreign network, or ''. Only guest
+    stacks: OAAP names the containers in its own networks itself."""
+    if net == PLATFORM_NETWORK or net.startswith("oaap-inst-"):
+        return ""
+    others = {e.get("network") for rec in load_stacks().values()
+              for e in rec.get("exposures") or []} - {net, None, ""}
+    bad = stacks.forged_names(docker_inspect_all() if containers is None else containers, net, others | {PLATFORM_NETWORK})
+    return ("a container there answers to " + ", ".join(bad)
+            + ", a full name of another network" if bad else "")
 
 
 def gateway_links(container=GATEWAY_CONTAINER):
@@ -1906,6 +1960,10 @@ def dest_target_refusal(host):
                     "reach them from inside")
         if h.endswith(".internal") or h.endswith(".oaap"):
             return f"'{host}' is a platform-internal name"
+        # `<container>.<network>` reaches the neighbour just as well (0.1.556)
+        if re.search(r"\.oaap-inst-[^.]*$", h) or any(
+                h.endswith("." + net.lower()) for net in {PLATFORM_NETWORK, *container_nets().values()}):
+            return f"'{host}' is a container's full name on this node"
         return ""
     if addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast:
         return f"'{host}' is not an address a destination may point at"
@@ -6699,7 +6757,7 @@ def offer_target_refusal(to):
         return "an offer is an http:// or https:// URL"
     if u.username or u.password or u.query or u.fragment or "@" in u.netloc:
         return "an offer carries no user, query or fragment"
-    h = u.hostname.lower()
+    h = u.hostname.lower().removesuffix("." + PLATFORM_NETWORK)
     if h in CONNECT_PLATFORM_HOSTS or h.startswith("127.") or h in ("::1", "0.0.0.0"):
         return f"'{h}' is a platform service or this machine"
     if re.fullmatch(r"oaap-[a-z0-9-]+-\d+", h) and h not in CONNECT_FRONT_DOOR:
@@ -9520,14 +9578,15 @@ def cmd_migrate_hardening(_args):
 
 def cmd_migrate_upstreams(_args):
     """0.1.539: one connection per request from the gateway to an app;
-    0.1.540: no login cookie towards an app -- in site files written before it. Idempotent, silent when all have it."""
+    0.1.540: no login cookie towards an app; 0.1.556: every target by its full name -- in site files written
+    before it. Idempotent, silent when all have it."""
     changed = sweep_upstreams()
     if not changed:
         return
     reload_gateway()
     print("")
     print(f"Gateway: {len(changed)} site file(s) rewritten -- every request to an "
-          "app gets a connection of its own and no login cookie.")
+          "app gets a connection of its own and no login cookie, and goes to the container's full name.")
 
 
 def cmd_migrate_care_url(_args):
@@ -27951,18 +28010,23 @@ UPSTREAM_ONCE = "keepalive off"
 # Kept where the platform itself reads it: identity, portal, and connect,
 # which checks an exposure's visitor and removes the cookie on its own. An
 # EDGE forwards to another node, whose own login travels in the same name.
-SESSION_READERS = ("identity:8000", "portal:8000", "connect:8000")
+SESSION_READERS = tuple(f"{s}{net}:8000" for s in ("identity", "portal", "connect")
+                        for net in ("", "." + PLATFORM_NETWORK))
 EDGE_SITE_MARK = "# generated by appctl \u2014 edge routing"
 SESSION_STRIP = ("header_up Cookie `(^|;)\\s*oaap_session=[^;]*` \"\"",
                  "header_up Cookie `^\\s*;\\s*` \"\"")
 
 
-def upstream_once(text):
-    """The site text with `keepalive off` in every reverse_proxy block, and
-    without the login cookie towards every app. Idempotent."""
+def upstream_once(text, nets=None):
+    """The site text with `keepalive off` in every reverse_proxy block,
+    without the login cookie towards every app, and with every target of this
+    node by its full name (0.1.556). Idempotent."""
+    nets = container_nets() if nets is None else nets
     edge = text.startswith(EDGE_SITE_MARK)
     lines, out, i = text.split("\n"), [], 0
     while i < len(lines):
+        if not edge and lines[i].lstrip().startswith(("reverse_proxy ", "forward_auth ")):
+            lines[i] = full_targets(lines[i], nets)
         m = _UPSTREAM_RE.match(lines[i])
         if not m or "https://" in m.group(2):
             out.append(lines[i])
@@ -28006,13 +28070,14 @@ def sweep_upstreams():
         names = sorted(os.listdir(CADDY_APPS_DIR))
     except OSError:
         return changed
+    nets = container_nets()
     for fn in names:
         path = os.path.join(CADDY_APPS_DIR, fn)
         if not fn.endswith(".caddy") or not os.path.isfile(path):
             continue
         with open(path, encoding="utf-8") as f:
             have = f.read()
-        want = upstream_once(have)
+        want = upstream_once(have, nets)
         if want == have:
             continue
         tmp = path + ".tmp"
@@ -30376,6 +30441,10 @@ def stack_expose(project, name, service, port, access="tenant", roles=(),
         found.get(project), service, port, access, roles, confirm_public)
     fs = found[project]
     net = stacks.stack_network(fs, service)
+    why = forged_in(net)
+    if why:
+        raise stacks.StackRefused("Nicht freigegeben: Ein Container in diesem Netz trägt den vollen Namen eines "
+                                  f"Dienstes aus einem anderen Netz ({why})")
     connect_gateway(net)
     exp = {"name": name, "service": service, "container": fs["services"][service]["container"],
            "port": port, "network": net, "access": access, "roles": roles,
@@ -30451,6 +30520,7 @@ def stacks_heal():
     if not any(rec.get("exposures") for rec in st.values()):
         return []
     found, _ = found_stacks()
+    allc = docker_inspect_all()
     joined, changed = [], False
     for key, rec in st.items():
         fs = found.get(key)
@@ -30460,8 +30530,14 @@ def stacks_heal():
             net = stacks.stack_network(fs, e["service"])
             cont = fs["services"][e["service"]]["container"]
             if net and GATEWAY_CONTAINER not in network_members(net):
-                connect_gateway(net)
-                joined.append((key, e["name"], net))
+                if not connect_gateway(net):
+                    joined.append((key, e["name"], net))
+            elif net and forged_in(net, allc):
+                # 0.1.556: a container that came later may carry such a name too
+                subprocess.run(["docker", "network", "disconnect", net, GATEWAY_CONTAINER],
+                               capture_output=True, text=True)
+                audit_tenant("stack.cut", rec.get("tenant"), subject=key, who="oaap", role="root",
+                             detail=f"{e['name']}: the gateway left {net} -- {forged_in(net, allc)}")
             if net != e.get("network") or cont != e.get("container"):
                 e["network"], e["container"] = net, cont
                 changed = True
@@ -36652,6 +36728,8 @@ def connect_join_network(net):
     it is the only container besides the gateway with business on one,
     and only for as long as a 'forward' access needs it. Idempotent --
     Docker returns non-zero if it is already connected."""
+    if forged_in(net):
+        return False
     r = subprocess.run(["docker", "network", "connect", net, CONNECT_CONTAINER],
                        capture_output=True, text=True)
     return r.returncode == 0 or "already" in (r.stderr or "").lower()

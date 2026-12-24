@@ -106,7 +106,7 @@ DESTINATIONS_FILE = os.path.join(APPS, "destinations.json")
 CA_DIR = os.environ.get("CONNECT_CA", "/ca")
 ASSERTION_KEY_FILE = os.environ.get("CONNECT_ASSERTION_KEY", "/assertion/key")
 PROPAGATE_TIMEOUT = 120
-IDENTITY = os.environ.get("CONNECT_IDENTITY", "http://identity:8000").rstrip("/")
+IDENTITY = os.environ.get("CONNECT_IDENTITY", "http://identity.oaap_default:8000").rstrip("/")
 CLIENT_FILE = os.environ.get("CONNECT_CLIENT_FILE", os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "client", "oaap-expose.py"))
 
@@ -285,7 +285,7 @@ def offer_refusal(to):
         return "an offer is an http:// or https:// URL"
     if u.username or u.password or u.query or u.fragment:
         return "an offer carries no user, query or fragment"
-    h = u.hostname.lower()
+    h = u.hostname.lower().removesuffix(".oaap_default")
     if h in PLATFORM_HOSTS or h.startswith("127.") or h in ("::1", "0.0.0.0"):
         return f"'{h}' is a platform service or this machine"
     if re.fullmatch(r"oaap-[a-z0-9-]+-\d+", h) and h not in FRONT_DOOR:
@@ -1199,6 +1199,9 @@ class Node:
         if not host or not port:
             return text(500, "this access names no target -- it should never "
                              "have opened this way")
+        # 0.1.556: the container in ITS network -- this service is in several,
+        # and another instance's alias would answer to the short name
+        host = f"{host}.{target.get('net') or 'oaap-inst-' + str(rec.get('instance') or '')}"
         try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(host, int(port)), timeout=FORWARD_DIAL_TIMEOUT)

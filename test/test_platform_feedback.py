@@ -183,7 +183,7 @@ m.refresh_generated_sites()
 body = site("hbvp-portal-test")
 fb = block(body, "handle /platform/feedback {")
 ok("eine Test-App meldet in den Test-Eingang",
-   fb and "reverse_proxy oaap-app-vorgaenge-test:8000 {" in fb, fb)
+   fb and "reverse_proxy oaap-app-vorgaenge-test.oaap-inst-vorgaenge-test:8000 {" in fb, fb)
 ok("… mit Anmeldung, Mandant und Instanz",
    fb and any(x.startswith("uri /verify?roles=admin,user&tenant=" + tid + "&instance=hbvp-portal-test")
               for x in fb), fb)
@@ -196,7 +196,7 @@ want = {"header_up X-OAAP-Source-Instance hbvp-portal-test",
         f"header_up X-OAAP-Source-Tenant {tid}"}
 ok("… und das Gateway setzt die Herkunft", fb and want <= set(fb), fb)
 ok("die Produktions-App meldet in den Produktions-Eingang",
-   "reverse_proxy oaap-app-vorgaenge:8000 {" in (block(site("hbvp-portal"), "handle /platform/feedback {") or []))
+   "reverse_proxy oaap-app-vorgaenge.oaap-inst-vorgaenge:8000 {" in (block(site("hbvp-portal"), "handle /platform/feedback {") or []))
 ok("ein anderer Mandant bekommt NICHT dieses `vorgaenge` (404)",
    "respond 404" in (block(site("fremd"), "handle /platform/feedback {") or []))
 
@@ -207,7 +207,7 @@ reg["instances"].pop("vorgaenge-test")
 m.save_registry(reg)
 done = m.refresh_cases_sites()
 ok("Test-Eingang entfernt: die Test-App faellt auf Produktion zurueck",
-   "reverse_proxy oaap-app-vorgaenge:8000 {" in (block(site("hbvp-portal-test"), "handle /platform/feedback {") or []))
+   "reverse_proxy oaap-app-vorgaenge.oaap-inst-vorgaenge:8000 {" in (block(site("hbvp-portal-test"), "handle /platform/feedback {") or []))
 ok("… und nur die betroffenen Sites wurden neu geschrieben",
    "hbvp-portal-test" in done and "fremd" not in done, done)
 ok("ein zweiter Lauf schreibt nichts", m.refresh_cases_sites() == [])
@@ -237,7 +237,7 @@ m.refresh_cases_sites()
 ok("nur ein Test-Eingang: die Produktions-App meldet NICHT dorthin (404)",
    "respond 404" in (block(site("hbvp-portal"), "handle /platform/feedback {") or []))
 ok("… die Test-App schon",
-   "reverse_proxy oaap-app-vorgaenge:8000 {" in (block(site("hbvp-portal-test"), "handle /platform/feedback {") or []))
+   "reverse_proxy oaap-app-vorgaenge.oaap-inst-vorgaenge:8000 {" in (block(site("hbvp-portal-test"), "handle /platform/feedback {") or []))
 reg = m.load_registry()
 reg["instances"]["vorgaenge"]["channel"] = "production"
 m.save_registry(reg)
@@ -326,7 +326,7 @@ ok("… gefragt wird der Schluessel DIESER Instanz, keine Rolle",
    sb and f"uri /verify?roles=&tenant={tid}&instance=oaap.cases.submit:hbvp-portal-test" in sb, sb)
 ok("… und das Gateway setzt die Herkunft",
    sb and "header_up X-OAAP-Source-Instance hbvp-portal-test" in sb
-   and "reverse_proxy oaap-app-vorgaenge:8000 {" in sb, sb)
+   and "reverse_proxy oaap-app-vorgaenge.oaap-inst-vorgaenge:8000 {" in sb, sb)
 other = block(site("hbvp-portal"), "handle /platform/cases/submit {") or []
 ok("die Nachbarinstanz fragt nach IHREM Schluessel",
    any(x.startswith("uri ") and x.endswith("&instance=oaap.cases.submit:hbvp-portal")
@@ -373,7 +373,7 @@ ok("… gefragt wird der Schluessel des Knotens FUER DIESEN Posteingang, keine R
 ok("… die Herkunft ist der Posteingang selbst, das Ziel er selbst",
    nb and "header_up X-OAAP-Source-Instance vorgaenge" in nb
    and "header_up X-OAAP-Source-App vorgaenge" in nb
-   and "reverse_proxy oaap-app-vorgaenge:8000 {" in nb, nb)
+   and "reverse_proxy oaap-app-vorgaenge.oaap-inst-vorgaenge:8000 {" in nb, nb)
 ok("der Block steht vor /platform/* und vor der App-Route",
    body.index("handle /platform/cases/node {") < body.index("handle /platform/* {")
    and body.index("handle /platform/cases/node {") < body.index("\thandle {"))

@@ -163,7 +163,8 @@ ok("ein Schlüssel wird abgelehnt",
    "no credential" in refused(m.destination_add, DEFAULT, "x6", "http", "app:flows",
                               auth_type="bearer", secret="geheim-geheim-123"))
 ok("ein Containername als direct-Ziel bleibt verboten",
-   refused(m.destination_add, DEFAULT, "x7", "http", "http://oaap-app-flows:1880") != "")
+   refused(m.destination_add, DEFAULT, "x7", "http", "http://oaap-app-flows:1880") != ""
+   and refused(m.destination_add, DEFAULT, "x7", "http", "http://oaap-app-flows.oaap-inst-flows:1880") != "")
 d = m.destination_add(DEFAULT, "flows", "http", "app:flows")
 ok("app: auf die eigene rufbare Instanz wird angelegt", d["target"] == {"app": "flows"}, d)
 ok("ohne Geheimnis", d["secret"] is False and d["auth"] == {"type": "none"}, d)
@@ -177,7 +178,7 @@ m.destination_bind(reg, "vg", "flows", need="dienst")
 text = site()
 b = block(text)
 ok("der Aufruf geht an den Container dieses Mandanten",
-   "reverse_proxy http://oaap-app-flows:1880" in b and "meier" not in b, b)
+   "reverse_proxy http://oaap-app-flows.oaap-inst-flows:1880" in b and "meier" not in b, b)
 ok("... unter den erklärten Pfad, nach dem eigenen Präfix",
    "uri strip_prefix /destinations/dienst" in b and "rewrite * /dienst{uri}" in b
    and b.index("strip_prefix") < b.index("rewrite * /dienst"), b)
@@ -223,7 +224,7 @@ ok("Generalprobe: 502 mit Satz", "rehearsal" in b and "reverse_proxy" not in b, 
 reg = m.load_registry()
 reg["instances"]["flows"].pop("rehearsal")
 m.save_registry(reg)
-ok("wieder da: die Weiterleitung ist zurück", "reverse_proxy http://oaap-app-flows:1880" in block(site()))
+ok("wieder da: die Weiterleitung ist zurück", "reverse_proxy http://oaap-app-flows.oaap-inst-flows:1880" in block(site()))
 reg = m.load_registry()
 gone = reg["instances"].pop("flows")
 m.save_registry(reg)

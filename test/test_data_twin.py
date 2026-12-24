@@ -172,7 +172,7 @@ print("\n=== Caddyfile: '/twin/*' is verified like every other protected "
       "key for ===")
 twin_route = caddy_src.split("handle /twin/*")[1].split("\n\thandle")[0]
 ok("the route goes through identity's real /verify, not a bespoke check",
-   "forward_auth identity:8000" in twin_route and "uri /verify" in twin_route)
+   "forward_auth identity.oaap_default:8000" in twin_route and "uri /verify" in twin_route)
 ok("the verified principal and roles are handed to the twin service",
    # Against appctl.IDENTITY_HEADERS rather than a literal list: the
    # set grew from two to five with RFC-0040, and a test holding its
@@ -186,7 +186,7 @@ ok("the route carries '?instance=' scoped to TWIN_KEY_SCOPE -- an "
    "this one (found live on oaap-test 2026-09-10, CURRENT_STATE 125)",
    f"instance={m.TWIN_KEY_SCOPE}" in twin_route)
 ok("proxies to the 'twin' service, not 'portal' or 'identity'",
-   "reverse_proxy twin:8000" in twin_route)
+   "reverse_proxy twin.oaap_default:8000" in twin_route)
 
 print("\n=== migrate.sh: 'twin' gets its own repair, independent of Postgres's ===")
 ok("a profiled node that already has Postgres running still gets 'twin' "

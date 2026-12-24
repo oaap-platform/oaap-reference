@@ -137,7 +137,7 @@ for opener, kind in (("handle /platform/mcp/to/fleet-service {", "act"),
        want in fa and f"tenant={tid}" in fa
        and "instance=fleet-service" in fa and f"{kind}=oaap.mcp.sources:gw" in fa, fa)
     ok("… geht zum Portal auf /fleet-service/mcp",
-       "rewrite * /fleet-service/mcp" in d and "reverse_proxy portal:8000 {" in d, d)
+       "rewrite * /fleet-service/mcp" in d and "reverse_proxy portal.oaap_default:8000 {" in d, d)
     sets = [x for x in d if x.startswith("request_header X-OAAP-Fleet-Tenant")]
     ok("… SETZT X-OAAP-Fleet-Tenant auf den Mandanten des Gateways, nach forward_auth",
        sets == [f"request_header X-OAAP-Fleet-Tenant {tid}"]

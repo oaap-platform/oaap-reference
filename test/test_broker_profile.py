@@ -130,10 +130,10 @@ caddy_src = read(PLATFORM_DIR, "Caddyfile")
 broker_route = block(caddy_src, "handle /broker/* {", ["\n\thandle "])
 ok("/broker/* exists", "handle /broker/* {" in caddy_src)
 ok("it requires a logged-in session (forward_auth, roles=user)",
-   "forward_auth identity:8000" in broker_route
+   "forward_auth identity.oaap_default:8000" in broker_route
    and "roles=user" in broker_route)
 ok("it hands off to the broker's WebSocket port, not the raw one",
-   "reverse_proxy broker:9001" in broker_route)
+   "reverse_proxy broker.oaap_default:9001" in broker_route)
 
 
 print("")

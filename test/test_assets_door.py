@@ -103,7 +103,7 @@ m.write_internal_health_caddy()
 with open(os.path.join(m.CADDY_APPS_DIR, "_internal-health.caddy"), encoding="utf-8") as f:
     caddy = f.read()
 ok("/a/ais-mg -> /oaap/assets, auf den Dienst der App",
-   "handle /a/ais-mg {\n\t\t\trewrite * /oaap/assets\n\t\t\treverse_proxy oaap-ais-mg:8000" in caddy,
+   "handle /a/ais-mg {\n\t\t\trewrite * /oaap/assets\n\t\t\treverse_proxy oaap-ais-mg.oaap-inst-ais-mg:8000" in caddy,
    caddy)
 ok("eine App mit beiden Türen: /l/ und /a/",
    "handle /l/both {" in caddy and "handle /a/both {" in caddy, caddy)

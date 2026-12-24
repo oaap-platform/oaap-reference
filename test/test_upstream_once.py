@@ -150,10 +150,10 @@ ok("mit Matcher davor auch nicht", keeps(":80 {\n\treverse_proxy /x app:8000\n}\
 ok("ein Block, der alle Kekse nimmt, bleibt, wie er ist", m.upstream_once(
     ":80 {\n\treverse_proxy app:1 {\n\t\theader_up -Cookie\n\t}\n}\n").count("Cookie") == 1)
 for who in ("identity:8000", "portal:8000", "connect:8000"):
-    ok(f"{who} behält ihn", keeps(f":80 {{\n\treverse_proxy {who}\n}}\n") == [who])
+    ok(f"{who} behält ihn", keeps(f":80 {{\n\treverse_proxy {who}\n}}\n") == [who.replace(":", ".oaap_default:")])
 ok("ein Name, der nur so anfängt, ist nicht die Plattform",
-   keeps(":80 {\n\treverse_proxy portal:8000 app:1\n}\n") == [] and
-   keeps(":80 {\n\treverse_proxy portal:80001\n}\n") == [])
+   keeps(":80 {\n\treverse_proxy portal.oaap_default:8000 app:1\n}\n") == [] and
+   keeps(":80 {\n\treverse_proxy portal.oaap_default:80001\n}\n") == [])
 os.makedirs(os.path.dirname(m.EDGE_FILE), exist_ok=True)
 with open(m.EDGE_FILE, "w", encoding="utf-8") as f:
     f.write('{"routes": [{"host": "innen.example", "target": "10.0.0.9"}]}')

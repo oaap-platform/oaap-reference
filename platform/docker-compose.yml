@@ -19,6 +19,16 @@ services:
     # compose sees no change and does not recreate the gateway.
     sysctls:
       - ${OAAP_GATEWAY_SYSCTL:-net.mptcp.enabled=0}
+    environment:
+      # oaap.core.gateway 0.2.40: by default Go lets the heap grow to
+      # TWICE what is live before it collects, and every reload holds the
+      # old and the new configuration at once: 1.07 GB at the peak for
+      # 8 MB of configuration on a node with 82 instances. At 30 % it
+      # collects earlier (measured there: peak -26 %, a reload 2 s longer,
+      # idle CPU unchanged). A PERCENTAGE on purpose, not GOMEMLIMIT: a
+      # fixed 300 MiB sat just above what was live, and the collector
+      # never stopped -- two cores, all the time.
+      GOGC: "${OAAP_GATEWAY_GOGC:-30}"
     logging:
       driver: json-file
       options:

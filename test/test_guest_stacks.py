@@ -181,8 +181,8 @@ site = open(os.path.join(a.CADDY_APPS_DIR, a.STACKS_SITE), encoding="utf-8").rea
 ok("Site unter dem Namen des Mandanten: gastweb.kunde.node.example",
    "https://gastweb.kunde.node.example {" in site, site[:400])
 ok("... zum Containernamen, nie zu einem nackten Dienstnamen",
-   "reverse_proxy gast-web-1:80 {" in site and "reverse_proxy web:" not in site, site)
-ok("... mit Anmeldung und Mandantengrenze", "forward_auth identity:8000" in site
+   "reverse_proxy gast-web-1.gast_default:80 {" in site and "reverse_proxy web:" not in site, site)
+ok("... mit Anmeldung und Mandantengrenze", "forward_auth identity.oaap_default:8000" in site
    and "&tenant=t-k" in site, site)
 ok("... ohne Identitätsköpfe zum Dienst (nur auf Wunsch)",
    "header_up -X-OAAP-User" in site, site)
@@ -198,7 +198,7 @@ blk = site.split("https://offen.kunde.node.example {")[1].split("\n}\n")[0]
 catch = blk.split("\n\thandle {")[-1]
 ok("public: der Weg zum Dienst ohne forward_auth, Identitätsköpfe des Clients entfernt",
    "forward_auth" not in catch and "request_header -X-OAAP-User" in catch
-   and "reverse_proxy gast-web-1:80" in catch, catch[:600])
+   and "reverse_proxy gast-web-1.gast_default:80" in catch, catch[:600])
 ok("... und im Protokoll als OHNE ANMELDUNG", "WITHOUT LOGIN" in TA[-1][1]["detail"])
 ok("eine Freigabe auf Portainer/Socket: nie",
    "Socket" in refused(a.stack_expose, "gast", "adm", "admin", 9000))

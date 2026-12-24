@@ -251,12 +251,24 @@ if ! docker compose --project-directory "$APP_DIR" --project-name oaap \
   fail "Image build failed — the platform keeps running on $cur_ver. Nothing was restarted."
 fi
 
+gw_before="$(docker inspect -f '{{.Id}}' oaap-gateway-1 2>/dev/null || true)"
 say "Restarting core services ..."
 docker compose --project-directory "$APP_DIR" --project-name oaap \
   "${COMPOSE_FILES[@]}" "${PROFILE_ARGS[@]}" up -d
 
 caddy_after="$(md5sum "$APP_DIR/Caddyfile" 2>/dev/null | cut -d' ' -f1)"
-if [ "$caddy_before" != "$caddy_after" ]; then
+gw_after="$(docker inspect -f '{{.Id}}' oaap-gateway-1 2>/dev/null || true)"
+if [ "$gw_before" != "$gw_after" ]; then
+  # The gateway container is NEW (its compose entry or image changed). It
+  # reads the new Caddyfile by itself; a reload now would only meet an
+  # admin port that is not open yet, fail, and restart it once more
+  # (measured on oaap-test 2026-12-24, 0.1.556). What it does lack is its
+  # place in the app networks: until then every app answers 502. So that
+  # comes first, not somewhere inside the migrations.
+  say "The gateway container is new — connecting it to the app networks ..."
+  OAAP_DATA_DIR="$OAAP_DATA_DIR" python3 "$APP_DIR/appctl.py" migrate-networks 2>&1 | sed 's/^/  /' \
+    || say "  WARNING: not every app network could be connected — the migrations below try again."
+elif [ "$caddy_before" != "$caddy_after" ]; then
   # A RELOAD, not a restart (0.1.109). `docker restart` drops every open
   # WebSocket and SSE connection on the node -- precisely what
   # stream_close_delay (0.1.102) exists to prevent. That delay holds a
@@ -277,11 +289,8 @@ if [ "$caddy_before" != "$caddy_after" ]; then
   # codebase keeps repeating. So if the reload does not take, restart
   # after all, and say both things out loud rather than either quietly.
   #
-  # Not covered, and it cannot be: if the compose step above RECREATED
-  # the gateway container (its image or compose entry changed), the
-  # connections are already gone before we get here. That is rare --
-  # the gateway runs a stock image -- and there is nothing to hold a
-  # stream open across a container that no longer exists.
+  # Not covered, and it cannot be: a RECREATED gateway container (the
+  # branch above). The connections are gone with the old one.
   say "Caddyfile changed — reloading the gateway (open connections stay) ..."
   if ! docker exec oaap-gateway-1 caddy reload \
          --config /etc/caddy/Caddyfile >/dev/null 2>&1; then

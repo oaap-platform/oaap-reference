@@ -134,14 +134,14 @@ ok("certificates on demand (approved per name by the portal)",
 ok("plain http is redirected", "http://*.t.oaap.example.org {" in site
    and "redir https://{host}{uri} permanent" in site)
 ok("login and logout are served on the zone too",
-   "handle /auth/* {" in site and "reverse_proxy identity:8000" in site)
+   "handle /auth/* {" in site and "reverse_proxy identity.oaap_default:8000" in site)
 
 # the ORDER is the rule
 i_route = site.find("\t\troute {")
 i_strip = site.find("request_header -X-OAAP-User", i_route)
-i_auth = site.find("forward_auth connect:8000 {")
+i_auth = site.find("forward_auth connect.oaap_default:8000 {")
 i_rewrite = site.find("rewrite * /exposed{uri}")
-i_proxy = site.find("reverse_proxy connect:8000 {")
+i_proxy = site.find("reverse_proxy connect.oaap_default:8000 {")
 ok("everything inside ONE route block", i_route > 0)
 ok("order: strip identity, ask the service, rewrite, proxy",
    0 < i_route < i_strip < i_auth < i_rewrite < i_proxy, (i_route, i_strip, i_auth, i_rewrite, i_proxy))

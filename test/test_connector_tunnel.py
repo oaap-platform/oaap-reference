@@ -170,7 +170,8 @@ async def main():
 
     # the offer check is pure -- judged before anything runs
     ok("offer: portal refused", connect.offer_refusal("http://portal:8000/") != "")
-    ok("offer: identity refused", connect.offer_refusal("http://identity:8000/") != "")
+    ok("offer: identity refused, by its full name too", connect.offer_refusal("http://identity:8000/") != ""
+       and connect.offer_refusal("http://identity.oaap_default:8000/") != "")
     ok("offer: localhost refused", connect.offer_refusal("http://localhost:9000/") != "")
     ok("offer: 127.0.0.2 refused", connect.offer_refusal("http://127.0.0.2/") != "")
     ok("offer: gateway on 8098 refused",

@@ -223,11 +223,11 @@ ok("der Satz nennt portal.vuebung.<knoten> und den Neustart",
 c = caddy()
 fs = site(c, f"https://vuebung.{HOST}")
 ok("vuebung.<knoten> liefert die Instanz aus (D13), mit ihrer Anmeldung unter /auth/*",
-   "reverse_proxy oaap-app-vuebung-www:8000" in fs and "handle /auth/*" in fs, fs[:300])
+   "reverse_proxy oaap-app-vuebung-www.oaap-inst-vuebung-www:8000" in fs and "handle /auth/*" in fs, fs[:300])
 ok("dort bleiben Kopplungstür und Tore des Mandanten",
    "/platform/couple/" in fs)
 ok("D18: das Cookie geht dort nicht an die App", fs.count("header_up -Cookie") >= 2, fs)
-ok("... aber die Prüfung des Editors (forward_auth) bleibt", "forward_auth identity:8000" in fs)
+ok("... aber die Prüfung des Editors (forward_auth) bleibt", "forward_auth identity.oaap_default:8000" in fs)
 ws = site(c, f"https://www.vuebung.{HOST}")
 ok("www.vuebung.<knoten> bleibt, unverändert mit Cookie", ws != "" and "header_up -Cookie" not in ws)
 ok("portal.vuebung.<knoten> ist der Ort", site(c, f"https://portal.vuebung.{HOST}") != "")
@@ -243,7 +243,7 @@ ok("OAAP_PORTAL_URL nennt portal.<…>",
 rc, out = tenant("front", "vuebung", "sess")
 fs = site(caddy(), f"https://vuebung.{HOST}")
 ok("front.session: die App bekommt das Cookie", rc == 0 and "header_up -Cookie" not in fs
-   and "oaap-app-vuebung-sess:8000" in fs, out)
+   and "oaap-app-vuebung-sess.oaap-inst-vuebung-sess:8000" in fs, out)
 tenant("front", "vuebung", "www")
 
 # ein neuer Name 'portal' ist vergeben, solange er der Portalname ist
@@ -313,7 +313,7 @@ m.save_tenants(TT)
 tenant("front", "vuebung", "www")
 c = caddy()
 ok("mit Domain: der Scheitel zeigt die Hauptadresse",
-   "oaap-app-vuebung-www:8000" in site(c, f"https://vuebung.{HOST}, https://{DOM}"), c[:0])
+   "oaap-app-vuebung-www.oaap-inst-vuebung-www:8000" in site(c, f"https://vuebung.{HOST}, https://{DOM}"), c[:0])
 ok("portal.<domain> ist der Ort", site(c, f"https://portal.{DOM}") != "")
 ok("gedruckt: portal.<domain>",
    place.canonical_place_host(vid, m.load_tenants(), HOST, default_id) == f"portal.{DOM}")
