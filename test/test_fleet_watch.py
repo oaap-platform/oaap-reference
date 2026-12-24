@@ -147,6 +147,31 @@ ok("eine veraltete Wache: None (offene Sachen bleiben offen)",
    fw.entry_conditions({"at": NOW - 999, "hubs": {}}, NOW) is None)
 ok("ohne Zentrale (kein Eingang): nichts", fw.entry_conditions({"at": NOW, "hubs": {}}, NOW) == {})
 
+print("\n=== Teil 1b: der Weg je Knoten (CS 1332) ===")
+
+
+def row(name, via, rx, t=None):
+    return {"name": name, "via": via, "rx": rx, "alive": {"t": fw.iso(t or rx)}}
+
+
+W, ch = fw.update_ways({}, {"n1": row("n1", "", NOW - 500), "e1/n1": row("n1", "e1", NOW),
+                            "n2": row("n2", "", NOW)}, NOW)
+ok("Bestand: je Knoten der zuletzt benutzte Weg", ch and W["n1"]["via"] == "e1"
+   and W["n2"]["via"] == "", W)
+W2, ch = fw.update_ways(W, {"e2/n1": row("n1", "e2", NOW + 60)}, NOW + 60)
+ok("danach aendert eine Meldung auf einem anderen Weg nichts", not ch and W2 == W, W2)
+fw.plan_way(W, "n1", "e2", NOW, NOW + 4500)
+ok("Code ueber einen anderen Eingang: beide Wege, bis der Knoten dort spricht",
+   fw.allowed_ways(W) == {"n1": ["e1", "e2"], "n2": [""]}, fw.allowed_ways(W))
+W3, ch = fw.update_ways(W, {"e2/n1": row("n1", "e2", NOW + 60, NOW - 9000)}, NOW + 60)
+ok("ein altes, aufgehobenes Lebenszeichen zaehlt nicht als Umzug", not ch, W3)
+W3, ch = fw.update_ways(W, {"e2/n1": row("n1", "e2", NOW + 60)}, NOW + 60)
+ok("der Knoten spricht dort: nur noch der neue Weg", ch and fw.allowed_ways(W3)["n1"] == ["e2"], W3)
+W4, ch = fw.update_ways(W, {}, NOW + 4501)
+ok("Code nie benutzt: der alte Weg bleibt allein", ch and fw.allowed_ways(W4)["n1"] == ["e1"], W4)
+fw.plan_way(W4, "neu", "e1", NOW, NOW + 4500)
+ok("ein neuer Name: sein Weg steht mit dem Code fest", fw.allowed_ways(W4)["neu"] == ["e1"], W4)
+
 print("\n=== Teil 2: der Empfang des Flottendienstes ===")
 try:
     import paho.mqtt.client  # noqa: F401
@@ -205,7 +230,7 @@ if have_paho:
                  json.dumps({"op": "open", "kurz": "96 %", "text": "t" * 900}).encode(), NOW)
        and fl.state["events"][-1]["type"] == "disk.full" and len(fl.state["events"][-1]["text"]) == 300)
     for i in range(fl.EVENTS_KEEP + 5):
-        fl.handle("oaap-node/x/events/instance.down", b'{"op":"open"}', NOW)
+        fl.handle("oaap-node/x1/events/instance.down", b'{"op":"open"}', NOW)
     ok("der Ring ist begrenzt", len(fl.state["events"]) == fl.EVENTS_KEEP)
     ok("Broker-Zaehler", fl.handle("oaap-via/oaapx01/oaapx01/broker",
                                    b'{"queued":3,"max_queued":100000}', NOW)
@@ -214,6 +239,52 @@ if have_paho:
        and os.path.isfile(os.path.join(os.environ["FLEET_DIR"], "status", "oaap-test.json")))
     ok("Unbekanntes wird nicht eingeordnet", not fl.handle("oaap-node/x/metrics/cpu", b"{}", NOW)
        and not fl.handle("anderes/x", b"1", NOW) and not fl.handle("oaap-node/x/alive", b"kein json", NOW))
+    # CS 1332: ein Eingang spricht nur fuer Knoten, die hinter ihm stehen
+    ok("ein Name mit Zeichen ausserhalb der Regel wird nicht eingeordnet",
+       not fl.handle("oaap-via/oaapx01/x');alert(1)//alive", A(1), NOW)
+       and not fl.handle("oaap-via/oaapx01/X Y/alive", A(1), NOW)
+       and not fl.handle("oaap-node/a'b/alive", A(1), NOW))
+    before = json.dumps(fl.state["nodes"]["oaap-test"], sort_keys=True)
+    ok("der Name eines direkten Knotens ueber einen Eingang: nicht uebernommen",
+       not any(fl.handle(f"oaap-via/oaapx01/oaap-test/{k}", v, NOW + 9) for k, v in (
+           ("alive", A(99)), ("status", b'{"node":"t"}'), ("broker", b'{"queued":1}'),
+           ("events/disk.full", b'{"op":"open"}')))
+       and json.dumps(fl.state["nodes"]["oaap-test"], sort_keys=True) == before
+       and "oaapx01/oaap-test" not in fl.state["nodes"] and "oaap-test" not in fl.state["brokers"])
+    ok("... aber festgehalten, mit Weg und Zahl",
+       fl.state["foreign"]["oaapx01/oaap-test"]["n"] == 4, fl.state["foreign"])
+    ok("ein zweiter Eingang ersetzt die Broker-Zahlen des ersten nicht",
+       not fl.handle("oaap-via/eingang2/oaapx01/broker", b'{"held":["oaap-test"]}', NOW)
+       and fl.state["brokers"]["oaapx01"]["via"] == "oaapx01")
+    cid2 = "c-20270115-0000abcd"
+    fl.handle(f"oaap-node/oaap-test/cmd/{cid2}", json.dumps(
+        {"id": cid2, "state": "accepted"}).encode(), NOW)
+    ok("die Antwort eines anderen Knotens ueberschreibt keine",
+       not fl.handle(f"oaap-node/oaap-bernd/cmd/{cid2}", json.dumps(
+           {"id": cid2, "state": "done"}).encode(), NOW)
+       and fl.state["commands"][cid2]["state"] == "accepted")
+
+    def ways(w):
+        with open(fl.WAYS + ".t", "w", encoding="utf-8") as f:
+            json.dump({"ways": w}, f)
+        os.replace(fl.WAYS + ".t", fl.WAYS)
+    ways({"oaap-test": ["", "oaapx01"], "oaapx01": ["oaapx01"]})
+    ok("Umzug geplant: beide Wege gelten",
+       fl.handle("oaap-via/oaapx01/oaap-test/alive", A(1, "2027-01-15T09:00:30Z"), NOW)
+       and fl.handle("oaap-node/oaap-test/alive", A(2, "2027-01-15T09:00:20Z"), NOW))
+    ways({"oaap-test": ["oaapx01"], "oaapx01": ["oaapx01"]})
+    ok("umgezogen: der alte Weg gilt nicht mehr, sein Eintrag und Dokument sind weg",
+       not fl.handle("oaap-node/oaap-test/alive", A(3), NOW)
+       and "oaap-test" not in fl.state["nodes"] and "oaapx01/oaap-test" in fl.state["nodes"]
+       and not os.path.exists(os.path.join(os.environ["FLEET_DIR"], "status", "oaap-test.json")))
+    ways({"oaap-test": [""], "oaapx01": ["oaapx01"]})
+    fl.handle("oaap-node/oaap-test/alive", A(4), NOW)
+    ok("zurueck auf dem direkten Weg", "oaap-test" in fl.state["nodes"]
+       and "oaapx01/oaap-test" not in fl.state["nodes"])
+    with open(fl.WAYS, "w", encoding="utf-8") as f:
+        f.write('{"ways": [')
+    ok("eine halbe Datei: der letzte Stand gilt weiter",
+       not fl.handle("oaap-via/oaapx01/oaap-test/alive", A(5), NOW))
     fl.write_state()
     ok("state.json ist 0600", oct(os.stat(fl.STATE).st_mode & 0o777) == "0o600" or os.name == "nt")
     view = fw.view(json.load(open(fl.STATE, encoding="utf-8")), fw.parse_t("2027-01-15T09:01:00Z"))

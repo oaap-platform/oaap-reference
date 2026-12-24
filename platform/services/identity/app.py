@@ -396,6 +396,22 @@ def may_see(role, actor_tenant, u):
     return (resolve_tenant(u.get("tenant")) or "") == actor_tenant
 
 
+def node_account_refusal(role, u, actor_name=""):
+    """Why this actor may not touch the account `u` -> '' or a sentence.
+
+    An account that holds server_admin or support reaches past its tenant,
+    so it is no tenant_admin's to change, even in the same tenant (the
+    operator's own is one like any other): who sets its password IS the
+    server_admin from then on (CS 1332). `actor_name` allows the actor's
+    own account, where that grants nothing new (a key, never a password)."""
+    if role == "server_admin" or not NODE_WIDE_ROLES & set(u.get("roles") or []):
+        return ""
+    if actor_name and u.get("username") == actor_name:
+        return ""
+    return ("Dieses Konto verwaltet den Knoten (server_admin oder support) — "
+            "das ändert nur ein server_admin.")
+
+
 def _external_host():
     try:
         with open(EXTERNAL_HOST_FILE, encoding="utf-8") as f:
@@ -726,6 +742,17 @@ _migrate_server_admin_once()
 _migrate_support_once()
 _migrate_tenant_once()
 _backfill_user_ids()
+
+
+def fresh_epoch():
+    """The session epoch a NEW account starts with: a random number.
+
+    A cookie names its person by username and epoch. Starting every account
+    at 0 let the cookie of a deleted person work again for whoever got the
+    same username later (CS 1332). Not the clock either: every password
+    change counts one up, so a young account can be ahead of it (measured
+    on oaap-test). Accounts from before keep the number they have."""
+    return secrets.randbelow(2 ** 52) + 1
 
 
 def find_user(users, username):
@@ -3470,6 +3497,9 @@ def key_coupling_refusal(users, actor_name, principal, roles, instance):
         return f"'{principal}' ist deaktiviert."
     if not may_see(role, actor_tenant, target):
         return "Dieser Prinzipal gehoert zu einem anderen Mandanten."
+    why = node_account_refusal(role, target, actor_name)
+    if why:
+        return why
     if str(principal).startswith(API_PREFIX):
         # RFC-0147 §11: an app client's key -- its own instance, the role user
         ac = target.get("app_client") or {}
@@ -4599,7 +4629,7 @@ def _idp_principal(tid, provider, claims):
             "display_name": profile["display_name"],
             "email": profile["email"],
             "email_verified": profile["email_verified"],
-            "id": new_user_id(), "session_epoch": 0,
+            "id": new_user_id(), "session_epoch": fresh_epoch(),
             "idp": {"provider": pkey, "subject": subject,
                     "bound": _now_iso(), "last_login": _now_iso(),
                     "factor": factor},
@@ -6100,7 +6130,8 @@ def keys_create():
     if not may_see(role, actor_tenant, target):
         return {"error": "Dieser Prinzipal gehoert zu einem anderen "
                          "Mandanten."}, 403
-    why = door_refusal(principal, body.get("instance"))
+    why = door_refusal(principal, body.get("instance")) \
+        or node_account_refusal(role, target, actor_name)
     if not why and principal.startswith("client:") and sorted(body.get("roles") or []) != ["user"]:
         why = "Ein Integrations-Client trägt genau die Rolle user."
     if why:
@@ -6281,6 +6312,7 @@ def _create_user(body, users, actor_name, role, actor_tenant):
         "username": username,
         # RFC-0040 D1: assigned here, at creation, and never again.
         "id": new_user_id(),
+        "session_epoch": fresh_epoch(),
         "display_name": (body.get("display_name") or "").strip()[:DISPLAY_NAME_MAX],
         # An address an administrator types is not thereby proven. The
         # flag is set in a separate, deliberate step (users_update), so
@@ -6334,6 +6366,11 @@ def _update_user(username, body, users, actor_name, role, actor_tenant):
     # across the boundary (spec 2.3 rule 2).
     if not u or not may_see(role, actor_tenant, u):
         return {"error": "Benutzer nicht gefunden."}, 404
+    why = node_account_refusal(role, u)
+    if why:
+        audit("user.change", resolve_tenant(u.get("tenant")) or "", username, "denied",
+              who=actor_name, role=role, detail="account with a node-wide role")
+        return {"error": why}, 403
     if role == "tenant_admin" and NODE_WIDE_ROLES & set(body.get("roles") or []):
         return {"error": "Ein tenant_admin darf server_admin und support "
                          "nicht vergeben."}, 403
@@ -6424,6 +6461,11 @@ def users_set_password(username):
         u = find_user(users, username)
         if not u or not may_see(role, actor_tenant, u):
             return {"error": "Benutzer nicht gefunden."}, 404
+        why = node_account_refusal(role, u)
+        if why:
+            audit("user.password", resolve_tenant(u.get("tenant")) or "", username, "denied",
+                  who=actor_name, role=role, detail="account with a node-wide role")
+            return {"error": why}, 403
         if len(body.get("password") or "") < PASSWORD_MIN:
             return {"error": "Das Passwort braucht mindestens 8 Zeichen."}, 400
         if u.get("kind", "human") == "machine":
@@ -6478,6 +6520,9 @@ def _delete_user(username, users, actor_name, role, actor_tenant, note=""):
         return {"error": "Benutzer nicht gefunden."}, 404
     if username == actor_name:
         return {"error": "Das eigene Konto löscht man nicht selbst."}, 409
+    why = node_account_refusal(role, u)
+    if why:
+        return {"error": why}, 403
     if "server_admin" in u["roles"]:
         return {"error": "Ein server_admin wird nicht gelöscht — zuerst "
                          "die Rolle abgeben."}, 409
@@ -6499,6 +6544,7 @@ def _delete_user(username, users, actor_name, role, actor_tenant, note=""):
                          "entziehen.", "keys": live}, 409
     users.remove(u)
     save_users(users)
+    _devices_end([u], actor_name)
     with authz_rw() as st:
         if authz.end_for_subject(st, u.get("id", ""), who=actor_name):
             save_authz(st)
@@ -6516,7 +6562,7 @@ BULK_DO = {"lock": "gesperrt", "unlock": "entsperrt", "delete": "gelöscht"}
 BULK_MAX = 500
 
 
-def _bulk_never(u, actor_name):
+def _bulk_never(u, actor_name, role="server_admin"):
     """The two a selection never holds, whatever their state: the own
     account and a server_admin (a tick too many must not lock out the
     person who ticked, or the node's operator). '' = may be part of one."""
@@ -6524,16 +6570,16 @@ def _bulk_never(u, actor_name):
         return "Das eigene Konto gehört nicht in eine Sammelaktion."
     if "server_admin" in u["roles"]:
         return "Ein server_admin wird nicht gesammelt geändert."
-    return ""
+    return node_account_refusal(role, u)
 
 
-def _bulk_refusal(u, do, users, actor_name, gone):
+def _bulk_refusal(u, do, users, actor_name, gone, role="server_admin"):
     """Why one account of a selection is left alone ('' = it is acted on):
     the rules for one user. `gone` are the accounts of this selection
     already locked or deleted, so the last tenant_admin of a tenant is
     counted after them, not before (two tenant_admins in one selection:
     the second one stays)."""
-    why = _bulk_never(u, actor_name)
+    why = _bulk_never(u, actor_name, role)
     if why or do == "unlock":
         return why
     if "tenant_admin" in u["roles"]:
@@ -6572,7 +6618,7 @@ def _bulk_users(do, names, users, actor_name, role, actor_tenant, dry=False):
             rows.append({"user": name, "ok": False,
                          "note": "Benutzer nicht gefunden."})
             continue
-        why = _bulk_never(u, actor_name)
+        why = _bulk_never(u, actor_name, role)
         if why:
             rows.append({"user": name, "ok": False, "note": why})
             continue
@@ -6582,7 +6628,7 @@ def _bulk_users(do, names, users, actor_name, role, actor_tenant, dry=False):
             rows.append({"user": name, "ok": True,
                          "note": "war schon " + BULK_DO[do]})
             continue
-        why = _bulk_refusal(u, do, users, actor_name, gone)
+        why = _bulk_refusal(u, do, users, actor_name, gone, role)
         if why:
             rows.append({"user": name, "ok": False, "note": why})
             continue
@@ -6687,6 +6733,7 @@ def _delete_tenant_accounts(tenant, users, actor_name, role, dry=False):
     for u in mine:
         users.remove(u)
     save_users(users)
+    _devices_end(mine, actor_name)
     with authz_rw() as st:
         changed = False
         for u in mine:
@@ -7703,7 +7750,8 @@ def people_invite():
         record = {
             "username": username, "password_hash": "", "roles": ["partner"], "groups": [],
             "active": True, "kind": "human", "tenant": tid, "display_name": name or low,
-            "email": low, "email_verified": False, "id": new_user_id(), "session_epoch": 0,
+            "email": low, "email_verified": False, "id": new_user_id(),
+            "session_epoch": fresh_epoch(),
             "idp": {"provider": pkey, "subject": sub, "bound": now, "last_login": ""},
             "invited_by": f"instance:{src}",
             "people": {"invited_at": now, "invited_at_ts": time.time(), "ref": ref},
@@ -7984,6 +8032,57 @@ def load_devices():
     return devices.normal(_load(DEVICES_FILE, devices.empty()))
 
 
+def _devices_end(gone, by):
+    """The phones and open pairing codes of deleted accounts end with them."""
+    names = {u["username"] for u in gone}
+    with devices_rw() as store:
+        ended = devices.end_users(store, names, by, time.time())
+    for d in ended:
+        audit("device.revoke", d.get("tenant", ""), d.get("user", ""), who=by, role="-",
+              detail=f"device {d['id']} ({d.get('name', '')}), the account was deleted")
+
+
+def _bind_devices():
+    """CS 1332: a phone belongs to a person's `id`, not to a username. Phones
+    paired before are bound to whoever has the name now; one whose account
+    is gone is separated. Idempotent, no flag (as _backfill_user_ids)."""
+    if all(d.get("uid") or d.get("revoked") for d in load_devices()["devices"]):
+        return
+    users = load_users()
+    with devices_rw() as store:
+        orphans = set()
+        for d in store["devices"]:
+            if d.get("uid") or d.get("revoked"):
+                continue
+            u = find_user(users, d.get("user", ""))
+            if u is None:
+                orphans.add(d.get("user", ""))
+            elif u.get("id"):
+                d["uid"] = u["id"]
+        devices.end_users(store, orphans, "platform", time.time())
+
+
+_bind_devices()
+
+
+def _same_person(u, dev):
+    """Is this the account the phone was paired for? A phone without `uid`
+    (paired while the account had no id yet) is bound at the next start."""
+    return not dev.get("uid") or u.get("id") == dev["uid"]
+
+
+def _device_person(users, dev):
+    """The account this phone was paired for, or None: the same person (by
+    `id` -- the name may have been given to somebody else since), active,
+    in the same tenant."""
+    u = find_user(users, dev.get("user", ""))
+    if not u or not u.get("active", True) or not _same_person(u, dev):
+        return None
+    if (resolve_tenant(u.get("tenant")) or "") != (dev.get("tenant") or ""):
+        return None
+    return u
+
+
 def _device_refusal(detail, status=401):
     return _key_refusal("invalid_token" if status == 401 else "insufficient_scope",
                         detail, status)
@@ -8001,6 +8100,8 @@ def _by_device(token):
     user = find_user(load_users(), dev["user"])
     if not user or not user["active"]:
         return None, "device", _device_refusal("the person is gone or deactivated")
+    if not _same_person(user, dev):
+        return None, "device", _device_refusal("the phone was paired for another account")
     # moved to another tenant: the phone was paired for the old one
     if (resolve_tenant(user.get("tenant")) or "") != (dev.get("tenant") or ""):
         return None, "device", _device_refusal("the person now belongs to another tenant")
@@ -8121,7 +8222,8 @@ def device_pair():
         try:
             dev, token = devices.new_device(
                 store, entry, body.get("name"), str(body.get("key") or ""),
-                resolve_tenant(user.get("tenant")) or "", now, home=home)
+                resolve_tenant(user.get("tenant")) or "", now, home=home,
+                uid=user.get("id") or "")
         except ValueError as e:
             return _device_json({"ok": False, "error": str(e)}, 400)
         # a passkey is bound to its domain: an app of another node cannot
@@ -8252,9 +8354,8 @@ def device_renew():
     with devices_rw() as store:
         dev, token, why = devices.renew(store, did, body.get("ts"), body.get("sig"), time.time())
         if dev is not None:
-            user = find_user(users, dev["user"])
-            if (not user or not user["active"]
-                    or (resolve_tenant(user.get("tenant")) or "") != (dev.get("tenant") or "")):
+            user = _device_person(users, dev)
+            if user is None:
                 dev["session"] = None
                 dev, token, why = None, None, "Das Konto ist deaktiviert oder umgezogen."
     if dev is None:
@@ -8397,8 +8498,8 @@ def device_push():
     dev, refusal = _device_bearer()
     if refusal:
         return refusal
-    user = find_user(load_users(), dev["user"])
-    if not user or not user["active"]:
+    user = _device_person(load_users(), dev)
+    if user is None:
         return _device_json({"ok": False, "error": "Das Konto ist deaktiviert."}, 401)
     if request.method == "GET":
         store = load_devices()

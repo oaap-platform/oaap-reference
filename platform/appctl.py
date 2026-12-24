@@ -44628,6 +44628,36 @@ def _fleet_write_verdict(state, now_e):
         print(f"fleet: verdict not written ({exc})", file=sys.stderr)
 
 
+FLEET_WAYS = os.path.join(FLEET_DIR, "ways.json")           # CS 1332, read by fleet.py
+
+
+def _fleet_ways_write(ways):
+    """The ways each node may speak on, for the fleet service."""
+    doc = {"ways": fleet_watch.allowed_ways(ways)}
+    if _read_json_file(FLEET_WAYS) != doc:
+        os.makedirs(FLEET_DIR, exist_ok=True)
+        _write_json_private(FLEET_WAYS, doc)
+
+
+def _fleet_ways_tick(state, now_e):
+    """Once a minute on a hub: a new node's way is kept, a planned move ends
+    where the node speaks (fleet_watch.update_ways)."""
+    nodes = (state or {}).get("nodes") or {}
+    ways, changed = fleet_watch.update_ways(_pair_load()["hub"].get("ways"), nodes, now_e)
+    if changed:
+        with _pair_tx() as d:
+            ways, _c = fleet_watch.update_ways(d["hub"].get("ways"), nodes, now_e)
+            d["hub"]["ways"] = ways
+    _fleet_ways_write(ways)
+
+
+def _fleet_way(node, d=None):
+    """The entry `node` speaks through by the hub's record ("" = directly),
+    None when it has none."""
+    w = ((d or _pair_load())["hub"].get("ways") or {}).get(node)
+    return (w.get("via") or "") if isinstance(w, dict) else None
+
+
 def _entry_held_write(watch, names):
     """A4: the entry's own node.silent matters into broker-watch.json, which
     the sender carries to the hub (class `broker`) -- the hub defers to it."""
@@ -44719,6 +44749,10 @@ def fleet_conditions(now):
         out.update(held(types))
     if has_profile("fleet-hub"):
         state = _read_json_file(FLEET_STATE)
+        try:
+            _fleet_ways_tick(state, now_e)
+        except Exception as exc:  # noqa: BLE001 -- never fails the minute job
+            print(f"fleet: ways not kept ({type(exc).__name__}: {exc})", file=sys.stderr)
         if fleet_watch.trusted(state, now_e):
             kicks = fleet_bridge_watchdog(state, now_e)
             out.update(fleet_watch.hub_conditions(
@@ -44805,6 +44839,12 @@ def _fleet_hub_show():
               f"{r['version'] or '?':<10} {'via ' + r['via'] if r['via'] else 'direct':<14}"
               f" seq {r['seq']} gaps {r['gaps']} lost {r['lost']}"
               + (f"  ({r['reason']})" if r["reason"] else ""))
+    for _k, x in sorted((state.get("foreign") or {}).items()):
+        print(f"  ! {x.get('name')} also reported "
+              + (f"via {x['via']}" if x.get("via") else "directly")
+              + f" ({x.get('n')} messages, last {fleet_watch.iso(x.get('rx') or 0)}) -- not "
+                "taken: that is not its way. If the node moved there: oaap fleet pair way "
+                f"{x.get('name')}" + (f" --via {x['via']}" if x.get("via") else ""))
     print("\nBridges:")
     kicks = _read_json_file(FLEET_KICKS) or {}
     for _k, b in sorted((state.get("bridges") or {}).items()):
@@ -45048,10 +45088,13 @@ FLEET_CMD_KEEP = 200
 
 
 def _fleet_cmd_entry(node):
-    """Through which entry the hub reaches `node`: the fleet service's last
-    word (`<via>/<node>`), else directly (the hub itself)."""
+    """Through which entry the hub reaches `node`: the hub's own record of
+    its way, else the fleet service's last word (`<via>/<node>`)."""
     st = _read_json_file(FLEET_STATE) or {}
     me = fleet_node_name()
+    way = _fleet_way(node)
+    if way is not None:
+        return way or me
     best = None
     for key, n in (st.get("nodes") or {}).items():
         if (n or {}).get("name") == node:
@@ -46232,10 +46275,15 @@ def _pair_view_write(d=None):
     me = fleet_node_name()
     hub, entry, node = d["hub"], d["entry"], d["node"]
     cfg = metrics_sender.load_config(METRICS_SENDER_DIR) or {}
-    nodes = []
+    nodes, foreign = [], []
     if has_profile("fleet-hub"):
         state = _read_json_file(FLEET_STATE)
         if isinstance(state, dict):
+            # a report on another way than the node's own, seen this day
+            foreign = [{"name": x.get("name"), "via": x.get("via") or "",
+                        "last": _pair_iso(x.get("rx") or 0)}
+                       for _k, x in sorted((state.get("foreign") or {}).items())
+                       if now - (x.get("rx") or 0) < 86400]
             offered = {n.get("name"): (n.get("alive") or {}).get("classes")
                        for n in (state.get("nodes") or {}).values()}
             nodes = [{"name": r["name"], "via": r["via"], "state": r["state"],
@@ -46263,6 +46311,7 @@ def _pair_view_write(d=None):
                             if isinstance(u, dict)})],
         "removed": {n: _pair_iso(t) for n, t in _pair_removed(d).items()},
         "nodes": nodes,
+        "foreign": foreign,
         "hubs": [{"name": n, "since": h.get("since"), "direct": bool(h.get("direct"))}
                  for n, h in sorted((entry.get("hubs") or {}).items())],
         "paired": [{"node": n, "hub": p.get("hub"), "at": p.get("at"),
@@ -46468,7 +46517,9 @@ def fleet_pair_public(req, now=None):
             _pair_can_be_entry()
             with _pair_tx() as d:
                 ans = fleet_pair.claim_entry(d["entry"], args, now, me, _pair_issue_operator,
-                                             f"mqtts://{load_external()}:8883")
+                                             f"mqtts://{load_external()}:8883",
+                                             lambda kid: _pair_revoke(
+                                                 kid, "the hub was coupled anew"))
             ca = _pair_broker_ca()
             if ca:
                 ans["ca"] = ca
@@ -46542,6 +46593,11 @@ def fleet_pair_code(node, via="", lan=False, replace=False, now=None, old_form=F
         d["hub"]["codes"] = [c for c in d["hub"].get("codes") or []
                              if c.get("expires", 0) > now] + [rec]
         (d["hub"].get("removed") or {}).pop(rec["node"], None)
+        ways = d["hub"].setdefault("ways", {})
+        # a code lives 15 minutes; the node then speaks within the hour
+        fleet_watch.plan_way(ways, rec["node"], "" if via == me else via, now,
+                             rec["expires"] + 3600)
+        _fleet_ways_write(ways)
     audit_fleet({"event": "pair.code", "node": rec["node"], "entry": via,
                  "replace": bool(replace),
                  "form": "OAAP-PAIR1" if old_form else "OAAP-COUPLE1"})
@@ -46666,9 +46722,11 @@ def fleet_pair_remove(node, now=None):
         raise fleet_pair.Refusal("Ungültiger Name.")
     me = fleet_node_name()
     state = _read_json_file(FLEET_STATE) or {}
-    via = next((n.get("via") or "" for n in (state.get("nodes") or {}).values()
-                if n.get("name") == node), None)
     d0 = _pair_load()
+    via = _fleet_way(node, d0)
+    if via is None:
+        via = next((n.get("via") or "" for n in (state.get("nodes") or {}).values()
+                    if n.get("name") == node), None)
     if via is None:
         via = next((c.get("entry") for c in reversed(d0["hub"].get("codes") or [])
                     if c.get("node") == node), "")
@@ -46798,17 +46856,40 @@ def fleet_pair_unpair():
     return f"Kopplung gelöst; {told}. Die Warteschlange bleibt."
 
 
-def fleet_pair_offer(now=None):
-    """An entry offer -> (text, expiry)."""
+def fleet_pair_way(node, via="", now=None):
+    """The operator names a node's way (a node moved by hand). -> sentence."""
+    _pair_need_hub()
     now = now or time.time()
+    node, via = (node or "").strip().lower(), (via or "").strip()
+    if not fleet_pair.NODE_RE.match(node) or (via and not fleet_pair.NODE_RE.match(via)):
+        raise fleet_pair.Refusal("Ungültiger Name.")
+    if via == fleet_node_name():
+        via = ""
+    with _pair_tx() as d:
+        ways = d["hub"].setdefault("ways", {})
+        ways[node] = {"via": via, "at": int(now)}
+        _fleet_ways_write(ways)
+    audit_fleet({"event": "pair.way", "node": node, "via": via})
+    return (f"Knoten {node} gilt ab jetzt nur noch "
+            + (f"über den Eingang {via}." if via else "auf dem direkten Weg."))
+
+
+def fleet_pair_offer(replace="", now=None):
+    """An entry offer -> (text, expiry). `replace`: a hub coupled here that
+    may take it to renew its coupling."""
+    now = now or time.time()
+    replace = (replace or "").strip()
+    if replace and (replace == fleet_node_name()
+                    or replace not in (_pair_load()["entry"].get("hubs") or {})):
+        raise fleet_pair.Refusal(f"Eine Zentrale '{replace}' ist hier nicht gekoppelt.")
     place, _h, _b = _pair_self_place(False)
     me = fleet_node_name()
     text, rec = fleet_pair.make_entry_offer(me, place["https"], place["broker"],
-                                            place["fp"], now)
+                                            place["fp"], now, replace=replace)
     with _pair_tx() as d:
         d["entry"]["offers"] = [o for o in d["entry"].get("offers") or []
                                 if o.get("expires", 0) > now] + [rec]
-    audit_fleet({"event": "pair.offer"})
+    audit_fleet({"event": "pair.offer", **({"replace": replace} if replace else {})})
     return text, rec["expires"]
 
 
@@ -46826,7 +46907,7 @@ def fleet_pair_job(req, role, actor):
             return (True, f"Code für {rec['node']} erzeugt, gültig bis "
                           f"{time.strftime('%H:%M', time.localtime(rec['expires']))}.", text)
         if op == "offer":
-            text, exp = fleet_pair_offer()
+            text, exp = fleet_pair_offer(str(a.get("replace") or ""))
             return (True, "Angebot als Eingang erzeugt, gültig bis "
                           f"{time.strftime('%H:%M', time.localtime(exp))}.", text)
         if op == "entry":
@@ -46855,7 +46936,7 @@ def _pair_read_text(src):
 
 
 def cmd_fleet_pair(args):
-    """`oaap fleet pair show|code|offer|entry|apply|classes|unpair|remove`."""
+    """`oaap fleet pair show|code|offer|entry|apply|classes|unpair|remove|way`."""
     act = args.action
     classes = ([c.strip() for c in args.classes.split(",") if c.strip()]
                if getattr(args, "classes", None) else None)
@@ -46880,7 +46961,9 @@ def cmd_fleet_pair(args):
                       "Flotte -> Kopplung. Valid 15 minutes, once.", file=sys.stderr)
             return
         if act == "offer":
-            text, _exp = fleet_pair_offer()
+            if bool(args.label) != bool(args.replace):
+                die("fleet pair offer [<hub> --replace]  -- a hub coupled here, to renew it")
+            text, _exp = fleet_pair_offer(args.label or "")
             if args.out:
                 fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -46906,11 +46989,15 @@ def cmd_fleet_pair(args):
         if act == "remove":
             print(fleet_pair_remove(args.label or die("fleet pair remove <node>")))
             return
+        if act == "way":
+            print(fleet_pair_way(args.label or die("fleet pair way <node> [--via <entry>]"),
+                                 args.via or ""))
+            return
     except fleet_pair.Refusal as exc:
         die(str(exc))
-    die("fleet pair: show | code <node> [--via <entry>] [--lan] [--replace] | offer | "
-        "entry <file> | apply <file> [--classes ...] | classes --classes ... | unpair | "
-        "remove <node>")
+    die("fleet pair: show | code <node> [--via <entry>] [--lan] [--replace] | "
+        "offer [<hub> --replace] | entry <file> | apply <file> [--classes ...] | classes --classes ... | unpair | "
+        "remove <node> | way <node> [--via <entry>]")
 
 
 # ------------------------------------------- tenant asset universe (RFC-0088)
@@ -48868,7 +48955,11 @@ def rehearsal_review(reg, source, new_name, code_from="", archive="", days=0):
     want = code_from or rehearsal_code_default(local_src)
     code_key, code = find_instance(reg, tenant, want)
     if code is None:
+        # a bare registry key, too -- but only of this tenant: another's test
+        # instance is no code to run here, and its name is not told (CS 1332)
         code_key, code = want, (reg.get("instances") or {}).get(want)
+        if code is not None and resolve_tenant(code.get("tenant")) != tenant:
+            code = None
     if code is None:
         raise RehearsalRefused(
             f"no test instance '{want}' in this tenant — name it with "
@@ -57986,7 +58077,7 @@ def build_parser():
     pf.add_argument("action", choices=["issue", "list", "revoke", "show", "twin",
                                        "count", "pseudonym", "names", "default",
                                        "code", "offer", "entry", "apply", "classes",
-                                       "unpair", "remove",
+                                       "unpair", "remove", "way",
                                        # RFC-0089 'command'
                                        "enable", "disable", "accept", "refuse", "key",
                                        "add", "send", "run", "link", "unlink"])
@@ -58011,14 +58102,15 @@ def build_parser():
                     help="for 'command send': 'node' (default) or 'tenant:<label>' -- the "
                          "node refuses an instance outside that tenant (RFC-0089 stage 3)")
     pf.add_argument("--via", default="",
-                    help="for 'pair code': the entry the node sends through (default: "
-                         "this hub directly, RFC-0085 stage 3); for 'command send': the "
+                    help="for 'pair code' and 'pair way': the entry the node sends through "
+                         "(default: this hub directly, RFC-0085 stage 3); for 'command send': the "
                          "entry to publish through (default: where the node was last seen)")
     pf.add_argument("--lan", action="store_true",
                     help="for 'pair code' (direct): the node sits in this hub's LAN and "
                          "connects to its LAN address")
     pf.add_argument("--replace", action="store_true",
-                    help="for 'pair code': the node was reinstalled; its old key goes")
+                    help="for 'pair code': the node was reinstalled; its old key goes; for "
+                         "'pair offer <hub>': that hub, coupled here, may couple anew")
     pf.add_argument("--old-form", dest="old_form", action="store_true",
                     help="for 'pair code': write OAAP-PAIR1 instead of an OAAP-COUPLE1 "
                          "ticket (a node older than 0.1.486 reads only that)")

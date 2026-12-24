@@ -138,7 +138,17 @@ ok("ohne Antwort vor Ablauf: wartet", fc.view(sent, {}, NOW + 60)[0]["state"] ==
 ok("ohne Antwort nach Ablauf: keine Antwort (nie abgelehnt)",
    fc.view(sent, {}, NOW + 3600)[0]["state"] == "keine Antwort")
 ok("mit Antwort: ihr Zustand und Text",
-   fc.view(sent, {c["id"]: {"state": "done", "text": "Version 1"}}, NOW)[0]["text"] == "Version 1")
+   fc.view(sent, {c["id"]: {"node": c["node"], "state": "done", "text": "Version 1"}},
+           NOW)[0]["text"] == "Version 1")
+# CS 1332: die Kennung allein reicht nicht -- nur der gefragte Knoten, auf
+# dem Weg des Kommandos (oder direkt am eigenen Broker), antwortet
+def seen(node, via):
+    a = {c["id"]: {"node": node, "via": via, "state": "done", "text": "x"}}
+    _s, ev = fc.settle(sent, a, NOW + 60)
+    return fc.view(sent, a, NOW + 60)[0]["state"], len(ev)
+ok("Antwort über den Eingang des Kommandos zählt", seen(c["node"], "oaap-demo") == ("done", 1))
+ok("Antwort eines anderen Knotens zählt nicht", seen("anderer", "oaap-demo") == ("wartet", 0))
+ok("Antwort über einen anderen Eingang zählt nicht", seen(c["node"], "fremd") == ("wartet", 0))
 
 print("\n=== Broker-Rechte ===")
 node = {"kind": "node", "node": "oaap-test"}
@@ -318,7 +328,8 @@ with tempfile.TemporaryDirectory() as tmp:
        ans.get(c_b["id"], {}).get("state") == "done" and ans[c_b["id"]]["data"]["bytes"] == 10 ** 9
        and not s.load_pending(cdir), ans)
     ok("die Zentrale zeigt den letzten Stand (erledigt)",
-       fc.view([dict(c_b, entry="x")], {c_b["id"]: ans[c_b["id"]]}, NOW + 400)[0]["state"] == "done")
+       fc.view([dict(c_b, entry="x")], {c_b["id"]: dict(
+           ans[c_b["id"]], node=c_b["node"])}, NOW + 400)[0]["state"] == "done")
     ans = send(now=NOW + 400)
     ok("nie ein drittes Mal", ans == {}, ans)
     backup["state"] = "running"

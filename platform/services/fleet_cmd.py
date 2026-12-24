@@ -313,6 +313,16 @@ def ping(version, uptime, now):
 
 # --------------------------------------------------------------- the hub's view
 
+def answer_of(c, answers):
+    """The answer to this command, or {}: only from the node it went to, on
+    the way it went (directly, "", is the node's own login at this broker).
+    An id alone would let one entry answer for another's node (CS 1332)."""
+    a = (answers or {}).get(c.get("id")) or {}
+    if a.get("node") != c.get("node") or (a.get("via") or "") not in ("", c.get("entry")):
+        return {}
+    return a
+
+
 def view(sent, answers, now):
     """The hub's list: each sent command with its last state. No answer
     before expiry is „wartet“, after it „keine Antwort“ -- never refused
@@ -321,7 +331,7 @@ def view(sent, answers, now):
     for c in sent or []:
         # the fleet service keeps the last 200 answers of all nodes; the
         # copy in the sent list (settle) outlives them (§11, L3)
-        a = (answers or {}).get(c.get("id")) or c.get("answer") or {}
+        a = answer_of(c, answers) or c.get("answer") or {}
         exp = parse_iso(c.get("expires")) or 0
         if a.get("state") in STATES:
             st = a["state"]
@@ -369,7 +379,7 @@ def settle(sent, answers, now):
             out.append(c)
             continue
         c = dict(c)
-        a = (answers or {}).get(c.get("id")) or {}
+        a = answer_of(c, answers)
         have = c.get("answer") or {}
         if a.get("state") in STATES:
             new = {k: a[k] for k in ANSWER_FIELDS if k in a}

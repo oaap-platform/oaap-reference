@@ -28,6 +28,7 @@ Registry.
 
 Aufruf: python3 test/test_rehearsal_data.py
 """
+import json
 import argparse
 import contextlib
 import datetime
@@ -194,6 +195,19 @@ ok("eine Codequelle, die es nicht gibt", "--code-from" in err, err)
 err = refused(m.rehearsal_review, reg, "crm", "probe", code_from="crm")
 ok("eine Codequelle, die keine Testinstanz ist",
    "not a test instance" in err, err)
+
+# CS 1332: die Testinstanz eines anderen Mandanten ist keine Codequelle --
+# auch nicht unter ihrem vollen Schluessel, und ihr Name wird nicht verraten
+fremd = json.loads(json.dumps(reg["instances"]["crm-test"]))
+fremd["tenant"] = "t-anders"
+reg["instances"]["anders--crm-test"] = fremd
+m.save_registry(reg)
+err = refused(m.rehearsal_review, reg, "crm", "probe", code_from="anders--crm-test")
+ok("die Testinstanz eines anderen Mandanten: dieselbe Antwort wie „gibt es nicht“",
+   err == refused(m.rehearsal_review, reg, "crm", "probe", code_from="gibt-es-nicht--x").replace(
+       "gibt-es-nicht--x", "anders--crm-test") and "no test instance" in err, err)
+del reg["instances"]["anders--crm-test"]
+m.save_registry(reg)
 
 leer = tempfile.mkdtemp(prefix="oaap-empty-archives-")
 m.backup_archive_dir = lambda: leer

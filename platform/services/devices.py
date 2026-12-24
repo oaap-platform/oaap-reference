@@ -230,7 +230,7 @@ def _new_session(device, now):
     return token
 
 
-def new_device(store, entry, name, key_b64, tenant, now, home=""):
+def new_device(store, entry, name, key_b64, tenant, now, home="", uid=""):
     """Pair: a device record under the code's person, and its first
     token. Returns (device, token) or raises ValueError."""
     load_device_key(key_b64)
@@ -238,7 +238,8 @@ def new_device(store, entry, name, key_b64, tenant, now, home=""):
     did = secrets.token_hex(6)
     while did in ids:
         did = secrets.token_hex(6)
-    dev = {"id": did, "user": entry["user"], "tenant": tenant or "", "host": entry["host"],
+    # `uid`: the person's immutable id; the name may be given away later
+    dev = {"id": did, "user": entry["user"], "uid": uid or "", "tenant": tenant or "", "host": entry["host"],
            "home": home or "", "name": clean_name(name) or "Handy", "by": entry.get("by", ""),
            "created": now, "last_seen": now, "key": key_b64, "ts_last": 0,
            "passkey": None, "challenge": None, "revoked": False}
@@ -300,6 +301,17 @@ def revoke(store, device_id, by, now):
         dev.update(revoked=True, revoked_by=by, revoked_ts=now, session=None, challenge=None,
                    push=None)
     return dev
+
+
+def end_users(store, names, by, now):
+    """Separate every phone of these accounts and drop their open codes
+    (the account is deleted) -> the phones that were still paired."""
+    names = set(names)
+    store["codes"] = [c for c in store["codes"] if c.get("user") not in names]
+    ended = [d for d in store["devices"] if d.get("user") in names and not d.get("revoked")]
+    for d in ended:
+        revoke(store, d["id"], by, now)
+    return ended
 
 
 def public(dev):

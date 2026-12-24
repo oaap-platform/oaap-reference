@@ -41,6 +41,7 @@ import calendar
 import hashlib
 import json
 import os
+import re
 import signal
 import threading
 import time
@@ -73,11 +74,14 @@ SUBSCRIPTIONS = [f"{ROOT}/+/alive", f"{ROOT}/+/status", f"{ROOT}/+/broker",
                  # RFC-0089: the nodes' answers to the hub's commands
                  f"{ROOT}/+/cmd/+", f"{VIA}/+/+/cmd/+"]
 COMMANDS_KEEP = 200
+NODE_RE = re.compile(r"[a-z0-9][a-z0-9-]{1,39}")     # = mqtt_acl.NODE_RE
+WAYS = os.path.join(DIR, "ways.json")          # written by the host (appctl)
+FOREIGN_KEEP = 50
 
 lock = threading.Lock()
 state = {"v": 1, "started": int(time.time()), "written": 0, "connected": False,
          "messages": 0, "bad": 0, "nodes": {}, "bridges": {}, "brokers": {}, "events": [],
-         "sink": {}, "commands": {}}
+         "sink": {}, "commands": {}, "foreign": {}}
 dirty = True
 # What waits for the twin (fleet_sink): new status documents, metric points.
 pending = {"status": {}, "points": []}
@@ -91,7 +95,7 @@ def load_previous():
             old = json.load(f)
     except (OSError, ValueError):
         return
-    for k in ("nodes", "bridges", "brokers", "events", "sink", "commands"):
+    for k in ("nodes", "bridges", "brokers", "events", "sink", "commands", "foreign"):
         if isinstance(old.get(k), type(state[k])):
             state[k] = old[k]
     # a bridge record without its entry and hub is of an older build
@@ -168,6 +172,55 @@ def _alive(key, name, via, payload, now):
     n["rx"] = now
 
 
+# CS 1332: which way each node speaks -- {name: [via, ...]}, from the host.
+# An entry's bridge carries what its broker holds; that a node really sits
+# behind it is the hub's record, not the topic's claim.
+_ways = {"mark": None, "by": {}}
+
+
+def _drop(key):
+    state["nodes"].pop(key, None)
+    pending["status"].pop(key, None)
+    try:
+        os.remove(os.path.join(DIR, "status", key.replace("/", "__") + ".json"))
+    except OSError:
+        pass
+
+
+def load_ways():
+    """Read ways.json when it changed, and drop what the record rules out."""
+    try:
+        st = os.stat(WAYS)
+        mark = (st.st_mtime_ns, st.st_size, st.st_ino)
+        if mark == _ways["mark"]:
+            return
+        with open(WAYS, encoding="utf-8") as f:
+            by = json.load(f)["ways"]
+        by = {str(k): [str(v) for v in vs] for k, vs in by.items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return                      # none yet, or half a file: the last one holds
+    _ways.update(mark=mark, by=by)
+    for key, n in list(state["nodes"].items()):
+        if not _allowed(n.get("name") or key, n.get("via") or ""):
+            _drop(key)
+    for name, b in list(state["brokers"].items()):
+        if not _allowed(name, (b or {}).get("via") or ""):
+            del state["brokers"][name]
+    for key, x in list(state["foreign"].items()):
+        if x.get("via", "") in by.get(x.get("name"), []):
+            del state["foreign"][key]
+
+
+def _allowed(name, via):
+    """May `name` speak through `via`? By the host's record; for a name it
+    does not know yet, the first way seen."""
+    ways = _ways["by"].get(name)
+    if ways is not None:
+        return via in ways
+    seen = {n.get("via") or "" for n in state["nodes"].values() if n.get("name") == name}
+    return not seen or via in seen
+
+
 def handle(topic, raw, now):
     """One message -> state. Returns False for a message it cannot place."""
     p = topic.split("/")
@@ -183,7 +236,17 @@ def handle(topic, raw, now):
         via, name, rest = p[1], p[2], p[3:]
     else:
         return False
+    if not NODE_RE.fullmatch(name) or (via and not NODE_RE.fullmatch(via)):
+        return False
     key = f"{via}/{name}" if via else name
+    load_ways()
+    if not _allowed(name, via):
+        fo = state.setdefault("foreign", {})
+        x = fo.setdefault(key, {"name": name, "via": via, "since": now, "n": 0})
+        x["n"], x["rx"] = int(x["n"]) + 1, now
+        for old in sorted(fo, key=lambda k: fo[k].get("rx", 0))[:-FOREIGN_KEEP]:
+            del fo[old]
+        return False
     cls = rest[0]
     if cls == "events":
         try:
@@ -210,6 +273,9 @@ def handle(topic, raw, now):
                 "accepted", "refused", "done", "failed"):
             return False
         cm = state.setdefault("commands", {})
+        have = cm.get(rest[1])
+        if have and (have.get("node"), have.get("via") or "") != (name, via):
+            return False            # another node's command
         cm[rest[1]] = {"node": name, "via": via, "rx": now,
                        **{k: payload[k] for k in ("state", "at", "text", "data") if k in payload}}
         for old in sorted(cm, key=lambda k: cm[k].get("rx", 0))[:-COMMANDS_KEEP]:

@@ -130,9 +130,10 @@ def _check_place(https, broker, fp):
         raise Refusal("Das HTTPS-Zertifikat dieses Knotens ließ sich nicht lesen.")
 
 
-def make_entry_offer(entry, https, broker, fp, now, address=""):
+def make_entry_offer(entry, https, broker, fp, now, address="", replace=""):
     """-> (text, record to keep at the entry). The token is in the text
-    only; the entry keeps its digest."""
+    only; the entry keeps its digest. `replace`: the hub, already known here,
+    that may take this offer to renew its coupling (claim_entry)."""
     _check_place(https, broker, fp)
     token = secrets.token_urlsafe(24)
     obj = {"v": 1, "type": "entry-offer", "entry": entry, "https": https,
@@ -140,7 +141,8 @@ def make_entry_offer(entry, https, broker, fp, now, address=""):
            "expires": _iso(now + TTL)}
     if address:
         obj["address"] = address
-    return encode(obj), {"token": digest(token), "expires": int(now + TTL)}
+    return encode(obj), {"token": digest(token), "expires": int(now + TTL),
+                         **({"replace": replace} if replace else {})}
 
 
 def make_node_code(hub, entry, place, secret, node, now, replace=False,
@@ -239,6 +241,17 @@ def claim_node(state, body, now, self_name, active_keys, issue, revoke):
     if old and not obj.get("replace"):
         raise Refusal(f"Ein Knoten '{node}' ist hier schon gekoppelt. An der Zentrale "
                       "einen Code „als Ersatz“ erzeugen, wenn er neu installiert wurde.")
+    # CS 1332: "als Ersatz" is a word about the hub's OWN nodes. An entry may
+    # serve several hubs, and a key made here by hand or through another hub
+    # is not this one's to replace -- only the entry's operator takes it back.
+    # (An entry that is its own hub is that operator.)
+    if hub != self_name:
+        own = set(active_keys(node, KEY_LABEL + hub))
+        if any(k not in own for k in old):
+            raise Refusal(f"Den Knoten '{node}' hat hier nicht die Zentrale {hub} "
+                          "gekoppelt; ersetzen kann sie ihn nicht. Am Eingang erst seinen "
+                          "Schlüssel widerrufen ('oaap key list', 'oaap key revoke'), dann "
+                          "einen neuen Code erzeugen.")
     for kid in old:
         revoke(kid)
     kid, secret = issue(node, hub)
@@ -250,11 +263,16 @@ def claim_node(state, body, now, self_name, active_keys, issue, revoke):
             "broker": obj["broker"], "hub": hub, "entry": self_name}
 
 
-def claim_entry(state, body, now, self_name, issue_operator, broker):
+def claim_entry(state, body, now, self_name, issue_operator, broker, revoke=None):
     """The entry judges the hub's call with an entry offer (POST
     /fleet/pair/entry). `state["offers"]`: [{token, expires}].
     `issue_operator(hub)` -> (key id, secret). Returns the answer with the
-    operator key and the pairing secret."""
+    operator key and the pairing secret.
+
+    A hub this entry already knows keeps its secret unless the offer was made
+    for exactly that hub (`replace`): whoever holds a plain offer names the
+    hub himself, and could otherwise take over another hub's coupling
+    (CS 1332). `revoke(kid)` ends the replaced hub's operator key."""
     token = str(body.get("token", ""))
     hub = str(body.get("hub", ""))
     if not NODE_RE.match(hub):
@@ -267,7 +285,16 @@ def claim_entry(state, body, now, self_name, issue_operator, broker):
         raise Refusal("Das Angebot ist ungültig, abgelaufen oder schon benutzt. Am "
                       "Eingang ein neues erzeugen.")
     state["offers"].remove(offer)
+    if hub == self_name:
+        raise Refusal("So heißt dieser Eingang selbst.")
+    known = (state.get("hubs") or {}).get(hub) or {}
+    if known and offer.get("replace") != hub:
+        raise Refusal(f"Eine Zentrale '{hub}' ist hier schon gekoppelt. Soll sie neu "
+                      f"gekoppelt werden, am Eingang ein Angebot für den Ersatz von {hub} "
+                      "erzeugen.")
     kid, op_secret = issue_operator(hub)
+    if revoke and known.get("operator") and known["operator"] != kid:
+        revoke(known["operator"])
     pair_secret = secrets.token_urlsafe(32)
     hubs = state.setdefault("hubs", {})
     hubs[hub] = {"secret": pair_secret, "since": _iso(now), "operator": kid}

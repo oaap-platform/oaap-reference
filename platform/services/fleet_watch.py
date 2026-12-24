@@ -137,6 +137,64 @@ def entry_held(state, via, now):
     return {str(x) for x in (b.get("held") or []) if isinstance(x, str)}
 
 
+def update_ways(ways, nodes, now):
+    """CS 1332: through which entry each node speaks -> (ways, changed).
+
+    `ways` {name: {"via", "at", "next"?}} is the hub's own record, `nodes` the
+    fleet service's rows. An entry forwards whatever its broker holds, so the
+    topic alone does not prove that a node sits behind it: the first way a
+    name is seen on is kept, and another one is taken only when the operator
+    made a code for it (`next`, until the node really speaks there) or named
+    it (`oaap fleet pair way`). A hub from before this record starts with the
+    newest way of each node, as it judged until then."""
+    out, changed = {k: dict(v) for k, v in (ways or {}).items() if isinstance(v, dict)}, False
+    rows = {}
+    for n in (nodes or {}).values():
+        if isinstance(n, dict) and n.get("name"):
+            rows.setdefault(n["name"], []).append(n)
+    for name, ns in rows.items():
+        if name not in out:
+            best = max(ns, key=lambda n: n.get("rx") or 0)
+            out[name] = {"via": best.get("via") or "", "at": int(now)}
+            changed = True
+    for name, w in out.items():
+        nx = w.get("next")
+        if not isinstance(nx, dict):
+            continue
+        spoke = any((n.get("via") or "") == nx.get("via")
+                    and (parse_t((n.get("alive") or {}).get("t")) or 0) >= nx.get("at", 0) - 120
+                    for n in rows.get(name) or [])
+        if spoke:
+            out[name] = {"via": nx.get("via") or "", "at": int(now)}
+            changed = True
+        elif now > nx.get("until", 0):
+            del w["next"]
+            changed = True
+    return out, changed
+
+
+def plan_way(ways, name, via, now, until):
+    """The operator made a code for `name` through `via`: the node may appear
+    there until `until`; its present way holds until it does. A name with no
+    way yet gets this one. Changes `ways` in place."""
+    w = ways.get(name)
+    if not isinstance(w, dict):
+        ways[name] = {"via": via, "at": int(now)}
+    elif w.get("via") == via:
+        w.pop("next", None)
+    else:
+        w["next"] = {"via": via, "at": int(now), "until": int(until)}
+
+
+def allowed_ways(ways):
+    """{name: [via, ...]} -- what the fleet service holds messages to."""
+    out = {}
+    for name, w in sorted((ways or {}).items()):
+        nx = w.get("next") or {}
+        out[name] = [w.get("via") or ""] + ([nx.get("via") or ""] if nx else [])
+    return out
+
+
 def view(state, now, me=None, removed=None):
     """[{name, via, state, age, version, seq, gaps, lost, reason, owner}]
     sorted -- what `oaap fleet hub show` prints and what the conditions use.

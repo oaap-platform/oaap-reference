@@ -78,12 +78,12 @@ ok("trim: ohne Besitzer wie bisher die letzten keep", fc.trim(ops, 3) == ops[-3:
 
 C1 = {"id": "c-20261220-00000001", "node": "n", "verb": "backup.tenant", "for": "t-k",
       "issued": fc.iso(NOW), "expires": fc.iso(NOW + 900), "args": {"tenant": "vuebung"}}
-s1, ev = fc.settle([C1], {C1["id"]: {"state": "accepted", "at": "x1", "text": "läuft"}}, NOW + 60)
+s1, ev = fc.settle([C1], {C1["id"]: {"node": C1["node"], "state": "accepted", "at": "x1", "text": "läuft"}}, NOW + 60)
 ok("settle: neue Antwort -> ein Ereignis, Kopie in der Liste",
    ev and ev[0][1] == "accepted" and s1[0]["answer"]["state"] == "accepted", (ev, s1))
-s2, ev = fc.settle(s1, {C1["id"]: {"state": "accepted", "at": "x1", "text": "läuft"}}, NOW + 120)
+s2, ev = fc.settle(s1, {C1["id"]: {"node": C1["node"], "state": "accepted", "at": "x1", "text": "läuft"}}, NOW + 120)
 ok("settle: dieselbe Antwort noch einmal -> nichts", ev == [] and s2 == s1, ev)
-s3, ev = fc.settle(s2, {C1["id"]: {"state": "done", "at": "x2", "text": "0.2 GB"}}, NOW + 180)
+s3, ev = fc.settle(s2, {C1["id"]: {"node": C1["node"], "state": "done", "at": "x2", "text": "0.2 GB"}}, NOW + 180)
 ok("settle: angenommen -> erledigt ist ein neues Ereignis",
    [e[1] for e in ev] == ["done"] and s3[0]["answer"]["text"] == "0.2 GB", ev)
 C2 = dict(C1, id="c-20261220-00000002")
@@ -94,7 +94,7 @@ ok("settle: nach dem Ablauf einmal „keine Antwort“", [e[1] for e in ev] == [
    and s5[0].get("silent"), ev)
 s6, ev = fc.settle(s5, {}, NOW + 5000)
 ok("settle: „keine Antwort“ nur einmal", ev == [], ev)
-s7, ev = fc.settle(s6, {C2["id"]: {"state": "done", "at": "x3"}}, NOW + 6000)
+s7, ev = fc.settle(s6, {C2["id"]: {"node": C2["node"], "state": "done", "at": "x3"}}, NOW + 6000)
 ok("settle: eine späte Antwort nach „keine Antwort“ wird noch festgehalten",
    [e[1] for e in ev] == ["done"], ev)
 rows = fc.view(s3, {}, NOW + 99999)
@@ -180,8 +180,8 @@ CB = {"id": "c-20261220-0000000b", "node": "knoten-a", "verb": "ping", "by": "jo
       "issued": fc.iso(NOW), "expires": fc.iso(NOW + 900), "args": {}}
 a._write_json_private(a.FLEET_CMD_SENT, [CA, CB])
 a._write_json_private(a.FLEET_STATE, {"nodes": {}, "commands": {
-    CA["id"]: {"state": "refused", "at": "t1", "text": "nicht freigegeben"},
-    CB["id"]: {"state": "done", "at": "t2", "text": "Version 0.1.527"}}})
+    CA["id"]: {"node": CA["node"], "state": "refused", "at": "t1", "text": "nicht freigegeben"},
+    CB["id"]: {"node": CB["node"], "state": "done", "at": "t2", "text": "Version 0.1.527"}}})
 AUD.clear()
 TA.clear()
 ok("L2: zwei neue Antworten festgehalten", a.fleet_command_settle(NOW + 60) == 2)

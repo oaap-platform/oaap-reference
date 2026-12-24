@@ -2274,7 +2274,7 @@ STORE_SOURCES_BODY = """
             entfernen geht.</p>
           {% endif %}
           <form method="post" action="/store/sources" style="margin:.8rem 0 0"
-                onsubmit="return confirm('Quelle {{ s.id }} entfernen?')">
+                data-ask="Quelle {{ s.id }} entfernen?" onsubmit="return confirm(this.dataset.ask)">
             <input type="hidden" name="op" value="remove">
             <input type="hidden" name="source_id" value="{{ s.id }}">
             <input type="hidden" name="confirm" value="{{ s.id }}">
@@ -4549,7 +4549,7 @@ INSTANCE_EDIT_BODY = """
        Hierher gehört ein <em>eigener</em> Name (z. B. eine Produkt-Domain).</p>
     <button>Hauptnamen speichern</button>
     {% if i.address and not i.aliases %}<button name="op" value="remove" class="secondary"
-        onclick="return confirm('Hauptnamen {{ i.address }} wirklich entfernen? Dieser Name kann in ausgelieferte Software eingebaut sein — er ist danach sofort nicht mehr erreichbar. Die automatische Adresse bleibt bestehen.')">Hauptnamen entfernen</button>{% endif %}
+        data-ask="Hauptnamen {{ i.address }} wirklich entfernen? Dieser Name kann in ausgelieferte Software eingebaut sein — er ist danach sofort nicht mehr erreichbar. Die automatische Adresse bleibt bestehen." onclick="return confirm(this.dataset.ask)">Hauptnamen entfernen</button>{% endif %}
   </form>
   {% if i.address %}
   <h3>Aliasse</h3>
@@ -5288,7 +5288,7 @@ INSTANCE_EDIT_BODY = """
         {% if not a.running %}
         <form method="post" action="/instances/{{ i.key }}/artifact-delete"
               style="display:inline"
-              onsubmit="return confirm('{{ a.file }} endgültig löschen? Auf dieses Paket kann danach nicht mehr zurückgesetzt werden.');">
+              data-ask="{{ a.file }} endgültig löschen? Auf dieses Paket kann danach nicht mehr zurückgesetzt werden." onsubmit="return confirm(this.dataset.ask)">
           <input type="hidden" name="tab" value="deployment">
           <input type="hidden" name="artifact" value="{{ a.file }}">
           <button class="secondary">Löschen</button>
@@ -8053,7 +8053,7 @@ Plattform: durchgelassen, abgewiesen, gebremst. Was die App selbst antwortet, z�
 <td>{% if c.usage %}{% for api, u in c.usage.items() %}<code>{{ api }}</code> {{ u.passed }}{% if u.refused %} · abgewiesen {{ u.refused }}{% endif %}{% if u.limited %} · gebremst {{ u.limited }}{% endif %}<br>{% endfor %}{% else %}<span class="muted">keine</span>{% endif %}
 {% if c.last_refusal %}<br><span class="muted">zuletzt abgewiesen {{ c.last_refusal.at[:16]|replace('T',' ') }}: {{ c.last_refusal.text }}</span>{% endif %}</td>
 <td><form method="post" action="/interfaces/app/{{ name }}/clients/{{ c.label }}/rate"><input name="rate" value="{{ c.rate }}" size="5"> / Min. <button class="btn secondary">Setzen</button></form></td>
-<td><form method="post" action="/interfaces/app/{{ name }}/clients/{{ c.label }}/remove" onsubmit="return confirm('Abo {{ c.label }} entfernen? Seine Schlüssel gelten sofort nicht mehr.')"><button class="btn secondary">Entfernen</button></form></td></tr>
+<td><form method="post" action="/interfaces/app/{{ name }}/clients/{{ c.label }}/remove" data-ask="Abo {{ c.label }} entfernen? Seine Schlüssel gelten sofort nicht mehr." onsubmit="return confirm(this.dataset.ask)"><button class="btn secondary">Entfernen</button></form></td></tr>
 {% endfor %}</table>{% else %}<p class="muted">Noch kein Abo. Ohne Abo erreicht diese Schnittstelle niemanden von außen.</p>{% endif %}
 </div>
 <div class="card"><h2>Neues Abo</h2>
@@ -21335,7 +21335,7 @@ Mensch beurteilen kann. Sie gehen nie von selbst, nur einzeln hier oder mit
 steht hier nicht.</p>
 {% if foreign %}<table><tr><th>Image</th><th>Größe</th><th>Gebaut</th><th>Hinweis</th><th></th></tr>
 {% for r in foreign %}<tr><td><code>{{ r.ref }}</code></td><td>{{ r.size }}</td><td>{{ r.created }}</td><td class="muted">{{ r.why if r.why and r.why.startswith("Grundlage") else "" }}</td>
-<td><form method="post" action="/platz/rmi" onsubmit="return confirm('{{ r.ref }} ({{ r.size }}) wirklich entfernen? Ein neuer Download kann lange dauern.')">
+<td><form method="post" action="/platz/rmi" data-ask="{{ r.ref }} ({{ r.size }}) wirklich entfernen? Ein neuer Download kann lange dauern." onsubmit="return confirm(this.dataset.ask)">
 <input type="hidden" name="ref" value="{{ r.ref }}"><button class="danger">Entfernen</button></form></td></tr>{% endfor %}
 </table>{% else %}<p>Keine.</p>{% endif %}
 </div>
@@ -23086,12 +23086,15 @@ FLEET_PAIR_BODY = """
       <td>{{ pair_state_text.get(n.state, n.state) }}{% if n.reason %} <span class="muted">({{ n.reason }})</span>{% endif %}
         {% if n.classes %}<br><span class="muted">bietet: {{ n.classes | join(", ") }}</span>{% endif %}</td>
       <td>{% if n.state != "removed" %}
-      <form method="post" action="/flotte/kopplung" style="display:inline" onsubmit="return confirm('Knoten {{ n.name }} entfernen? Sein Schlüssel am Eingang wird widerrufen.');">
+      <form method="post" action="/flotte/kopplung" style="display:inline" data-ask="Knoten {{ n.name }} entfernen? Sein Schlüssel am Eingang wird widerrufen." onsubmit="return confirm(this.dataset.ask)">
         <input type="hidden" name="op" value="remove"><input type="hidden" name="node" value="{{ n.name }}">
         <button class="danger">Entfernen</button></form>{% endif %}</td></tr>
   {% endfor %}
   </tbody></table>
   {% else %}<p class="muted">Noch kein Knoten hat sich gemeldet.</p>{% endif %}
+  {% for x in pv.foreign or [] %}<p class="warn">Unter dem Namen <strong>{{ x.name }}</strong> kamen auch Meldungen
+    {{ "über den Eingang " ~ x.via if x.via else "auf dem direkten Weg" }} (zuletzt {{ x.last }}). Sie werden nicht übernommen:
+    Das ist nicht der Weg dieses Knotens. Ist er dorthin umgezogen, eine neue Kopplungsdatei mit diesem Weg erzeugen.</p>{% endfor %}
 
   <h3>Eingänge</h3>
   {% set real = pv.entries | rejectattr("direct") | list %}
@@ -23117,6 +23120,9 @@ FLEET_PAIR_BODY = """
   {% if pv.paired %}<p>Durch Kopplung angemeldete Knoten: {% for p in pv.paired %}{{ p.node }} → {{ p.hub }}{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
   <form method="post" action="/flotte/kopplung">
     <input type="hidden" name="op" value="offer">
+    {% set known = pv.hubs | rejectattr("direct") | list %}
+    {% if known %}<p><label>Ersatz für <select name="replace"><option value="">– neue Zentrale –</option>
+      {% for h in known %}<option value="{{ h.name }}">{{ h.name }} (neu koppeln)</option>{% endfor %}</select></label></p>{% endif %}
     <button>Angebot für eine Zentrale erzeugen</button>
   </form>
 </div>
@@ -23211,7 +23217,9 @@ def fleet_pair_act():
         args = {"classes": request.form.getlist("classes")}
     elif op == "remove":
         args = {"node": (request.form.get("node") or "").strip().lower()[:40]}
-    elif op not in ("offer", "unpair"):
+    elif op == "offer":
+        args = {"replace": (request.form.get("replace") or "").strip()[:40]}
+    elif op != "unpair":
         return redirect("/flotte?err=" + quote("Diesen Schritt gibt es nicht."), code=303)
     rid = management_api.enqueue(mine, role, op, args, action="fleet-pair")
     return redirect(f"/flotte?job={rid}#kopplung", code=303)
@@ -23333,7 +23341,7 @@ FLEET_CMD_BODY = """
       {% for v in ["ping", "status.send", "backup.run", "reboot.cancel"] %}
         {% if n.accepts is not none and v in n.accepts %}
         <form method="post" action="/flotte/kommando" style="display:inline"
-          {% if v != "ping" and v != "status.send" %}onsubmit="return confirm('{{ cmd_text[v] }} auf {{ n.name }}?');"{% endif %}>
+          {% if v != "ping" and v != "status.send" %}data-ask="{{ cmd_text[v] }} auf {{ n.name }}?" onsubmit="return confirm(this.dataset.ask)"{% endif %}>
           <input type="hidden" name="op" value="send"><input type="hidden" name="node" value="{{ n.name }}">
           <input type="hidden" name="verb" value="{{ v }}">
           <button title="{{ cmd_help[v] }}">{{ cmd_text[v] }}</button>
@@ -23342,7 +23350,7 @@ FLEET_CMD_BODY = """
       {% endfor %}
       {% if n.accepts is not none and "reboot.plan" in n.accepts %}
         <details><summary>Neustart planen</summary>
-        <form method="post" action="/flotte/kommando" onsubmit="return confirm('Neustart auf {{ n.name }} planen?');">
+        <form method="post" action="/flotte/kommando" data-ask="Neustart auf {{ n.name }} planen?" onsubmit="return confirm(this.dataset.ask)">
           <input type="hidden" name="op" value="send"><input type="hidden" name="node" value="{{ n.name }}">
           <input type="hidden" name="verb" value="reboot.plan">
           <p><label>Wann (Uhr des Knotens) <input type="datetime-local" name="at" required></label></p>
@@ -23354,7 +23362,7 @@ FLEET_CMD_BODY = """
       {% set tv = cmd_tenant_verbs | select("in", n.accepts or []) | list %}
       {% if tv %}
         <details><summary>Mandant oder Instanz</summary>
-        <form method="post" action="/flotte/kommando" onsubmit="return confirm('Kommando an {{ n.name }} senden?');">
+        <form method="post" action="/flotte/kommando" data-ask="Kommando an {{ n.name }} senden?" onsubmit="return confirm(this.dataset.ask)">
           <input type="hidden" name="op" value="send"><input type="hidden" name="node" value="{{ n.name }}">
           <p><label>Kommando <select name="verb">
             {% for v in tv %}<option value="{{ v }}">{{ cmd_text[v] }}</option>{% endfor %}
@@ -23374,7 +23382,7 @@ FLEET_CMD_BODY = """
         <p class="muted">Nicht angenommen: {% for v in cmd_verbs if v not in n.accepts %}{{ cmd_text[v] }}{{ ", " if not loop.last }}{% endfor %}
         — freischalten kann nur der Knoten selbst.</p>
       {% endif %}
-      <form method="post" action="/flotte/kommando" onsubmit="return confirm('Kommandoschlüssel für {{ n.name }} entfernen? Verknüpfungen von Mandanten zu diesem Knoten werden mit gelöst.');">
+      <form method="post" action="/flotte/kommando" data-ask="Kommandoschlüssel für {{ n.name }} entfernen? Verknüpfungen von Mandanten zu diesem Knoten werden mit gelöst." onsubmit="return confirm(this.dataset.ask)">
         <input type="hidden" name="op" value="key-remove"><input type="hidden" name="node" value="{{ n.name }}">
         <button class="secondary" title="Die Zentrale vergisst den Schlüssel; sie kann diesem Knoten danach nichts mehr senden.">Schlüssel entfernen</button>
       </form>
@@ -23530,7 +23538,7 @@ FLEET_SVC_BODY = """
   <p class="muted">Der Knoten hat für diesen Mandanten noch nichts freigegeben{% if l.seen is none %} (oder noch nichts gemeldet){% endif %}.</p>
   {% else %}
   {% if "backup.tenant" in l.verbs %}
-  <form method="post" action="/flotte/kommando" style="display:inline" onsubmit="return confirm('{{ l.tenant }} auf {{ l.node }} jetzt sichern?');">
+  <form method="post" action="/flotte/kommando" style="display:inline" data-ask="{{ l.tenant }} auf {{ l.node }} jetzt sichern?" onsubmit="return confirm(this.dataset.ask)">
     <input type="hidden" name="op" value="service"><input type="hidden" name="node" value="{{ l.node }}">
     <input type="hidden" name="tenant" value="{{ l.tenant }}"><input type="hidden" name="verb" value="backup.tenant">
     <button title="{{ cmd_help['backup.tenant'] }}">Mandant sichern</button>
@@ -23538,7 +23546,7 @@ FLEET_SVC_BODY = """
   {% endif %}
   {% set iv = l.verbs | reject("equalto", "backup.tenant") | list %}
   {% if iv %}
-  <form method="post" action="/flotte/kommando" onsubmit="return confirm('Kommando an {{ l.node }} senden?');">
+  <form method="post" action="/flotte/kommando" data-ask="Kommando an {{ l.node }} senden?" onsubmit="return confirm(this.dataset.ask)">
     <input type="hidden" name="op" value="service"><input type="hidden" name="node" value="{{ l.node }}">
     <input type="hidden" name="tenant" value="{{ l.tenant }}">
     <p><label>Instanz <input name="instance" maxlength="100" required{% if l.instances %} list="inst-{{ loop.index }}" placeholder="auswählen oder suchen"{% endif %}></label>

@@ -484,6 +484,41 @@ if portal is not None:
     ok("Navigation: Geräte unter Menschen & Zugänge",
        any(link["href"] == "/geraete" and link["active"] for grp in g for link in grp["links"]))
 
+print("=== identity: das Konto wird gelöscht, der Name neu vergeben (CS 1332) ===")
+put_users([user("joerg", ["server_admin", "user"], "t-default"),
+           user("vera", ["tenant_admin", "user"], "t-bec"),
+           dict(user("bert", ["user"], "t-bec"), id="u-bert-1")])
+pb = Phone()
+_st, jb = pair("bert", pb)
+ok("Bert ist gekoppelt, das Handy trägt seine Kennung", verify(jb["token"]).status_code == 204
+   and devices.find(m.load_devices(), jb["device"])["uid"] == "u-bert-1")
+_st, offen = code_for("bert")
+r = c.delete("/internal/users/bert", json={"actor": "vera"}, headers=IK)
+ok("Konto gelöscht: das Handy ist getrennt, der offene Code weg", r.status_code == 200
+   and devices.find(m.load_devices(), jb["device"])["revoked"]
+   and not [x for x in m.load_devices()["codes"] if x["user"] == "bert"], r.get_json())
+us = m.load_users()
+us.append(dict(user("bert", ["user"], "t-bec"), id="u-bert-2"))
+put_users(us)
+r = c.post("/auth/device/pair", json={"code": offen["code"], "name": "x", "key": pb.public()},
+           base_url="https://" + HOST)
+ok("der alte Code koppelt nicht an den neuen Bert", r.status_code == 403)
+ok("die alte Sitzung gilt nicht für den neuen Bert", verify(jb["token"]).status_code == 401)
+# auch wenn das Trennen ausblieb (ein Zustand aus einer Sicherung)
+with m.devices_rw() as sto:
+    d = devices.find(sto, jb["device"])
+    d.update(revoked=False, session={"hash": devices._sha(jb["token"]), "exp": time.time() + 600})
+ts = int(time.time()) + 5
+r = c.post("/auth/device/renew", json={"device": jb["device"], "ts": ts,
+                                       "sig": pb.sign(devices.renew_message(jb["device"], ts))},
+           base_url="https://" + HOST)
+ok("Erneuern mit fremder Kennung: 401", r.status_code == 401, r.get_json())
+with m.devices_rw() as sto:
+    devices.find(sto, jb["device"]).update(uid="")
+m._bind_devices()
+ok("Bestand ohne Kennung: beim Start an das heutige Konto gebunden",
+   devices.find(m.load_devices(), jb["device"])["uid"] == "u-bert-2")
+
 print("")
 print("FAILED" if fails else "OK", f"({fails} Fehler)" if fails else "")
 sys.exit(1 if fails else 0)

@@ -371,5 +371,76 @@ ok("das Portal prueft keine Rolle eines Zielkontos selbst (die Regel liegt in id
    and "tenant_admin" not in src[start:])
 
 print("")
+print("D. Konten, die den Knoten verwalten (CS 1332)")
+from werkzeug.security import check_password_hash  # noqa: E402
+json.dump([rec("chef", ["server_admin", "admin"], "t-def"), rec("hilfe", ["support"], "t-def"),
+           rec("verwalter", ["tenant_admin"], "t-def"), rec("person", ["user"], "t-def")],
+          open(m.USERS_FILE, "w"))
+
+
+def who(name):
+    return next(u for u in json.load(open(m.USERS_FILE)) if u["username"] == name)
+
+
+def setpw(actor, target):
+    return c.post(f"/internal/users/{target}/password", headers=H, json={
+        "actor": actor, "password": "neues-kennwort", "must_change_password": False}).status_code
+
+
+def put(actor, target, **body):
+    return c.put(f"/internal/users/{target}", json=dict(body, actor=actor), headers=H).status_code
+
+
+for t in ("chef", "hilfe"):
+    before = who(t)
+    codes = [setpw("verwalter", t), put("verwalter", t, roles=["user"], active=True),
+             put("verwalter", t, email="ich@example.org"),
+             c.delete(f"/internal/users/{t}", json={"actor": "verwalter"}, headers=H).status_code]
+    ok(f"tenant_admin desselben Mandanten an {t}: Passwort, Rollen, E-Mail, Löschen je 403",
+       codes == [403] * 4 and who(t) == before, codes)
+    r = c.post("/internal/keys", headers=H, json={"actor": "verwalter", "principal": t,
+                                                  "label": "x", "roles": ["user"], "days": 1})
+    ok(f"... und kein Schlüssel auf {t}", r.status_code == 403
+       and "verwaltet den Knoten" in r.get_json()["error"], (r.status_code, r.get_json()))
+    ok(f"... und keine Kopplung auf {t}", "verwaltet den Knoten" in m.key_coupling_refusal(
+        m.load_users(), "verwalter", t, ["user"], None))
+r = c.post("/internal/users/bulk", json={"actor": "verwalter", "do": "delete",
+                                         "usernames": ["hilfe", "person"], "dry": True}, headers=H)
+rows = {x["user"]: x["ok"] for x in (r.get_json() or {}).get("rows") or []}
+ok("gesammelt: support bleibt, die Person geht", rows == {"hilfe": False, "person": True},
+   r.get_json())
+ok("die eigenen Leute verwaltet er weiter", setpw("verwalter", "person") == 200
+   and check_password_hash(who("person")["password_hash"], "neues-kennwort"))
+ok("ein server_admin darf es bei allen", [setpw("chef", t) for t in ("hilfe", "verwalter")]
+   == [200, 200] and put("chef", "hilfe", roles=["support", "user"]) == 200)
+
+
+def anlegen():
+    return c.post("/internal/users", headers=H, json={
+        "actor": "verwalter", "username": "anna", "password": "kennwort-1", "roles": ["user"],
+        "must_change_password": False}).status_code
+
+
+ok("anna angelegt", anlegen() in (200, 201))
+# ein neues Passwort zaehlt den Zaehler hoch: er darf danach nicht auf den
+# Anfangswert eines gleich darauf angelegten Kontos treffen
+for _i in range(3):
+    setpw("verwalter", "anna")
+b = m.app.test_client()
+b.post("/auth/login", data={"username": "anna", "password": "neues-kennwort"},
+       headers={"Origin": "http://localhost"})
+with b.session_transaction() as s0:
+    kept = dict(s0)
+ok("anna ist angemeldet", b.get("/auth/whoami").status_code == 200)
+c.delete("/internal/users/anna", json={"actor": "verwalter"}, headers=H)
+ok("anna gelöscht und unter demselben Namen neu angelegt", anlegen() in (200, 201))
+ok("der Zähler beginnt für jedes Konto anders", len({m.fresh_epoch() for _i in range(50)}) == 50)
+with b.session_transaction() as s1:
+    s1.clear()
+    s1.update(kept)
+ok("der alte Browser ist nicht als die neue anna angemeldet",
+   b.get("/auth/whoami").status_code == 401, b.get("/auth/whoami").get_data(as_text=True)[:200])
+
+print("")
 print("ALLE BESTANDEN" if not fails else f"{fails} FEHLGESCHLAGEN")
 sys.exit(1 if fails else 0)

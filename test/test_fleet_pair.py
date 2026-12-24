@@ -177,6 +177,22 @@ ans3 = fp.claim_node(entry_state(), {"code": t3}, NOW, "entry1", keys.active, ke
 ok("als Ersatz: alter Schlüssel widerrufen, neuer aktiv",
    keys.rows[0]["revoked"] and keys.active("node1") == [ans3["user"]], keys.rows)
 
+# CS 1332: "als Ersatz" gilt nur fuer Knoten der eigenen Zentrale
+for what, label in (("einer anderen Zentrale", fp.KEY_LABEL + "hub9"), ("von Hand", "node1@hand")):
+    fk = Keys()
+    fk.rows.append({"id": "0000fff1", "node": "node1", "label": label, "revoked": False})
+    tf, _ = fp.make_node_code("hub1", "entry1", PLACE, "geheim", "node1", NOW, True)
+    why = refused(fp.claim_node, entry_state(), {"code": tf}, NOW, "entry1", fk.active, fk.issue,
+                  fk.revoke)
+    ok(f"als Ersatz, Schlüssel {what}: abgelehnt, nichts widerrufen, nichts ausgestellt",
+       "oaap key revoke" in why and len(fk.rows) == 1 and not fk.rows[0]["revoked"], (why, fk.rows))
+fk = Keys()
+fk.rows.append({"id": "0000fff1", "node": "node1", "label": "von Hand", "revoked": False})
+tf, _ = fp.make_node_code("entry1", "entry1", PLACE, "geheim", "node1", NOW, True)
+fp.claim_node({"hubs": {"entry1": {"secret": "geheim"}}}, {"code": tf}, NOW, "entry1", fk.active,
+              fk.issue, fk.revoke)
+ok("die Zentrale, die selbst der Eingang ist, ersetzt auch einen von Hand", fk.rows[0]["revoked"])
+
 print("\n=== A: Angebot eines Eingangs ===")
 otext, orec = fp.make_entry_offer("entry1", "entry.example", PLACE["broker"], "ab" * 32, NOW)
 est = {"offers": [orec]}
@@ -198,6 +214,35 @@ ok("abgelaufen: abgelehnt", "abgelaufen" in refused(
 ok("falsches Token: abgelehnt", refused(
     fp.claim_entry, {"offers": [orec]}, {"token": "falsch", "hub": "hub1"}, NOW, "entry1",
     lambda h: ("x", "y"), PLACE["broker"]) != "")
+
+# CS 1332: ein Angebot nennt keine Zentrale -- eine bekannte laesst sich damit
+# nicht uebernehmen, ausser es wurde fuer genau sie ausgestellt
+def offer_for(replace=""):
+    t, r = fp.make_entry_offer("entry1", "entry.example", PLACE["broker"], "ab" * 32, NOW,
+                               replace=replace)
+    return fp.decode(t)["token"], r
+
+
+def claim_as(hub, rec_token, gone):
+    tk, r = rec_token
+    st5 = {"offers": [r], "hubs": {"hub1": {"secret": "alt", "operator": "op-alt"}}}
+    why5 = refused(fp.claim_entry, st5, {"token": tk, "hub": hub}, NOW, "entry1",
+                   lambda h: ("op-neu", "y"), PLACE["broker"], gone.append)
+    return why5, st5
+
+
+gone = []
+why, st5 = claim_as("hub1", offer_for(), gone)
+ok("vorhandene Zentrale mit einfachem Angebot: abgelehnt, Geheimnis unberührt",
+   "schon gekoppelt" in why and st5["hubs"]["hub1"]["secret"] == "alt" and not gone, (why, st5))
+why, st5 = claim_as("hub1", offer_for("hub2"), gone)
+ok("ein Angebot für den Ersatz einer anderen: abgelehnt", "schon gekoppelt" in why and not gone, why)
+why, st5 = claim_as("entry1", offer_for(), gone)
+ok("der Name des Eingangs selbst: abgelehnt", "selbst" in why and "entry1" not in st5["hubs"], why)
+why, st5 = claim_as("hub1", offer_for("hub1"), gone)
+ok("Ersatz für genau diese: neu gekoppelt, alter Betreiberschlüssel widerrufen",
+   not why and st5["hubs"]["hub1"]["operator"] == "op-neu"
+   and st5["hubs"]["hub1"]["secret"] != "alt" and gone == ["op-alt"], (why, gone))
 
 print("\n=== A: Widerruf durch die Zentrale ===")
 rst = {"hubs": {"hub1": {"secret": "geheim"}}, "nodes": {"node1": {}}}
@@ -357,7 +402,7 @@ ROLES = {}
 SAVED = {k: getattr(a, k) for k in ("FLEET_PAIR_DIR", "FLEET_PAIR_FILE", "FLEET_PAIR_VIEW",
                                     "METRICS_SENDER_DIR", "METRICS_DIR", "BROKER_CONF_DIR",
                                     "BROKER_CERT_DIR", "BROKER_CA_DIR", "APPS_DIR", "FLEET_LOG",
-                                    "FLEET_STATE")}
+                                    "FLEET_STATE", "FLEET_DIR", "FLEET_WAYS")}
 CURRENT = []
 
 
@@ -387,6 +432,8 @@ def _apply(r):
     a.BROKER_CERT_DIR = os.path.join(d, "broker-certs")
     a.BROKER_CA_DIR = os.path.join(d, "broker-ca")
     a.FLEET_STATE = os.path.join(d, "fleet-state.json")
+    a.FLEET_DIR = os.path.join(d, "fleet")
+    a.FLEET_WAYS = os.path.join(d, "fleet", "ways.json")
     a.fleet_node_name = lambda: r.name
     a.has_profile = lambda p: p in r.profiles
     a.load_external = lambda: r.host
@@ -539,6 +586,31 @@ with as_role(H):
     msg = a.fleet_pair_remove("node2")
 ok("D9 direkt entfernt: Schlüssel auf der Zentrale widerrufen",
    "1 Schlüssel auf diesem Knoten widerrufen" in msg and H.ident.keys[-1]["revoked"], msg)
+
+# CS 1332: der Weg je Knoten steht bei der Zentrale
+with as_role(H):
+    w = a._read_json_file(a.FLEET_WAYS)["ways"]
+    ok("D9b der Code hält den Weg fest: node1 über entry1, node2 direkt",
+       w == {"node1": ["entry1"], "node2": [""]}, w)
+    a._write_json_private(a.FLEET_STATE, {"nodes": {
+        "node2": {"name": "node2", "via": "", "rx": 1, "alive": {"t": alive_t}},
+        "entry1/node2": {"name": "node2", "via": "entry1", "rx": 2, "alive": {"t": alive_t}}}})
+    a._fleet_ways_tick(a._read_json_file(a.FLEET_STATE), time.time())
+    ok("D9b eine neuere Meldung über den Eingang lenkt kein Kommando um",
+       a._fleet_cmd_entry("node2") == H.name and a._fleet_way("node2") == "", a._fleet_way("node2"))
+    msg = a.fleet_pair_way("node2", "entry1")
+    ok("D9b der Betreiber nennt den Weg: er gilt", "entry1" in msg
+       and a._fleet_cmd_entry("node2") == "entry1"
+       and a._read_json_file(a.FLEET_WAYS)["ways"]["node2"] == ["entry1"], msg)
+with as_role(E):
+    ok("D9b Ersatz-Angebot nur für eine gekoppelte Zentrale",
+       "nicht gekoppelt" in refused(a.fleet_pair_offer, "hub7"))
+    again, _x = a.fleet_pair_offer("hub1")
+    old_op = json.load(open(a.FLEET_PAIR_FILE))["entry"]["hubs"]["hub1"]["operator"]
+with as_role(H):
+    msg = a.fleet_pair_entry_add(again)
+ok("D9b damit koppelt hub1 neu, der alte Betreiberschlüssel ist widerrufen",
+   "gekoppelt" in msg and next(k for k in E.ident.keys if k["id"] == old_op)["revoked"], msg)
 
 with as_role(H):
     bad = fp.decode(a.fleet_pair_code("node3", via="entry1")[0])

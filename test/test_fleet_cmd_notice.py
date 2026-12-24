@@ -96,10 +96,10 @@ real_event = a.notify_event
 a.notify_event = lambda *x, **k: SENT.append((x, k))
 a._write_json_private(a.FLEET_CMD_SENT, [CA, CB, CC, CD, CE])
 a._write_json_private(a.FLEET_STATE, {"nodes": {}, "commands": {
-    CA["id"]: {"state": "refused", "at": "t1", "text": "nicht freigegeben"},
-    CB["id"]: {"state": "failed", "at": "t2", "text": "Platte voll"},
-    CD["id"]: {"state": "done", "at": "t3", "text": "pong"},
-    CE["id"]: {"state": "failed", "at": "t4", "text": "weg"}}})
+    CA["id"]: {"node": CA["node"], "state": "refused", "at": "t1", "text": "nicht freigegeben"},
+    CB["id"]: {"node": CB["node"], "state": "failed", "at": "t2", "text": "Platte voll"},
+    CD["id"]: {"node": CD["node"], "state": "done", "at": "t3", "text": "pong"},
+    CE["id"]: {"node": CE["node"], "state": "failed", "at": "t4", "text": "weg"}}})
 ok("Abgleich: fünf Ereignisse (vier Antworten, eine ohne Antwort)",
    a.fleet_command_settle(NOW + 900 + fc.SKEW + 1) == 5)
 got = {k["key"]: x for x, k in SENT}
@@ -121,7 +121,7 @@ SENT.clear()
 ok("der nächste Lauf schickt nichts doppelt",
    a.fleet_command_settle(NOW + 2000) == 0 and SENT == [], SENT)
 a._write_json_private(a.FLEET_STATE, {"nodes": {}, "commands": {
-    CC["id"]: {"state": "failed", "at": "t9", "text": "zu spät"}}})
+    CC["id"]: {"node": CC["node"], "state": "failed", "at": "t9", "text": "zu spät"}}})
 ok("späte Antwort nach „keine Antwort“: festgehalten ...", a.fleet_command_settle(NOW + 2100) == 1)
 ok("... aber keine zweite Nachricht (§11.6, eine Mail je Kommando)", SENT == [], SENT)
 
@@ -177,8 +177,8 @@ a.notify_event = lambda *x, **k: SENT.append((x, k))
 SENT.clear()
 a._write_json_private(a.FLEET_CMD_SENT, OLD)
 a._write_json_private(a.FLEET_STATE, {"nodes": {}, "commands": {
-    OLD[0]["id"]: {"state": "refused", "at": "t1", "text": "nicht freigegeben"},
-    OLD[2]["id"]: {"state": "done", "at": "t3", "text": "pong"}}})
+    OLD[0]["id"]: {"node": OLD[0]["node"], "state": "refused", "at": "t1", "text": "nicht freigegeben"},
+    OLD[2]["id"]: {"node": OLD[2]["node"], "state": "done", "at": "t3", "text": "pong"}}})
 later = exp + 15 * 86400
 ok("erster Abgleich nach dem Update: alles festgehalten (Antwort, Antwort, keine Antwort)",
    a.fleet_command_settle(later) == 3)
@@ -205,7 +205,7 @@ ok("Ablauf ohne Antwort: festgehalten", a.fleet_command_settle(exp + 180) == 1)
 ok("... genau eine Nachricht „keine Antwort“", len(SENT) == 1
    and "keine Antwort" in str(SENT[0][1].get("kurz")), SENT)
 a._write_json_private(a.FLEET_STATE, {"nodes": {}, "commands": {
-    GONE["id"]: {"state": "refused", "at": "t9", "text": "abgelaufen"}}})
+    GONE["id"]: {"node": GONE["node"], "state": "refused", "at": "t9", "text": "abgelaufen"}}})
 ok("Rückkehr nach einer Stunde, Ablehnung „abgelaufen“: festgehalten",
    a.fleet_command_settle(exp + 3700) == 1)
 ok("... aber keine zweite Nachricht", len(SENT) == 1, SENT)

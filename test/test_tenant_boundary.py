@@ -557,7 +557,9 @@ check("jeder schreibende Aufruf der internen Schnittstelle nennt den Handelnden"
       ident.count("_actor(") >= 4,
       "ohne Handelnden muesste identity die maechtigere Rolle annehmen")
 check("ein tenant_admin darf keine knotenweite Rolle vergeben",
-      ident.count("NODE_WIDE_ROLES &") == 2
+      ident.count("NODE_WIDE_ROLES &") == 3
+      # Passwort, Aendern, Loeschen, Schluessel, Kopplung, gesammelt (CS 1332)
+      and ident.count("node_account_refusal(role, ") >= 6
       and '"support"' in ident.split("NODE_WIDE_ROLES = ")[1][:160],
       "server_admin verwaltet den Knoten, support sieht auf der "
       "Gesundheitsseite jede Instanz der Maschine (RFC-0039)"),
