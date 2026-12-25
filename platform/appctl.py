@@ -2547,12 +2547,18 @@ def mail_public_refusal(host, port):
                                            "on the internet")
 
 
+def _address_public(addr, nets):
+    """A global address outside the container runtime's ranges (`nets`)?"""
+    import ipaddress
+    ip = ipaddress.ip_address(addr.split("%")[0])
+    return ip.is_global and not any(ip.version == n.version and ip in n for n in nets)
+
+
 def public_host_refusal(host, port, what):
     """Why `host` is not a server on the internet, or "" (RFC-0072 D10, and
     since oaap.net.destinations 0.11 a tenant's own http destination): every
     address it resolves to must be global and outside the container runtime's
     ranges. `what` ends the sentence -- who needs a public server."""
-    import ipaddress
     try:
         infos = socket.getaddrinfo(host, int(port), proto=socket.IPPROTO_TCP)
     except (socket.gaierror, UnicodeError, OSError, ValueError):
@@ -2562,8 +2568,7 @@ def public_host_refusal(host, port, what):
         return f"'{host}' does not resolve"
     nets = docker_subnets()
     for a_ in addrs:
-        ip = ipaddress.ip_address(a_.split("%")[0])
-        if not ip.is_global or any(ip.version == n.version and ip in n for n in nets):
+        if not _address_public(a_, nets):
             return f"'{host}' resolves to {a_}, which is not a public address -- {what}"
     return ""
 
@@ -23001,6 +23006,7 @@ def _tenant_shortlinks_cli(args):
               f"{res['failed']} without an answer or with an error"
               + (f", {res['over']} over the limit of {shortlinks_watch.CHECK_MAX} not checked"
                  if res.get("over") else "")
+              + (f", {res['skipped']} not asked (no public address)" if res.get("skipped") else "")
               + (f"; dead (two days in a row): {', '.join(res['dead'])}" if res.get("dead")
                  else ""))
         return
@@ -23928,15 +23934,31 @@ def shortlinks_check_spawn(tid):
 
 def _shortlinks_probe():
     """The site check's honest User-Agent and pace (D7: reading only).
-    IPv4 only: behind a router the AAAA may name the router itself (M2)."""
+    IPv4 only: behind a router the AAAA may name the router itself (M2).
+
+    Whoever may edit a link chooses the target, so the check must not
+    become a look into the network behind the node (CS 1345): it asks a
+    public address only, and the node's own one at 443 only."""
+    nets = docker_subnets()
+
+    def guard(ip, port):
+        if not _address_public(ip, nets):
+            return "not a public address"
+        if port != 443 and site_check.own_address(ip):
+            return "a port of this node other than 443"
+        return ""
     return site_check.Probe(site_check.user_agent(load_external()), ipv4_only=True,
-                            gap=shortlinks_watch.CHECK_GAP, timeout=shortlinks_watch.CHECK_TIMEOUT)
+                            gap=shortlinks_watch.CHECK_GAP, timeout=shortlinks_watch.CHECK_TIMEOUT,
+                            guard=guard)
 
 
 def _shortlinks_ask(probe, url):
     """One HEAD, no redirect followed; a server that does not do HEAD
-    (405/501) is asked with a GET that reads at most 1 KiB."""
+    (405/501) is asked with a GET that reads at most 1 KiB. -> (status,
+    error); status None: not asked, the target is no public address."""
     r = probe.get(url, limit=0, method="HEAD")
+    if r.get("refused"):
+        return None, str(r.get("err") or "")
     if r.get("status") in (405, 501):
         r = probe.get(url, limit=1024)
     return int(r.get("status") or 0), str(r.get("err") or "")
@@ -23944,8 +23966,9 @@ def _shortlinks_ask(probe, url):
 
 def shortlinks_check_run(tid, force=False, probe=None):
     """D7: one check of every active link's target of the tenant (at most
-    CHECK_MAX) -> {checked, failed, over, dead, error}. Without `force` a
-    day already checked is not checked again."""
+    CHECK_MAX) -> {checked, failed, over, skipped, dead, error}. Without
+    `force` a day already checked is not checked again. `skipped`: targets
+    at no public address -- not asked, so neither alive nor dead."""
     view = shortlinks_view_read().get(tid)
     if not _shortlinks_fresh(view):
         shortlinks_view_write(only=tid)
@@ -23957,9 +23980,12 @@ def shortlinks_check_run(tid, force=False, probe=None):
         return {"checked": 0, "failed": 0, "over": 0, "dead": []}
     links, over = shortlinks_watch.to_check(view.get("links"))
     probe = probe or _shortlinks_probe()
-    got = {}
+    got, skipped = {}, []
     for link in links:
         status, err = _shortlinks_ask(probe, str(link["target_url"]))
+        if status is None:
+            skipped.append(str(link["id"]))
+            continue
         got[str(link["id"])] = (str(link["target_url"]), status, err)
     live = [str(x.get("id")) for x in view.get("links") or []]
 
@@ -23968,12 +23994,14 @@ def shortlinks_check_run(tid, force=False, probe=None):
         for lid, (target, status, err) in got.items():
             checks[lid] = shortlinks_watch.record(checks.get(lid), target, today, status, err,
                                                   _iso_now())
+        for lid in skipped:
+            checks.pop(lid, None)
         w["checks"], w["checked"] = checks, today
         w.pop("check_started", None)
         return w
     w = shortlinks_watch_update(tid, put)
     dead = shortlinks_watch.dead(view.get("links"), w["checks"], lambda _l: "")
-    return {"checked": len(got), "over": over,
+    return {"checked": len(got), "over": over, "skipped": len(skipped),
             "failed": sum(1 for _t, st, _e in got.values() if not shortlinks_watch.alive(st)),
             "dead": sorted(c["kurz"] for c in dead.values())}
 
@@ -23986,6 +24014,9 @@ def shortlinks_check_one(tid, lid, target, probe=None):
         day = _utc_day()
 
         def put(w):
+            if status is None:
+                w["checks"].pop(str(lid), None)
+                return w
             w["checks"][str(lid)] = shortlinks_watch.record(
                 w["checks"].get(str(lid)), target, day, status, err, _iso_now())
             return w
@@ -42655,6 +42686,8 @@ def identity_user_set_password(username, password, must_change=True):
         "        u['session_epoch'] = u.get('session_epoch', 0) + 1\n"
         "        u['must_change_password'] = bool(a['must_change'])\n"
         "        m.save_users(users)\n"
+        # ... nor a phone paired from one (CS 1345)
+        "        m._devices_end([u], os.environ['OAAP_U_ACTOR'], 'the password was reset')\n"
         "        m.audit('user.password', m.resolve_tenant(u.get('tenant')) or '',\n"
         "                u['username'], who=os.environ['OAAP_U_ACTOR'],\n"
         "                role='server_admin',\n"
@@ -43077,6 +43110,7 @@ def cmd_user(args):
             " if deact:\n"
             "  u['active'] = False\n"
             " m.save_users(users)\n"
+            " m._devices_end([u], 'root', 'the binding to the provider was removed')\n"
             " print(json.dumps({'provider': bound.get('provider',''),\n"
             "                   'tenant': u.get('tenant',''),\n"
             "                   'roles': u.get('roles') or [],\n"
@@ -43092,8 +43126,8 @@ def cmd_user(args):
                                 else "; kept active")),
                      who=os.environ.get("SUDO_USER") or "root")
         print(f"'{args.username}' is no longer bound to "
-              f"{gone['provider'] or 'any provider'}; open sessions were "
-              "signed out.")
+              f"{gone['provider'] or 'any provider'}; open sessions and "
+              "paired phones were signed out.")
         if gone["deactivated"]:
             print("The account was DEACTIVATED, because it has no local")
             print("password and would otherwise be a record with roles")

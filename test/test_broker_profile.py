@@ -265,6 +265,28 @@ r = aclcheck(rec["id"], "oaap/t-cls/Machine/obj1/telemetry", acc=2)
 ok("aclcheck: publishing into the own tenant's tree -> Ok:false (RFC-0127 D11)",
    r.get_json()["Ok"] is False and "platform" in r.get_json()["Error"])
 
+# CS 1345: a connection outlives the login -- a locked principal must not
+nrec, _ntok = m.issue_key(m.load_users(), "relay-1", ["user"], "", "node key", 90, "test-suite")
+keys = m.load_keys()
+for k in keys:
+    if k["id"] == nrec["id"]:
+        k.update(kind="node", principal="node:knoten-1")
+with open(m.KEYS_FILE, "w", encoding="utf-8") as f:
+    json.dump(keys, f)
+own = "oaap/t-cls/Machine/obj1/telemetry"
+node_before = aclcheck(nrec["id"], own).get_json()
+put_users(m, [user("relay-1", ["user"], kind="machine", tenant="t-cls", active=False)])
+r = aclcheck(rec["id"], own)
+ok("aclcheck: the principal is deactivated -> Ok:false, although the key stands",
+   r.get_json()["Ok"] is False and "deactivated" in r.get_json()["Error"], r.get_json())
+put_users(m, [])
+ok("aclcheck: the principal is gone -> Ok:false", aclcheck(rec["id"], own).get_json()["Ok"] is False)
+ok("aclcheck: a node key has no person behind it -- nothing changes for it",
+   aclcheck(nrec["id"], own).get_json() == node_before
+   and "deactivated" not in node_before["Error"], node_before)
+put_users(m, [user("relay-1", ["user"], kind="machine", tenant="t-cls")])
+ok("aclcheck: active again -> Ok:true", aclcheck(rec["id"], own).get_json()["Ok"] is True)
+
 r = aclcheck("unknown-kid", "oaap/t-cls/x")
 ok("aclcheck: unknown key id -> Ok:false", r.get_json()["Ok"] is False)
 

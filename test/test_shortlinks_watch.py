@@ -270,6 +270,7 @@ ok("Dienst antwortet nicht: die Lage bleibt offen, keine Mail",
 ANSWER["about"] = 200
 a.shortlinks_view_write()
 
+REAL_PROBE = a._shortlinks_probe
 a._shortlinks_probe = lambda: FakeProbe({"https://web.example/neu": 200})
 msg = a.shortlinks_job("web", reg["instances"]["web"],
                        {"op": "retarget", "link": "L1", "target": "https://web.example/neu"},
@@ -294,6 +295,64 @@ a.notify_matters({}, now_dt)
 ok("... pausiert: die Lage geht, ohne „Behoben“",
    "link.dead/L1" not in ((a._notify_state_rw().get("matters") or {}).get(tid) or {})
    and not [e for e in EVENTS if e["type"] == "link.dead"], EVENTS)
+
+print("\n=== 4b. nur öffentliche Ziele (CS 1345) ===")
+import socket  # noqa: E402
+
+sc = a.site_check
+real_nets, a.docker_subnets = a.docker_subnets, lambda net=None: []
+real_conn, real_info, real_own = socket.create_connection, socket.getaddrinfo, sc.own_address
+CONN, NAMES = [], {"intern.example": "10.10.10.95", "knoten.example": "8.8.4.4", "web.example": "8.8.8.8",
+                   "loop.example": "127.0.0.1", "link.example": "169.254.169.254"}
+
+
+def fake_conn(addr, timeout=None, *_a, **_k):
+    CONN.append(addr)
+    raise ConnectionRefusedError("refused")
+
+
+socket.create_connection = fake_conn
+socket.getaddrinfo = lambda host, port, *_a, **_k: [
+    (socket.AF_INET, socket.SOCK_STREAM, 6, "", (NAMES.get(host, host), port))]
+sc.own_address = lambda ip: ip == "8.8.4.4"
+try:
+    pr = REAL_PROBE()
+    pr.sleep = lambda _s: None
+    for t in ("https://intern.example/", "https://10.10.10.95:8443/", "https://loop.example:9000/",
+              "https://link.example/", "https://knoten.example:2019/"):
+        CONN.clear()
+        got = a._shortlinks_ask(pr, t)
+        ok(f"{t}: nicht gefragt", got[0] is None and CONN == [], (got, CONN))
+    for t, want in (("https://web.example/", ("8.8.8.8", 443)), ("https://web.example:8443/", ("8.8.8.8", 8443)),
+                    ("https://knoten.example/", ("8.8.4.4", 443))):
+        CONN.clear()
+        got = a._shortlinks_ask(pr, t)
+        ok(f"{t}: gefragt, an genau der geprüften Adresse", got[0] == 0 and CONN == [want], (got, CONN))
+    a.docker_subnets = lambda net=None: [__import__("ipaddress").ip_network("8.8.8.0/24")]
+    CONN.clear()
+    ok("ein öffentlicher Bereich, der den Containern gehört: nicht gefragt",
+       a._shortlinks_ask(REAL_PROBE(), "https://web.example/")[0] is None and CONN == [], CONN)
+finally:
+    socket.create_connection, socket.getaddrinfo, sc.own_address = real_conn, real_info, real_own
+    a.docker_subnets = real_nets
+
+
+class Inward(FakeProbe):
+    def get(self, url, limit=0, method="GET"):
+        return dict(super().get(url, limit, method), refused=True, err="AddressRefused: not a public address")
+
+
+LINKS[0].update(disabled=False)      # paused above
+a.shortlinks_view_write()
+a.shortlinks_watch_update(tid, lambda ww: dict(ww, checks=dict(ww["checks"], L1={
+    "target": "https://web.example/fest", "day": TODAY, "status": 404, "err": "", "fails": 2, "since": "T"})))
+res = a.shortlinks_check_run(tid, force=True, probe=Inward({}))
+ok("der Tageslauf zählt sie als nicht gefragt, weder lebendig noch tot",
+   res["checked"] == 0 and res["failed"] == 0 and res["skipped"] >= 1 and res["dead"] == []
+   and "L1" not in a.shortlinks_watch_read(tid)["checks"], res)
+ok("nach dem Umleiten: keine Aussage über das Ziel",
+   a.shortlinks_check_one(tid, "L1", "https://intern.example/", probe=Inward({})) is False
+   and "L1" not in a.shortlinks_watch_read(tid)["checks"])
 
 print("\n=== 5. Quelltext ===")
 SRC = open(os.path.join(HERE, "..", "platform", "appctl.py"), encoding="utf-8").read()

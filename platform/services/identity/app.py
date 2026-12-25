@@ -2409,6 +2409,8 @@ PASSWORD_PAGE = _HEAD + "<title>Passwort ändern — OAAP</title>" + _CARD_STYLE
 {% if error %}<p class="err">{{ error }}</p>{% endif %}
 {% if done %}
   <p class="ok">Das Passwort wurde geändert.</p>
+{% if ended %}  <p class="hint">Gekoppelte Handys abgemeldet: {{ ended }}. Neu koppeln
+     geht im Portal unter „Geräte“.</p>{% endif %}
   <p><a href="{{ next or '/' }}">{{ 'Weiter' if next else 'Zurück zum Portal' }}</a></p>
 {% else %}
 {% if forced %}<p class="hint">Dieses Passwort hat jemand anderes vergeben.
@@ -2418,6 +2420,11 @@ PASSWORD_PAGE = _HEAD + "<title>Passwort ändern — OAAP</title>" + _CARD_STYLE
   <label>Aktuelles Passwort <input name="current" type="password" required autocomplete="current-password"></label>
   <label>Neues Passwort (mind. 8 Zeichen)
     <input name="new" type="password" minlength="8" required autocomplete="new-password"></label>
+{% if phones and not forced %}
+  <label><input type="checkbox" name="keep_phones" value="1" style="width:auto">
+    Gekoppelte Handys angemeldet lassen ({{ phones | join(', ') }})</label>
+  <p class="hint">Ohne Haken werden sie abgemeldet. Setze ihn nur, wenn Du jedes davon kennst.</p>
+{% endif %}
   <button>Passwort ändern</button>
 </form>
 {% if not forced %}<p><a href="/">Zurück zum Portal</a></p>{% endif %}
@@ -5177,6 +5184,7 @@ def password_form():
     return render_template_string(
         PASSWORD_PAGE, error=None, done=False,
         forced=bool(u and u.get("must_change_password")),
+        phones=_phones_of(session_username()),
         next=_return_target(request.args.get("next", "")))
 
 
@@ -5209,7 +5217,7 @@ def password_change():
         def again(msg, status):
             return render_template_string(
                 PASSWORD_PAGE, error=msg, done=False, forced=forced,
-                next=target), status
+                phones=_phones_of(me), next=target), status
 
         if not checked:
             return again("Zu viele Fehlversuche. Bitte eine Minute warten.", 429)
@@ -5231,6 +5239,13 @@ def password_change():
         u["session_epoch"] = u.get("session_epoch", 0) + 1
         _keep_epoch(u["username"], u["session_epoch"])
         save_users(users)
+    # The phones too, unless the person says they are all their own (CS 1345).
+    # A forced change has no such choice. An open pairing code always ends.
+    if request.form.get("keep_phones") == "1" and not forced:
+        _codes_end(me)
+        ended = []
+    else:
+        ended = _devices_end([u], me, "the password was changed")
     print(f"password changed: {u['username']} (other sessions revoked)", flush=True)
     if forced:
         audit("user.password-changed", resolve_tenant(u.get("tenant")) or "",
@@ -5238,7 +5253,7 @@ def password_change():
               detail="first-login change (must_change_password cleared)")
         return redirect(target or "/", code=303)
     return render_template_string(PASSWORD_PAGE, error=None, done=True,
-                                  forced=False, next="")
+                                  forced=False, next="", ended=len(ended))
 
 
 @app.get("/auth/whoami")
@@ -5793,6 +5808,12 @@ def mqtt_auth_aclcheck():
         return {"Ok": False, "Error": "unknown key"}, 200
     if rec.get("expires") and rec["expires"] <= _now_iso():
         return {"Ok": False, "Error": "the key expired"}, 200
+    if rec.get("kind") not in BROKER_KINDS:
+        # as at the login (_by_key): a principal that is gone or locked
+        # stops reading, also over a connection it opened before (CS 1345)
+        principal = find_user(load_users(), rec.get("principal") or "")
+        if not principal or not principal["active"]:
+            return {"Ok": False, "Error": "the principal is gone or deactivated"}, 200
     allowed, why = mqtt_acl.decide(rec, body.get("topic", ""),
                                    body.get("acc"), METRICS_ROOT,
                                    _topic_allowed)
@@ -6482,6 +6503,8 @@ def users_set_password(username):
         # Existing sessions of that person end with the old password.
         u["session_epoch"] = u.get("session_epoch", 0) + 1
         save_users(users)
+    # ... and so do the phones paired with it (CS 1345)
+    _devices_end([u], actor_name, "the password was reset")
     audit("user.password", resolve_tenant(u.get("tenant")) or "", username,
           who=actor_name, role=role,
           detail="must change at next sign-in" if forced else "")
@@ -8050,14 +8073,29 @@ def load_devices():
     return devices.normal(_load(DEVICES_FILE, devices.empty()))
 
 
-def _devices_end(gone, by):
-    """The phones and open pairing codes of deleted accounts end with them."""
+def _devices_end(gone, by, why="the account was deleted"):
+    """The phones and open pairing codes of these accounts end: the account
+    is deleted, or its password was replaced (CS 1345) -- a phone paired
+    from a session somebody else held must not outlive the password."""
     names = {u["username"] for u in gone}
     with devices_rw() as store:
         ended = devices.end_users(store, names, by, time.time())
     for d in ended:
         audit("device.revoke", d.get("tenant", ""), d.get("user", ""), who=by, role="-",
-              detail=f"device {d['id']} ({d.get('name', '')}), the account was deleted")
+              detail=f"device {d['id']} ({d.get('name', '')}), {why}")
+    return ended
+
+
+def _codes_end(username):
+    """Drop a person's open pairing codes, keep the phones."""
+    with devices_rw() as store:
+        devices.end_codes(store, {username})
+
+
+def _phones_of(username):
+    """The names of a person's paired phones -- for the password page."""
+    return [d.get("name") or "Handy" for d in load_devices()["devices"]
+            if d.get("user") == username and not d.get("revoked")]
 
 
 def _bind_devices():
@@ -8337,8 +8375,10 @@ def _device_bearer():
 @app.post("/auth/device/passkey")
 def device_passkey():
     """The phone's passkey for this pairing: GET-free -- with no body a
-    fresh challenge, with {clientDataJSON, attestationObject} the
-    registration (RFC-0142 §4, used by stage 3's confirmations)."""
+    fresh challenge, with {clientDataJSON, attestationObject, sig} the
+    registration (RFC-0142 §4, used by stage 3's confirmations). `sig` is
+    the device key's signature over it: a device token that got away
+    registers nothing (CS 1345)."""
     dev, refusal = _device_bearer()
     if refusal:
         return refusal
@@ -8347,11 +8387,17 @@ def device_passkey():
     with devices_rw() as store:
         d = devices.find(store, dev["id"])
         if not body.get("attestationObject"):
+            if d.get("passkey"):
+                # one passkey per pairing (§4a), and it is never replaced:
+                # the token alone must not make a second confirmation (CS 1345)
+                return _device_json({"ok": False, "have": True,
+                                     "error": devices.PASSKEY_THERE}, 409)
             ch = devices.passkey_challenge(d, now)
             return _device_json({"ok": True, "challenge": ch, "rp": _device_host(),
                                  "user_handle": devices.user_handle(d)})
         why = devices.register_passkey(d, body.get("clientDataJSON"),
-                                       body.get("attestationObject"), _device_host(), now)
+                                       body.get("attestationObject"), _device_host(), now,
+                                       body.get("sig"))
     if why:
         return _device_json({"ok": False, "error": why}, 400)
     audit("device.passkey", dev.get("tenant", ""), dev["user"], who=dev["user"], role="self",

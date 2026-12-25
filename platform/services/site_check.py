@@ -108,12 +108,21 @@ def due(name, last_ts, now):
 
 # --- fetching ---------------------------------------------------------
 
+class AddressRefused(Exception):
+    """The guard of a Probe does not let it talk to this address."""
+
+
 class Probe:
     """One request at a time, GAP apart, counted. IPv4 only when asked
-    (behind an edge the AAAA record may name the router itself, M2)."""
+    (behind an edge the AAAA record may name the router itself, M2).
+
+    `guard(ip, port)` -> why this address is not to be asked, or "". It
+    judges the very address the connection then goes to, so a name cannot
+    turn inward between the check and the call (CS 1345)."""
 
     def __init__(self, ua, ipv4_only=False, gap=GAP, timeout=TIMEOUT,
-                 sleep=time.sleep):
+                 sleep=time.sleep, guard=None):
+        self.guard = guard
         self.ua, self.ipv4_only, self.gap, self.timeout = ua, ipv4_only, gap, timeout
         self.sleep = sleep
         self.requests = 0
@@ -130,7 +139,11 @@ class Probe:
         return self._ips[host]
 
     def _connect(self, host, port):
-        return socket.create_connection((self._ip(host), port), self.timeout)
+        ip = self._ip(host)
+        why = self.guard(ip, port) if self.guard else ""
+        if why:
+            raise AddressRefused(why)
+        return socket.create_connection((ip, port), self.timeout)
 
     def get(self, url, limit=MAX_BYTES, method="GET"):
         """One request, no redirect followed -> dict (status 0 = no answer)."""
@@ -168,7 +181,8 @@ class Probe:
                     "ttfb": ttfb, "big": len(raw) > limit, "cookies": cookies}
         except Exception as e:                      # noqa: BLE001
             return {"status": 0, "err": _short_err(e), "h": {}, "raw": 0, "body": b"",
-                    "ttfb": time.time() - t0, "big": False, "cookies": []}
+                    "ttfb": time.time() - t0, "big": False, "cookies": [],
+                    "refused": isinstance(e, AddressRefused)}
         finally:
             if c is not None:
                 c.close()
@@ -230,6 +244,11 @@ def direct_here(host):
         ip = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
     except (OSError, IndexError):
         return False
+    return own_address(ip)
+
+
+def own_address(ip):
+    """Is this IPv4 address one of this machine's own?"""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.bind((ip, 0))         # only an address of this machine can be bound

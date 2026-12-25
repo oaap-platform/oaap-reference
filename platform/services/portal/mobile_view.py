@@ -350,7 +350,9 @@ async function tellForeign(){
 async function prepPasskey(p){
   // fetched before the tap: Safari wants credentials.create() right inside the gesture
   try{const r=await api(p,'/auth/device/passkey',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
-    const j=await r.json();if(j.ok)pkOpt[p.id]=j;}catch(e){}}
+    const j=await r.json();if(j.ok)pkOpt[p.id]=j;
+    // the node has one already (its answer got lost here): nothing left to register
+    else if(j.have){p.passkey=true;saveIds();render();}}catch(e){}}
 async function addPasskey(p){
   const o=pkOpt[p.id];if(!o)throw new Error('Keine Verbindung — gleich noch einmal.');
   delete pkOpt[p.id];
@@ -358,8 +360,14 @@ async function addPasskey(p){
     rp:{id:o.rp,name:'OAAP Lage'},user:{id:ub64u(o.user_handle),name:p.user||'oaap',displayName:p.label||p.user||'oaap'},
     pubKeyCredParams:[{type:'public-key',alg:-7}],attestation:'none',timeout:60000,
     authenticatorSelection:{authenticatorAttachment:'platform',residentKey:'preferred',userVerification:'required'}}});
+  // the device key signs the registration: the token alone registers nothing
+  const k=await keyGet(p.id);if(!k)throw new Error('Geräteschlüssel fehlt — neu koppeln.');
+  const att=b64u(c.response.attestationObject),enc=new TextEncoder();
+  const dig=b64u(await crypto.subtle.digest('SHA-256',enc.encode(att)));
+  const sig=b64u(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},k,
+    enc.encode('oaap-device-passkey|'+p.id+'|'+o.challenge+'|'+dig)));
   const r=await api(p,'/auth/device/passkey',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({clientDataJSON:b64u(c.response.clientDataJSON),attestationObject:b64u(c.response.attestationObject)})});
+    body:JSON.stringify({clientDataJSON:b64u(c.response.clientDataJSON),attestationObject:att,sig:sig})});
   const j=await r.json().catch(()=>({}));if(!j.ok)throw new Error(j.error||('Fehler '+r.status));
   p.passkey=true;saveIds();}
 // RFC-0142 §5: push per identity. One subscription per app (origin + the

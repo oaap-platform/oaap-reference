@@ -61,6 +61,9 @@ CHALLENGE_TTL = 600
 KEEP_REVOKED = 30 * 86400  # a separated phone stays listed this long
 NAME_MAX = 60
 RENEW_CONTEXT = "oaap-device-renew"
+PASSKEY_CONTEXT = "oaap-device-passkey"
+PASSKEY_THERE = ("Für dieses Handy ist schon ein Fingerabdruck hinterlegt. Für einen neuen "
+                 "das Handy im Portal trennen und neu koppeln.")
 PUSH_QUIET = 30 * 86400    # §5: a phone not seen for 30 days gets no push
 
 
@@ -217,6 +220,13 @@ def renew_message(device_id, ts):
     return f"{RENEW_CONTEXT}|{device_id}|{int(ts)}".encode("ascii")
 
 
+def passkey_message(device_id, challenge, att_obj_b64):
+    """What the device key signs over a passkey registration: this pairing,
+    this challenge, exactly this credential (CS 1345)."""
+    digest = b64u(hashlib.sha256(str(att_obj_b64).encode("utf-8")).digest())
+    return f"{PASSKEY_CONTEXT}|{device_id}|{challenge}|{digest}".encode("ascii")
+
+
 # ------------------------------------------------------------------ devices
 
 def _token(device):
@@ -303,11 +313,17 @@ def revoke(store, device_id, by, now):
     return dev
 
 
+def end_codes(store, names):
+    """Drop the open pairing codes of these accounts."""
+    store["codes"] = [c for c in store["codes"] if c.get("user") not in names]
+
+
 def end_users(store, names, by, now):
     """Separate every phone of these accounts and drop their open codes
-    (the account is deleted) -> the phones that were still paired."""
+    (the account is deleted, or its password replaced) -> the phones that
+    were still paired."""
     names = set(names)
-    store["codes"] = [c for c in store["codes"] if c.get("user") not in names]
+    end_codes(store, names)
     ended = [d for d in store["devices"] if d.get("user") in names and not d.get("revoked")]
     for d in ended:
         revoke(store, d["id"], by, now)
@@ -486,9 +502,12 @@ def _cose_es256(cose):
     return b"\x04" + x + y
 
 
-def register_passkey(dev, client_data_b64, att_obj_b64, host, now):
+def register_passkey(dev, client_data_b64, att_obj_b64, host, now, sig_b64):
     """Check a WebAuthn registration and keep the credential. Returns ''
-    or the reason it was refused."""
+    or the reason it was refused. `sig_b64` is the device key's signature
+    (`passkey_message`); a passkey that is there is never replaced."""
+    if dev.get("passkey"):
+        return PASSKEY_THERE
     ch = dev.get("challenge") or {}
     if not ch.get("value") or ch.get("expires", 0) <= now:
         return "Die Passkey-Anfrage ist abgelaufen — noch einmal versuchen."
@@ -504,6 +523,15 @@ def register_passkey(dev, client_data_b64, att_obj_b64, host, now):
         return "Die Antwort gehört zu einer anderen Anfrage."
     if cdata.get("origin") != "https://" + host:
         return "Die Antwort kommt von einer anderen Adresse."
+    try:
+        signed = verify_raw_sig(load_device_key(dev.get("key", "")),
+                                passkey_message(dev["id"], ch["value"], att_obj_b64),
+                                str(sig_b64 or ""))
+    except ValueError:
+        signed = False
+    if not signed:
+        return ("Die Unterschrift des Geräts fehlt oder passt nicht — die App neu laden "
+                "und noch einmal versuchen.")
     auth = att.get("authData") if isinstance(att, dict) else None
     if not isinstance(auth, bytes) or len(auth) < 55:
         return "Die Antwort des Handys enthält keinen Schlüssel."

@@ -184,30 +184,53 @@ ok("getrennte Geräte verschwinden nach 30 Tagen", not st["devices"])
 
 print("=== devices.py: Passkey ===")
 st = devices.empty()
+pk_phone = Phone()
+
+
+def reg(now, sig=None):
+    """Register `cd`/`att` on `dev`, signed by its own phone unless told otherwise."""
+    sig = pk_phone.sign(devices.passkey_message(dev["id"], ch, att)) if sig is None else sig
+    return devices.register_passkey(dev, cd, att, "h.example", now, sig)
+
+
 code = devices.new_code(st, "joerg", "h.example", "joerg", NOW)
-dev, _ = devices.new_device(st, devices.redeem(st, code, "h.example", NOW)[0], "p", Phone().public(), "", NOW)
+dev, _ = devices.new_device(st, devices.redeem(st, code, "h.example", NOW)[0], "p", pk_phone.public(), "", NOW)
 ch = devices.passkey_challenge(dev, NOW)
 cd, att, cred = attestation("h.example", ch, origin="https://evil.example")
-ok("andere Herkunft: abgelehnt", "anderen Adresse" in devices.register_passkey(dev, cd, att, "h.example", NOW))
+ok("andere Herkunft: abgelehnt", "anderen Adresse" in reg(NOW))
 cd, att, cred = attestation("h.example", "falsch")
-ok("andere Herausforderung: abgelehnt", "anderen Anfrage" in devices.register_passkey(dev, cd, att, "h.example", NOW))
+ok("andere Herausforderung: abgelehnt", "anderen Anfrage" in reg(NOW))
 cd, att, cred = attestation("h.example", ch, rp="evil.example")
 ok("Passkey einer anderen Adresse (RP-ID): abgelehnt",
-   "anderen Adresse" in devices.register_passkey(dev, cd, att, "h.example", NOW))
+   "anderen Adresse" in reg(NOW))
 cd, att, cred = attestation("h.example", ch, alg=-257)
-ok("RS256 statt ES256: abgelehnt", "ES256" in devices.register_passkey(dev, cd, att, "h.example", NOW))
+ok("RS256 statt ES256: abgelehnt", "ES256" in reg(NOW))
 cd, att, cred = attestation("h.example", ch, flags=0x40)
-ok("ohne Anwesenheit (UP): abgelehnt", "Anwesenheit" in devices.register_passkey(dev, cd, att, "h.example", NOW))
+ok("ohne Anwesenheit (UP): abgelehnt", "Anwesenheit" in reg(NOW))
 cd, att, cred = attestation("h.example", ch, kind="webauthn.get")
 ok("ein Anmelde- statt Registriervorgang: abgelehnt",
-   "Falscher" in devices.register_passkey(dev, cd, att, "h.example", NOW))
+   "Falscher" in reg(NOW))
 cd, att, cred = attestation("h.example", ch)
 ok("nach zehn Minuten: abgelaufen",
-   "abgelaufen" in devices.register_passkey(dev, cd, att, "h.example", NOW + devices.CHALLENGE_TTL + 1))
-why = devices.register_passkey(dev, cd, att, "h.example", NOW + 5)
+   "abgelaufen" in reg(NOW + devices.CHALLENGE_TTL + 1))
+ok("ohne Unterschrift des Geräteschlüssels: abgelehnt (CS 1345)",
+   "Unterschrift" in reg(NOW + 2, "") and not dev.get("passkey"))
+ok("... von einem anderen Handy: abgelehnt",
+   "Unterschrift" in reg(NOW + 2, Phone().sign(devices.passkey_message(dev["id"], ch, att))))
+ok("... über einen anderen Fingerabdruck: abgelehnt", "Unterschrift" in reg(
+    NOW + 2, pk_phone.sign(devices.passkey_message(dev["id"], ch, attestation("h.example", ch)[1]))))
+ok("... die Unterschrift einer Erneuerung: abgelehnt",
+   "Unterschrift" in reg(NOW + 2, pk_phone.sign(devices.renew_message(dev["id"], NOW)))
+   and not dev.get("passkey"))
+why = reg(NOW + 5)
 ok("richtig: der Passkey wird gemerkt", why == "" and dev["passkey"]["id"] == cred
    and dev["passkey"]["uv"] and dev["passkey"]["sign_count"] == 5, why)
-ok("die Herausforderung gilt nur einmal", "abgelaufen" in devices.register_passkey(dev, cd, att, "h.example", NOW + 6))
+first = dict(dev["passkey"])
+ok("die Herausforderung gilt nur einmal", dev["challenge"] is None)
+ch = devices.passkey_challenge(dev, NOW + 6)
+cd, att, cred = attestation("h.example", ch)
+ok("ein vorhandener Fingerabdruck wird nie ersetzt, auch nicht mit Unterschrift",
+   "neu koppeln" in reg(NOW + 7) and dev["passkey"] == first)
 ok("öffentlich: nur ob einer da ist", devices.public(dev)["passkey"] is True)
 
 # ------------------------------------------------------------------ identity
@@ -337,7 +360,16 @@ ch = r.get_json()["challenge"]
 cd, att, _cred = attestation(HOST, ch)
 r = c.post("/auth/device/passkey", json={"clientDataJSON": cd, "attestationObject": att},
            headers={"Authorization": "Bearer " + tok_j}, base_url="https://" + HOST)
+ok("nur mit dem Token, ohne den Geräteschlüssel: abgelehnt (CS 1345)",
+   r.status_code == 400 and "Unterschrift" in r.get_json()["error"], r.get_json())
+r = c.post("/auth/device/passkey", json={"clientDataJSON": cd, "attestationObject": att,
+                                         "sig": pj.sign(devices.passkey_message(dev_j, ch, att))},
+           headers={"Authorization": "Bearer " + tok_j}, base_url="https://" + HOST)
 ok("Passkey registriert", r.status_code == 200 and r.get_json()["ok"], r.get_json())
+r = c.post("/auth/device/passkey", json={}, headers={"Authorization": "Bearer " + tok_j},
+           base_url="https://" + HOST)
+ok("schon einer da: keine neue Anfrage, die App erfährt es",
+   r.status_code == 409 and r.get_json()["have"] is True and "challenge" not in r.get_json(), r.get_json())
 r = c.post("/auth/device/passkey", json={}, base_url="https://" + HOST)
 ok("ohne Token: 401", r.status_code == 401)
 
@@ -381,6 +413,60 @@ r = c.post("/auth/device/forget", headers={"Authorization": "Bearer " + tok_b},
            base_url="https://" + HOST)
 ok("Abmelden auf dem Handy: getrennt", r.status_code == 200 and verify(tok_b).status_code == 401)
 
+print("=== identity: neues Passwort, alte Handys (CS 1345) ===")
+from werkzeug.security import generate_password_hash  # noqa: E402
+
+PW = "Altes-Passwort-1"
+put_users([dict(u, password_hash=generate_password_hash(PW)) if u["username"] in ("vera", "bert") else u
+           for u in USERS])
+
+
+def web(name):
+    w = m.app.test_client()
+    r_ = w.post("/auth/login", data={"username": name, "password": PW}, base_url="https://" + HOST)
+    return w, r_.status_code
+
+
+def redeem(code):
+    return c.post("/auth/device/pair", json={"code": code, "name": "x", "key": Phone().public()},
+                  base_url="https://" + HOST).status_code
+
+
+pv2 = Phone()
+_, jv = pair("vera", pv2)
+_, jb = pair("bert", Phone())
+_, jc = code_for("vera")
+r = c.post("/internal/users/vera/password", json={"actor": "joerg", "password": "Neues-Passwort-1"}, headers=IK)
+ok("zurückgesetzt: Veras Handy ist abgemeldet", r.status_code == 200 and verify(jv["token"]).status_code == 401)
+ts = int(time.time())
+r = c.post("/auth/device/renew", json={"device": jv["device"], "ts": ts,
+                                       "sig": pv2.sign(devices.renew_message(jv["device"], ts))},
+           base_url="https://" + HOST)
+ok("... und erneuert sich nicht", r.status_code == 401, r.get_json())
+ok("... der offene Kopplungscode gilt nicht mehr", redeem(jc["code"]) == 403)
+ok("... Berts und Jörgs Handy bleiben",
+   verify(jb["token"]).status_code == 204 and verify(tok_j).status_code == 204)
+ok("... im Protokoll mit dem Grund", "the password was reset" in open(m.AUDIT_LOG, encoding="utf-8").read())
+
+w, st_ = web("bert")
+page = w.get("/auth/password", base_url="https://" + HOST).get_data(as_text=True)
+ok("eigener Wechsel: die Seite fragt nach dem Handy", 'name="keep_phones"' in page and "Android" in page, st_)
+_, jc = code_for("bert")
+r = w.post("/auth/password", data={"current": PW, "new": "Zweites-Passwort-2", "keep_phones": "1"},
+           base_url="https://" + HOST)
+ok("mit Haken: das Handy bleibt", r.status_code == 200 and verify(jb["token"]).status_code == 204, r.status_code)
+ok("... ein offener Code endet trotzdem", redeem(jc["code"]) == 403)
+r = w.post("/auth/password", data={"current": "falsch", "new": "Drittes-Passwort-3"},
+           base_url="https://" + HOST)
+ok("ein abgelehnter Wechsel meldet nichts ab", r.status_code == 403 and verify(jb["token"]).status_code == 204)
+r = w.post("/auth/password", data={"current": "Zweites-Passwort-2", "new": "Drittes-Passwort-3"},
+           base_url="https://" + HOST)
+ok("ohne Haken: abgemeldet, und die Seite sagt es",
+   verify(jb["token"]).status_code == 401 and "abgemeldet: 1" in r.get_data(as_text=True), r.status_code)
+ok("ohne Handy: keine Frage", 'name="keep_phones"' not in
+   w.get("/auth/password", base_url="https://" + HOST).get_data(as_text=True))
+put_users(USERS)
+
 # ------------------------------------------------------------------ gateway
 print("=== Gateway: die zwei Türen des Handys ===")
 sys.path.insert(0, os.path.join(HERE, "..", "platform"))
@@ -405,6 +491,9 @@ if appctl is not None:
            shell.group(0) if shell else "")
         ok(f"{label}: beide Türen vor dem allgemeinen Weg",
            text.index("handle /m/api/*") < text.rindex("\thandle {"))
+    src = open(appctl.__file__, encoding="utf-8").read()
+    ok("`oaap user password` und `user unbind` melden die Handys mit ab",
+       src.count("m._devices_end([u]") == 2)
     ok("die erzeugte Site gilt nicht als veraltet", not appctl._site_identity_stale(body))
     ok("Cookie-Name wie bei identity", appctl.SESSION_COOKIE == m.app.config["SESSION_COOKIE_NAME"])
 
