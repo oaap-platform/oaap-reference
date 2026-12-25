@@ -71,6 +71,7 @@ COMMAND_SECRET = "command.secret"    # the HMAC secret the hub shares, 0600
 COMMAND_SEEN = "command-seen.json"   # the journal: ids of the last 7 days
 COMMAND_LOG = "command-log.jsonl"    # what came and the verdict, newest last
 COMMAND_LOG_KEEP = 500
+COMMAND_MAX = 16 * 1024              # bytes of one command; more is none
 COMMAND_PENDING = "command-pending.json"   # {id: {verb, wait, until}}: a result still to come
 PENDING_MAX = 6 * 3600               # a result that has not come by then is a failure
 COMMAND_WAIT = 2                     # seconds to gather what waits after CONNECT
@@ -479,6 +480,11 @@ def _publish_answer(client, cfg, cid, ans):
                    .encode("utf-8"), retain=False)
 
 
+def _plain(value, n):
+    """A field of a message from outside as text a UTF-8 file takes."""
+    return str(value).encode("utf-8", "replace").decode("utf-8")[:n]
+
+
 def _audit(audit, rec):
     if audit:
         try:
@@ -499,16 +505,18 @@ def handle_commands(client, cfg, cfg_dir, have, msgs, now, version, audit=None,
     seen = seen if isinstance(seen, dict) else {}
     n = 0
     for topic_name, payload in msgs:
+        # What arrives here is anyone's who may write on the control branch:
+        # it is dropped and logged, it never ends the run (CS 1347).
         try:
-            cmd = json.loads(payload.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+            cmd = json.loads(payload.decode("utf-8")) if len(payload) <= COMMAND_MAX else None
+        except (ValueError, UnicodeDecodeError, RecursionError):
             cmd = None
         state, why = fleet_cmd.judge(cmd, topic_name, cfg["node"], have["secret"], now,
                                      seen, have["accept"], have.get("tenants"))
         c = cmd if isinstance(cmd, dict) else {}
-        rec = {"at": fleet_cmd.iso(now), "id": str(c.get("id", ""))[:40],
-               "verb": str(c.get("verb", ""))[:40], "by": str(c.get("by", ""))[:120],
-               "topic": topic_name[:200], "verdict": state or "ignored", "why": why}
+        rec = {"at": fleet_cmd.iso(now), "id": _plain(c.get("id", ""), 40),
+               "verb": _plain(c.get("verb", ""), 40), "by": _plain(c.get("by", ""), 120),
+               "topic": _plain(topic_name, 200), "verdict": state or "ignored", "why": why}
         if state is None:
             _log_command(cfg_dir, rec)
             continue

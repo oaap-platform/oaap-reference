@@ -11054,6 +11054,7 @@ def _metrics_sender(args):
             die("sender set needs --url and --user (the secret is read from "
                 "standard input)")
         secret = sys.stdin.readline().strip()
+        was = metrics_sender.load_config(d)
         try:
             cfg = metrics_sender.configure(
                 d, args.url, args.user, secret, node=args.node, root=args.root,
@@ -11064,6 +11065,9 @@ def _metrics_sender(args):
             die(str(exc))
         metrics_sender.write_info(METRICS_DIR, cfg)
         metrics_sender.reset_state(METRICS_DIR)
+        if (was or {}).get("url") != cfg["url"] and _fleet_commands_off("another target"):
+            print("Commands from the hub are off: the former hub held the key "
+                  "(oaap fleet command enable makes a new one).")
         print(f"Sender set: {cfg['url']} as {cfg['user']} (secret stored, "
               "not shown).")
         print(f"  Topic: {cfg['root']}/{cfg['node']}/metrics/<series>")
@@ -11084,6 +11088,8 @@ def _metrics_sender(args):
             return
         print("Sender removed." if metrics_sender.remove_config(d, METRICS_DIR)
               else "No sender configured.")
+        if _fleet_commands_off("sender removed"):
+            print("Commands from the hub are off; its key is worth nothing now.")
         return
     if not cfg:
         print("No sender configured. Set one with: oaap metrics sender set "
@@ -12648,9 +12654,11 @@ class _BuildDrivers:
         rid = (ctx or {}).get("recipe") or ((ctx or {}).get("state") or {}).get("recipe")
         if not rid or not sid:
             return ""
+        me = self._tenant()[0]
         runs = sorted((st for st in tenant_build.list_states(RECIPE_RUN_DIR)
                        if st.get("kind") == "recipe" and st.get("recipe") == rid
-                       and st.get("label") == self.label and st.get("state") == "done"),
+                       and st.get("state") == "done" and me
+                       and _recipe_record_tenant(st) == me),
                       key=lambda st: st.get("created", ""), reverse=True)
         for st in runs:
             for rec in st.get("steps") or []:
@@ -15059,14 +15067,14 @@ def tenant_recipe_run(rid, label, given, who, role, drivers=None,
     it before anything happens (RFC-0109 D6)."""
     doc, digest, profile, values, chosen, _choices, _p = _recipe_prepare(
         rid, label, given, role, actor_tid=actor_tid, read_list=read_list)
-    held = tenant_recipe.open_run_for(RECIPE_RUN_DIR, values["label"])
+    run_tid = tenant_by_label(values["label"], include_former=False)[0]
+    held = _recipe_run_open(run_tid)
     if held:
         raise tenant_build.Refusal(
             f"run {held['id']} in '{held['label']}' is not finished "
             f"({held['state']}); continue it or roll it back first")
     drivers = drivers or _BuildDrivers(values["label"], who, role)
     drivers.recipe = setup_recipe_ref(doc["id"], doc.get("version"))
-    run_tid = tenant_by_label(values["label"], include_former=False)[0]
     from_app = app_recipe_meta(doc, run_tid)
     drivers.origin = _run_origin(doc, run_tid, values)
     blockers = tenant_recipe.preview_blockers(
@@ -15076,6 +15084,7 @@ def tenant_recipe_run(rid, label, given, who, role, drivers=None,
             "the preview found what stops this recipe, nothing was done: "
             + "; ".join(f"{r['id']}: {r['note']}" for r in blockers[:5]))
     state = tenant_recipe.new_run_state(doc, digest, values, chosen, who)
+    state["tid"] = run_tid
     # RFC-0119 stage 2: the run keeps the app its template came from, so the
     # page Assistenten can still say "Vorlage nicht mehr da" after a removal
     meta = app_template_meta(doc, run_tid) or from_app
@@ -15119,6 +15128,44 @@ def _recipe_drive(state, profile, drivers):
         tenant_recipe_view_write()
 
 
+def _recipe_record_tenant(rec, tenants=None):
+    """The id of the tenant a recipe run or request belongs to, or ''.
+
+    A record names its tenant by id (`tid`). One from before CS 1347 has only
+    the label, and a label is given anew once a tenant is gone or renamed:
+    it counts only for a tenant that had this label when the record was
+    made. What belongs to nobody is the operator's (command line)."""
+    tenants = load_tenants() if tenants is None else tenants
+    if rec.get("tid"):
+        return rec["tid"] if rec["tid"] in tenants else ""
+    label = str(rec.get("label") or "").strip().lower()
+    for tid, t in sorted(tenants.items()):
+        if label and t.get("label") == label:
+            since = max(str(t.get("created") or ""), str(t.get("label_since") or ""))
+            return "" if since > str(rec.get("created") or "") else tid
+    for tid, t in sorted(tenants.items()):
+        if label and label in former_labels(t) \
+                and str(t.get("created") or "") <= str(rec.get("created") or ""):
+            return tid
+    return ""
+
+
+def _recipe_run_open(tid):
+    """The unfinished recipe run of this tenant, or None (one at a time)."""
+    tenants = load_tenants()
+    return next((st for st in tenant_build.list_states(RECIPE_RUN_DIR)
+                 if st.get("state") in tenant_build.OPEN_STATES
+                 and _recipe_record_tenant(st, tenants) == tid), None)
+
+
+def _recipe_requests_open(label):
+    """The open requests of the tenant that carries this label NOW."""
+    tid, _t = tenant_by_label(label, include_former=False)
+    tenants = load_tenants()
+    return [r for r in recipe_request.all_requests(RECIPE_REQUEST_DIR)
+            if tid and recipe_request.is_open(r) and _recipe_record_tenant(r, tenants) == tid]
+
+
 def _recipe_load(run_id, role, actor_tid=None, undo=False):
     """A run, its recipe's profile and digest -- for the operator, or for
     the tenant_admin of the run's tenant. Going on (continue, confirm)
@@ -15129,20 +15176,26 @@ def _recipe_load(run_id, role, actor_tid=None, undo=False):
     state = tenant_build.load_state(RECIPE_RUN_DIR, run_id)
     if state.get("kind") != "recipe":
         raise tenant_build.Refusal(f"'{run_id}' is not a recipe's run")
+    owner = _recipe_record_tenant(state)
+    now_tid, _now = tenant_by_label(state.get("label", ""), include_former=False)
+    if role == "tenant_admin" and (not owner or owner != actor_tid):
+        raise tenant_build.Refusal("a tenant_admin acts on the runs of their "
+                                   "own tenant only")
+    if now_tid and now_tid != owner:
+        raise tenant_build.Refusal(f"run {run_id} belongs to an earlier tenant "
+                                   f"'{state.get('label')}', not to the one of that name today")
+    if owner and now_tid != owner:
+        raise tenant_build.Refusal(f"the tenant was renamed since run {run_id} "
+                                   f"('{state.get('label')}'); start a new run instead")
     kept = tenant_build.history_path(RECIPE_DIR, state["recipe"],
                                      state.get("digest"))
     doc, digest, _raw = tenant_recipe.read_recipe_file(
-        kept or tenant_recipe_path(state["recipe"], tenant_by_label(
-            state.get("label", ""), include_former=False)[0]))
+        kept or tenant_recipe_path(state["recipe"], owner or None))
     profile = tenant_recipe.as_profile(doc)
     if role == "tenant_admin":
-        tid, t = tenant_by_label(state.get("label", ""), include_former=False)
-        if not tid or tid != actor_tid:
-            raise tenant_build.Refusal("a tenant_admin acts on the runs of their "
-                                       "own tenant only")
         if not undo:
-            _recipe_tenant_gate(role, actor_tid, tid, t, doc)
-            _recipe_scope_gate(role, tid, profile, state.get("params") or {})
+            _recipe_tenant_gate(role, actor_tid, owner, _now, doc)
+            _recipe_scope_gate(role, owner, profile, state.get("params") or {})
     return state, profile, digest
 
 
@@ -15350,7 +15403,11 @@ def tenant_recipe_view_write():
         recipes += _app_template_rows(tenants, dflt)
         own_recipes, own_rows, own_types, own_packs = _own_content_view(tenants, dflt)
         recipes += own_recipes
-        runs = sorted(tenant_build.list_states(RECIPE_RUN_DIR),
+        # by the tenant's id: the page looks a record up by today's label,
+        # and one of a tenant that is gone has none (CS 1347)
+        def today(rec):
+            return (tenants.get(_recipe_record_tenant(rec, tenants)) or {}).get("label", "")
+        runs = sorted((dict(st, label=today(st)) for st in tenant_build.list_states(RECIPE_RUN_DIR)),
                       key=lambda st: st.get("created", ""), reverse=True)
         # RFC-0109 section 13: the requests, without what the portal does
         # not show (the full preview stays in the record on the host)
@@ -15358,6 +15415,7 @@ def tenant_recipe_view_write():
             "id", "label", "by", "by_name", "recipe", "version", "title", "text",
             "created", "delivery", "case", "note", "case_status", "case_label",
             "replies", "read", "released", "closed", "verdict")},
+            label=today(r), was=r.get("label", ""),
             state=recipe_request.state_text(r), open=recipe_request.is_open(r),
             # RFC-0115 stage 3: eine Anfrage nach einer Domain nennt sie
             domain=("" if r.get("recipe") else (r.get("values") or {}).get("domain", "")))
@@ -15569,7 +15627,7 @@ def tenant_recipe_request(label, who, role, actor_tid=None, recipe="", values=No
                                    "there is nobody to ask")
     if role == "tenant_admin" and (not actor_tid or tid != actor_tid):
         raise tenant_build.Refusal("a tenant_admin asks for their own tenant only")
-    if len(recipe_request.open_of(RECIPE_REQUEST_DIR, label)) >= recipe_request.MAX_OPEN:
+    if len(_recipe_requests_open(label)) >= recipe_request.MAX_OPEN:
         raise tenant_build.Refusal(
             f"'{label}' has {recipe_request.MAX_OPEN} open requests -- wait for "
             "the operator's answers first")
@@ -15597,6 +15655,7 @@ def tenant_recipe_request(label, who, role, actor_tid=None, recipe="", values=No
             title=title, values=values, text=text, seen=seen)
     except recipe_request.Refusal as exc:
         raise tenant_build.Refusal(str(exc))
+    req["tid"] = tid
     recipe_request.unique_id(RECIPE_REQUEST_DIR, req)
     recipe_request.save(RECIPE_REQUEST_DIR, req)
     _recipe_request_deliver(req)
@@ -15638,7 +15697,7 @@ def tenant_domain_request(label, who, role, actor_tid=None, domain="", text=""):
     bad = place.domain_refusal(name, ext, load_tenants(), tid)
     if bad:
         raise tenant_build.Refusal(bad)
-    if any((r.get("values") or {}).get("domain") for r in recipe_request.open_of(RECIPE_REQUEST_DIR, label)):
+    if any((r.get("values") or {}).get("domain") for r in _recipe_requests_open(label)):
         raise tenant_build.Refusal(f"'{label}' has asked for a domain already -- wait for the operator's answer")
     fits, said = domain_dns_check(name, ext)
     body = (f"Bitte die eigene Domain {name} an den Mandanten {label} binden (RFC-0115).\n"
@@ -15654,7 +15713,7 @@ def _domain_requests_done(label, name):
     """Once a domain is active, its open requests are answered: done, with the
     sentence the tenant reads on Einrichten (and in the case). Never raises."""
     try:
-        for r in recipe_request.open_of(RECIPE_REQUEST_DIR, label):
+        for r in _recipe_requests_open(label):
             if (r.get("values") or {}).get("domain") == name:
                 tenant_recipe_request_close(r["id"], "done", f"Die Domain {name} ist gebunden und aktiv.",
                                             "root", "root")
@@ -15709,7 +15768,7 @@ def recipe_requests_released(label, rid, words, who):
     each is marked, and its case gets a note (the release links to it)."""
     host = socket.gethostname()
     reg = load_registry()
-    for req in recipe_request.open_of(RECIPE_REQUEST_DIR, label):
+    for req in _recipe_requests_open(label):
         if req.get("recipe") != rid or req.get("released"):
             continue
         req["released"] = _iso_now()
@@ -15748,7 +15807,7 @@ def tenant_recipe_request_close(rid, verdict, text, who, role="root"):
         except (OSError, ValueError, subprocess.CalledProcessError):
             req["note"] = "der Vorgang konnte nicht geschlossen werden; bitte dort schließen"
     recipe_request.save(RECIPE_REQUEST_DIR, req)
-    tid, _t = tenant_by_label(req.get("label", ""), include_former=True)
+    tid = _recipe_record_tenant(req)
     audit_tenant("tenant.recipe.request.close", tid or default_tenant_id(), subject=rid,
                  who=who, role=role, detail=recipe_request.VERDICT_DE[verdict]
                  + (f": {text.strip()[:200]}" if (text or "").strip() else ""))
@@ -16543,6 +16602,7 @@ def cmd_tenant(args):
             former.append({"label": old, "until": _in_days(grace)})
         t["former_labels"] = former
         t["label"] = new
+        t["label_since"] = _iso_now()       # _recipe_record_tenant
         save_tenants(tenants)
         # Identifiers follow the label, so every instance of this tenant
         # moves to a new key -- registry, containers, network, gateway
@@ -45043,9 +45103,12 @@ def broker_watch(now=None):
     # A4 (RFC-0085 §18.3): the nodes paired through this entry -- their
     # retained `alive`, so the entry can judge them while their hub is away
     me = fleet_node_name()
+    gone = {}
     try:
+        entry = _pair_load().get("entry") or {}
+        gone = entry.get("gone") or {}      # hubs removed here: not "unreachable"
         paired = {n: str((r or {}).get("hub") or "")
-                  for n, r in ((_pair_load().get("entry") or {}).get("nodes") or {}).items()}
+                  for n, r in (entry.get("nodes") or {}).items()}
     except Exception:  # noqa: BLE001 -- no pairing file is no paired node
         paired = {}
     paired = {n: h for n, h in paired.items() if h and h != me and n != me}
@@ -45083,7 +45146,8 @@ def broker_watch(now=None):
         # only a hub's bridge INTO this node: oaap-fleet/bridge/<me>/<hub>.
         # This node's own outgoing bridges notify oaap-fleet/bridge/<entry>/<me>
         # locally and are the hub side's business (measured on oaap-test).
-        if len(p) == 4 and p[0] == "oaap-fleet" and p[1] == "bridge" and p[2] == me:
+        if len(p) == 4 and p[0] == "oaap-fleet" and p[1] == "bridge" and p[2] == me \
+                and p[3] not in gone:
             up = payload.decode("utf-8", "replace").strip() == "1"
             before = (old.get("hubs") or {}).get(p[3]) or {}
             since = before.get("since") if bool(before.get("up")) == up and \
@@ -46344,6 +46408,21 @@ def _fleet_command_service(a, tenant, out=None):
                   "Liste, sobald sie kommt (meist binnen ein bis zwei Minuten).")
 
 
+def _fleet_commands_off(why):
+    """The node left its hub, or changes to another one: the command secret
+    the former hub holds ends here. It outlived the pairing until CS 1347 --
+    a former hub at the same entry could still restart what the node had
+    opened. -> whether commands had been on."""
+    if not metrics_sender.disable_command(METRICS_SENDER_DIR):
+        return False
+    audit_fleet({"event": "command.disable", "by": f"oaap ({why})"})
+    try:
+        fleet_command_view_write()
+    except Exception:  # noqa: BLE001 -- the next minute writes it
+        pass
+    return True
+
+
 def fleet_command_enable(now=None):
     """Switch commands on (node). -> (config, made, session ok, session
     text). The same for the command line and the card (§11 L4)."""
@@ -46854,6 +46933,11 @@ try:
                if k.get("kind") == "node" and k.get("node") == node
                and not k.get("revoked") and (k.get("expires") or "") > now
                and (not label or k.get("label") == label)]
+    elif op == "hub":
+        hub = os.environ["OAAP_P_HUB"]
+        out = [k["id"] for k in m.load_keys()
+               if k.get("label") in ("pair:" + hub, "pair-entry:" + hub)
+               and k.get("kind") in ("node", "operator") and not k.get("revoked")]
     elif op == "issue":
         rec, secret = m.issue_broker_key(
             os.environ["OAAP_P_KIND"], os.environ["OAAP_P_NAME"],
@@ -46903,6 +46987,11 @@ def _pair_identity(op, env=None, stdin=None):
 
 def _pair_active(node, label=""):
     return _pair_identity("active", {"OAAP_P_NODE": node, "OAAP_P_LABEL": label})
+
+
+def _pair_hub_keys(hub):
+    """Every key the coupling with `hub` made here: its own, its nodes'."""
+    return _pair_identity("hub", {"OAAP_P_HUB": hub})
 
 
 def _pair_revoke(kid, why):
@@ -47317,6 +47406,8 @@ def fleet_pair_apply(text, classes=None, now=None):
         raise fleet_pair.Refusal(f"Der Sender ließ sich nicht einrichten: {exc}") from None
     metrics_sender.write_info(METRICS_DIR, cfg)
     metrics_sender.reset_state(METRICS_DIR)
+    off = (_pair_load()["node"].get("hub") != obj["hub"]
+           and _fleet_commands_off(f"paired with {obj['hub']}"))
     with _pair_tx() as d:
         d["node"] = {"hub": obj["hub"], "entry": obj["entry"], "https": obj["https"],
                      "fp": obj.get("fp", ""), "address": obj.get("address", ""),
@@ -47327,7 +47418,9 @@ def fleet_pair_apply(text, classes=None, now=None):
     way = "direkt" if obj["entry"] == obj["hub"] else f"über {obj['entry']}"
     return (f"Gekoppelt: dieser Knoten sendet als {obj['node']} an die Zentrale "
             f"{obj['hub']} {way} ({', '.join(cfg.get('classes') or [])}). "
-            "Die Zentrale sieht ihn innerhalb einer Minute.")
+            "Die Zentrale sieht ihn innerhalb einer Minute."
+            + (" Kommandos sind aus: den bisherigen Schlüssel hält die frühere Zentrale. "
+               "Bei Bedarf neu einschalten (Flotte → Kommandos)." if off else ""))
 
 
 def fleet_pair_classes(classes):
@@ -47363,10 +47456,12 @@ def fleet_pair_unpair():
         except fleet_pair.Refusal as exc:
             told = f"{p.get('entry')} nicht erreicht ({exc}) -- an der Zentrale 'Knoten entfernen'"
     metrics_sender.remove_config(METRICS_SENDER_DIR, METRICS_DIR)
+    off = _fleet_commands_off("unpaired")
     with _pair_tx() as d2:
         d2["node"] = {}
     audit_fleet({"event": "pair.unpair", "told": told[:200]})
-    return f"Kopplung gelöst; {told}. Die Warteschlange bleibt."
+    return (f"Kopplung gelöst; {told}. Die Warteschlange bleibt."
+            + (" Kommandos der Zentrale sind ausgeschaltet." if off else ""))
 
 
 def fleet_pair_way(node, via="", now=None):
@@ -47406,6 +47501,21 @@ def fleet_pair_offer(replace="", now=None):
     return text, rec["expires"]
 
 
+def fleet_pair_hub_remove(hub, now=None):
+    """The entry's operator ends a hub's coupling (CS 1347): its key, its
+    right to sign codes, and the keys of the nodes it coupled here."""
+    now = now or time.time()
+    hub = (hub or "").strip()
+    with _pair_tx() as d:
+        nodes, kids = fleet_pair.drop_hub(
+            d["entry"], hub, now, fleet_node_name(), _pair_hub_keys,
+            lambda kid: _pair_revoke(kid, f"the hub {hub} was removed at this entry"))
+    audit_fleet({"event": "pair.hub-remove", "hub": hub, "nodes": nodes, "keys": len(kids)})
+    return (f"Zentrale {hub} entfernt: {len(kids)} Schlüssel widerrufen, sie kann hier keine "
+            "Knoten mehr koppeln."
+            + (f" Neu zu koppeln: {', '.join(nodes)}." if nodes else ""))
+
+
 def fleet_pair_job(req, role, actor):
     """The page "Flotte" (server_admin only) -> (ok, sentence, file text or "")."""
     if role != "server_admin":
@@ -47427,6 +47537,8 @@ def fleet_pair_job(req, role, actor):
             return True, fleet_pair_entry_add(str(a.get("text") or "")), ""
         if op == "remove":
             return True, fleet_pair_remove(str(a.get("node") or "")), ""
+        if op == "hub-remove":
+            return True, fleet_pair_hub_remove(str(a.get("hub") or "")), ""
         if op == "apply":
             return True, fleet_pair_apply(str(a.get("text") or ""), a.get("classes")), ""
         if op == "classes":
@@ -47449,7 +47561,7 @@ def _pair_read_text(src):
 
 
 def cmd_fleet_pair(args):
-    """`oaap fleet pair show|code|offer|entry|apply|classes|unpair|remove|way`."""
+    """`oaap fleet pair show|code|offer|entry|apply|classes|unpair|remove|remove-hub|way`."""
     act = args.action
     classes = ([c.strip() for c in args.classes.split(",") if c.strip()]
                if getattr(args, "classes", None) else None)
@@ -47502,6 +47614,9 @@ def cmd_fleet_pair(args):
         if act == "remove":
             print(fleet_pair_remove(args.label or die("fleet pair remove <node>")))
             return
+        if act == "remove-hub":
+            print(fleet_pair_hub_remove(args.label or die("fleet pair remove-hub <hub>")))
+            return
         if act == "way":
             print(fleet_pair_way(args.label or die("fleet pair way <node> [--via <entry>]"),
                                  args.via or ""))
@@ -47510,7 +47625,7 @@ def cmd_fleet_pair(args):
         die(str(exc))
     die("fleet pair: show | code <node> [--via <entry>] [--lan] [--replace] | "
         "offer [<hub> --replace] | entry <file> | apply <file> [--classes ...] | classes --classes ... | unpair | "
-        "remove <node> | way <node> [--via <entry>]")
+        "remove <node> | remove-hub <hub> | way <node> [--via <entry>]")
 
 
 # ------------------------------------------- tenant asset universe (RFC-0088)
@@ -58597,7 +58712,7 @@ def build_parser():
     pf.add_argument("action", choices=["issue", "list", "revoke", "show", "twin",
                                        "count", "pseudonym", "names", "default",
                                        "code", "offer", "entry", "apply", "classes",
-                                       "unpair", "remove", "way",
+                                       "unpair", "remove", "remove-hub", "way",
                                        # RFC-0089 'command'
                                        "enable", "disable", "accept", "refuse", "key",
                                        "add", "send", "run", "link", "unlink"])

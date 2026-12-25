@@ -89,7 +89,7 @@ def decode(text):
     try:
         raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
         obj = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         raise Refusal("Die Kopplungsdatei ist beschädigt.") from None
     if s.startswith(COUPLE_PREFIX) and isinstance(obj, dict) and             obj.get("kind") != COUPLE_KIND:
         raise Refusal(f"Das ist eine Kopplung für einen Schlüssel "
@@ -108,6 +108,12 @@ def canonical(obj):
 
 def mac(obj, secret):
     return hmac.new(secret.encode("utf-8"), canonical(obj), hashlib.sha256).hexdigest()
+
+
+def _same(a, b):
+    """compare_digest for text from outside: any letter, no TypeError."""
+    return hmac.compare_digest(str(a).encode("utf-8", "replace"),
+                               str(b).encode("utf-8", "replace"))
 
 
 def digest(s):
@@ -222,8 +228,7 @@ def claim_node(state, body, now, self_name, active_keys, issue, revoke):
         raise Refusal("Dieser Code ist für einen anderen Eingang.")
     hub = obj.get("hub", "")
     known = (state.get("hubs") or {}).get(hub) or {}
-    if not known.get("secret") or not hmac.compare_digest(
-            mac(obj, known["secret"]), str(obj.get("mac", ""))):
+    if not known.get("secret") or not _same(mac(obj, known["secret"]), obj.get("mac", "")):
         # forged, or signed by a hub this entry does not (or no longer) know
         raise Refusal("Der Code ist ungültig.")
     if expired(obj, now):
@@ -298,6 +303,7 @@ def claim_entry(state, body, now, self_name, issue_operator, broker, revoke=None
     pair_secret = secrets.token_urlsafe(32)
     hubs = state.setdefault("hubs", {})
     hubs[hub] = {"secret": pair_secret, "since": _iso(now), "operator": kid}
+    (state.get("gone") or {}).pop(hub, None)
     return {"ok": True, "entry": self_name, "operator_user": kid,
             "operator_secret": op_secret, "pair_secret": pair_secret,
             "broker": broker}
@@ -320,8 +326,8 @@ def revoke_node(state, body, now, active_keys, revoke):
     except (TypeError, ValueError):
         ts = 0
     nonce = str(body.get("nonce", ""))
-    if not known.get("secret") or not nonce or not hmac.compare_digest(
-            revoke_mac(known["secret"], hub, node, ts, nonce), str(body.get("mac", ""))):
+    if not known.get("secret") or not nonce or not _same(
+            revoke_mac(known["secret"], hub, node, ts, nonce), body.get("mac", "")):
         raise Refusal("Nicht berechtigt.")
     if abs(now - ts) > REVOKE_SKEW:
         raise Refusal("Die Anfrage ist zu alt (Uhrzeit der Zentrale prüfen).")
@@ -336,6 +342,66 @@ def revoke_node(state, body, now, active_keys, revoke):
         gone.append(kid)
     rec = (state.get("nodes") or {}).pop(node, None)
     return {"ok": True, "node": node, "revoked": len(gone), "known": rec is not None}
+
+
+def drop_hub(state, hub, now, self_name, hub_keys, revoke):
+    """The entry's operator ends a hub's coupling -> (node names, keys gone).
+
+    Revoking the hub's operator key alone (`oaap key revoke`) stopped its
+    bridge, yet it kept the pairing secret and could go on signing node
+    codes, each a key for a year at this entry (CS 1347). So all of it goes:
+    the secret first, then every key its coupling made (`hub_keys(hub)` ->
+    ids: its operator key and its nodes' keys), an open renewal offer.
+    `gone` keeps the name, so the broker's watch does not report a hub that
+    was sent away as unreachable; coupling it anew clears it."""
+    rec = (state.get("hubs") or {}).get(hub)
+    if rec is None:
+        raise Refusal(f"Eine Zentrale '{hub}' ist hier nicht gekoppelt.")
+    if hub == self_name or rec.get("direct"):
+        raise Refusal("Das ist dieser Knoten selbst; seine Knoten entfernt man einzeln.")
+    del state["hubs"][hub]
+    state["offers"] = [o for o in _prune(state.get("offers"), now) if o.get("replace") != hub]
+    nodes = sorted(n for n, p in (state.get("nodes") or {}).items() if (p or {}).get("hub") == hub)
+    for n in nodes:
+        del state["nodes"][n]
+    state.setdefault("gone", {})[hub] = int(now)
+    kids = list(dict.fromkeys(list(hub_keys(hub)) + ([rec["operator"]] if rec.get("operator")
+                                                     else [])))
+    for kid in kids:
+        revoke(kid)
+    return nodes, kids
+
+
+def door_problem(op, args, view, now):
+    """What a call at /fleet/pair/<op> already fails on, judged by the page's
+    view (no secret in it) -- before it takes the host's queue and a portal
+    worker (CS 1347). '' = let the host judge. The sentences are the host's
+    own, so the door tells a stranger nothing more than before."""
+    view = view if isinstance(view, dict) else {}
+    if not view.get("is_entry"):
+        return "Dieser Knoten nimmt keine Kopplungen an."
+    hubs = {h.get("name") for h in view.get("hubs") or []}
+    if op == "claim":
+        try:
+            obj = decode(args.get("code", ""))
+        except Refusal:
+            return "Der Code ist ungültig."
+        if obj.get("type") != "node-code" or obj.get("hub") not in hubs:
+            return "Der Code ist ungültig."
+        if expired(obj, now):
+            return "Der Code ist abgelaufen. An der Zentrale einen neuen erzeugen."
+    elif op == "entry":
+        if not view.get("offers"):
+            return ("Das Angebot ist ungültig, abgelaufen oder schon benutzt. Am "
+                    "Eingang ein neues erzeugen.")
+    elif op == "revoke":
+        if args.get("hub") not in hubs or abs(now - int(args.get("ts") or 0)) > REVOKE_SKEW:
+            return "Nicht berechtigt."
+    elif op == "unpair":
+        if not args.get("key") or args.get("node") not in {
+                p.get("node") for p in view.get("paired") or []}:
+            return "Nicht berechtigt."
+    return ""
 
 
 # ---------------------------------------------------------- the hub's bridge

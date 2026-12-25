@@ -548,7 +548,9 @@ def _request_row(r):
             "ok" if r.get("released") or r.get("verdict") == "done"
             or r.get("case_status") in ("answered", "closed") else
             "todo")
-    return {"id": r.get("id", ""), "label": r.get("label", ""),
+    # `was`: das Kürzel eines Mandanten, den es nicht mehr gibt (CS 1347)
+    return {"id": r.get("id", ""),
+            "label": r.get("label") or (f"{r['was']} (nicht mehr da)" if r.get("was") else ""),
             "what": r.get("title") or r.get("recipe") or (r.get("text") or "")[:80],
             "recipe": r.get("recipe", ""), "text": r.get("text", ""),
             "by": r.get("by_name") or r.get("by", ""),

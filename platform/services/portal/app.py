@@ -14,6 +14,7 @@ blue palette, hexagon mark, German UI, floorplans, no external
 resources.
 """
 
+import contextlib
 import json
 import os
 import re
@@ -21,6 +22,11 @@ import sys
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote
 from urllib.parse import parse_qsl as _parse_qsl, urlencode as _urlencode
+
+try:
+    import fcntl
+except ImportError:          # a desk without it (the tests)
+    fcntl = None
 
 import requests
 from flask import (Flask, Response, g, make_response, redirect, render_template_string,
@@ -23136,6 +23142,22 @@ def _pair_clean(op, body):
     return out
 
 
+@contextlib.contextmanager
+def _pair_slot():
+    """One call at the pairing door at a time, over all of the portal's
+    workers: a call waits for the host, and the portal has four of them
+    (CS 1347). Yields False when another one waits."""
+    os.makedirs(SPOOL_DIR, exist_ok=True)
+    with open(os.path.join(SPOOL_DIR, "fleet-pair-door.lock"), "a") as lk:
+        if fcntl:
+            try:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                yield False
+                return
+        yield True
+
+
 def _pair_wait(rid, seconds):
     """The job's result once the host wrote it -- and then gone from disk:
     it may hold a key."""
@@ -23157,28 +23179,45 @@ def fleet_pair_door(op):
     key = f"pair:{_client_ip()}"
     if _deploy_blocked(key):
         return {"ok": False, "error": "Zu viele Versuche -- eine Minute warten."}, 429
-    if (request.content_length or 0) > PAIR_BODY_MAX:
+    if request.content_length is None:
+        return {"ok": False, "error": "Länge der Anfrage fehlt."}, 411
+    if request.content_length > PAIR_BODY_MAX:
         return {"ok": False, "error": "Anfrage zu groß."}, 413
-    body = request.get_json(silent=True)
+    try:
+        body = request.get_json(silent=True)
+    except RecursionError:
+        body = None
     if not isinstance(body, dict):
         return {"ok": False, "error": "Kein JSON."}, 400
     args = _pair_clean(op, body)
-    if op == "claim":
-        try:
-            fleet_pair.decode(args.get("code", ""))
-        except fleet_pair.Refusal:
+    bad = fleet_pair.door_problem(op, args, _read_json(FLEET_PAIR_VIEW), _time.time())
+    if bad:
+        _deploy_failed(key)
+        return {"ok": False, "error": bad}, 403
+    with _pair_slot() as mine:
+        if not mine:
             _deploy_failed(key)
-            return {"ok": False, "error": "Der Code ist ungültig."}, 400
+            return {"ok": False, "error": "Gerade läuft eine andere Kopplung. In einer Minute "
+                                          "noch einmal."}, 503
+        return _pair_call(op, args, key)
+
+
+def _pair_call(op, args, key):
+    """Hand the call to the host and wait for its word. Whatever does not
+    end well counts against the caller's address, the busy host too: a try
+    that costs a worker half a minute is a try."""
     rid = management_api.enqueue("", "", op, args, action="fleet-pair-public")
     res = _pair_wait(rid, PAIR_WAIT_SECONDS)
     if res is None:
         try:
             os.remove(os.path.join(SPOOL_QUEUE, f"{rid}.json"))      # withdrawn: nothing happened
+            _deploy_failed(key)
             return {"ok": False, "error": "Der Knoten ist gerade beschäftigt (ein Bau "
                                           "läuft). In ein paar Minuten noch einmal."}, 503
         except OSError:
             res = _pair_wait(rid, 15)                                 # it is running: a little longer
         if res is None:
+            _deploy_failed(key)
             return {"ok": False, "error": "Der Knoten hat nicht rechtzeitig geantwortet."}, 504
     if res.get("ok") and isinstance(res.get("answer"), dict):
         _deploy_succeeded(key)
@@ -23235,7 +23274,7 @@ FLEET_PAIR_BODY = """
     Knoten nicht von einem entfernten unterscheiden. Die Zentrale kann keine Klasse verlangen, die
     dieser Knoten nicht anbietet.</p>
   </form>
-  <form method="post" action="/flotte/kopplung" onsubmit="return confirm('Kopplung wirklich lösen? Der Knoten sendet danach nichts mehr.');">
+  <form method="post" action="/flotte/kopplung" onsubmit="return confirm('Kopplung wirklich lösen? Der Knoten sendet danach nichts mehr und nimmt keine Kommandos der Zentrale mehr an.');">
     <input type="hidden" name="op" value="unpair">
     <button class="danger">{{ "Kopplung lösen" if pv.node else "Sender entfernen" }}</button>
   </form>
@@ -23307,7 +23346,11 @@ FLEET_PAIR_BODY = """
   <h2>Eingang für eine Zentrale</h2>
   <p>Dieser Knoten hat einen von außen erreichbaren Broker und kann Knoten an eine Zentrale
   weiterreichen, die selbst nicht erreichbar ist (zum Beispiel im Heimnetz).</p>
-  {% if pv.hubs %}<p>Zentralen: {% for h in pv.hubs %}<strong>{{ h.name }}</strong>{% if h.direct %} (dieser Knoten selbst){% endif %} seit {{ h.since }}{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
+  {% if pv.hubs %}<p>Zentralen:</p><ul>{% for h in pv.hubs %}<li><strong>{{ h.name }}</strong>{% if h.direct %} (dieser Knoten selbst){% endif %} seit {{ h.since }}
+    {% if not h.direct %}{% set its = pv.paired | selectattr("hub", "equalto", h.name) | map(attribute="node") | list %}
+    <form method="post" action="/flotte/kopplung" style="display:inline" data-ask="Zentrale {{ h.name }} von diesem Eingang entfernen? Ihr Schlüssel wird widerrufen, ebenso die Schlüssel der Knoten, die sie hier gekoppelt hat{% if its %} ({{ its | join(', ') }}){% endif %}. Diese Knoten müssen danach neu gekoppelt werden." onsubmit="return confirm(this.dataset.ask)">
+      <input type="hidden" name="op" value="hub-remove"><input type="hidden" name="hub" value="{{ h.name }}">
+      <button class="danger">Entfernen</button></form>{% endif %}</li>{% endfor %}</ul>{% endif %}
   {% if pv.paired %}<p>Durch Kopplung angemeldete Knoten: {% for p in pv.paired %}{{ p.node }} → {{ p.hub }}{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
   <form method="post" action="/flotte/kopplung">
     <input type="hidden" name="op" value="offer">
@@ -23410,6 +23453,8 @@ def fleet_pair_act():
         args = {"node": (request.form.get("node") or "").strip().lower()[:40]}
     elif op == "offer":
         args = {"replace": (request.form.get("replace") or "").strip()[:40]}
+    elif op == "hub-remove":
+        args = {"hub": (request.form.get("hub") or "").strip()[:40]}
     elif op != "unpair":
         return redirect("/flotte?err=" + quote("Diesen Schritt gibt es nicht."), code=303)
     rid = management_api.enqueue(mine, role, op, args, action="fleet-pair")

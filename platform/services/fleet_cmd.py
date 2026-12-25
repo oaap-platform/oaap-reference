@@ -105,7 +105,7 @@ def read_key_text(text):
     body = s[len(KEY_PREFIX):]
     try:
         obj = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         raise Refusal("Der Kommandoschlüssel ist beschädigt.") from None
     if not isinstance(obj, dict) or obj.get("v") != 1 or obj.get("type") != "cmd-key":
         raise Refusal("Der Kommandoschlüssel ist beschädigt.")
@@ -125,6 +125,18 @@ def canonical(cmd):
 def signature(cmd, secret):
     return "hmac-sha256:" + hmac.new(secret.encode("utf-8"), canonical(cmd),
                                      hashlib.sha256).hexdigest()
+
+
+def signed_by(cmd, secret):
+    """Whether the signature is this secret's. Never raises: the message
+    comes from outside, and one with a letter HMAC cannot compare (an
+    umlaut, a lone surrogate) or nested without end ended the sender's
+    whole run -- no `alive`, the node looked silent (CS 1347)."""
+    try:
+        return hmac.compare_digest(signature(cmd, secret).encode("ascii"),
+                                   str(cmd.get("sig", "")).encode("utf-8"))
+    except (ValueError, TypeError, RecursionError):
+        return False
 
 
 def new_id(now):
@@ -250,7 +262,7 @@ def judge(cmd, topic, node, secret, now, seen, accept, tenants=None):
         return None, "schon bearbeitet"
     if not secret:
         return "refused", "dieser Knoten nimmt keine Kommandos an (kein Schlüssel)"
-    if not hmac.compare_digest(signature(cmd, secret), str(cmd.get("sig", ""))):
+    if not signed_by(cmd, secret):
         return "refused", "Signatur stimmt nicht"
     if set(cmd) - set(FIELDS):
         return "refused", "unbekannte Felder"
