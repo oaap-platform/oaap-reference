@@ -152,9 +152,9 @@ ok("the machine principal is named 'instance:<name>', never the bare name",
 
 print("\n=== oaap.core.host: 'store' profile carries 'twin' with it, both ways ===")
 ok("add-profile starts 'twin' alongside 'store'",
-   '_compose("--profile", "store", "up", "-d", "store", "twin")' in appctl_src)
+   '_compose("--profile", "store", "up", "-d", *STORE_SERVICES)' in appctl_src)
 ok("remove-profile stops 'twin' alongside 'store'",
-   '_compose("stop", "store", "twin")' in appctl_src)
+   '_compose("stop", *STORE_SERVICES)' in appctl_src)
 
 print("\n=== docker-compose.yml: 'twin' is gated exactly like 'store' ===")
 twin_block = compose_src.split("\n  twin:")[1].split("\n\n")[0]

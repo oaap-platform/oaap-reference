@@ -19714,11 +19714,12 @@ def cmd_node(args):
                 # 'twin' alongside 'store' (RFC-0031 Schritt 3): it is
                 # nothing without Postgres and gated by the same profile
                 # (docker-compose.yml), so the one command that starts
-                # the capability starts both halves of it.
-                _compose("--profile", "store", "up", "-d", "store", "twin")
-                print("The managed Postgres and the digital twin service "
-                      "are starting ('docker compose ... --profile store "
-                      "up -d store twin').")
+                # the capability starts every part of it.
+                _compose("--profile", "store", "up", "-d", *STORE_SERVICES)
+                print("The managed Postgres and the digital twin with its "
+                      "webhooks and event bus are starting ('docker compose "
+                      "... --profile store up -d "
+                      + " ".join(STORE_SERVICES) + "').")
                 # oaap.data.store 0.2: a fresh store comes up with the
                 # image's own login rules. Close it as soon as it answers;
                 # if it does not answer in time, the first client it gets
@@ -19743,11 +19744,11 @@ def cmd_node(args):
                           "run 'sudo oaap data store close'.")
             except (subprocess.CalledProcessError, OSError) as e:
                 err = (getattr(e, "stderr", "") or "").strip().splitlines()
-                print(f"WARNING: could not start the 'store'/'twin' services"
+                print(f"WARNING: could not start the services of 'store'"
                       + (f": {err[-1]}" if err else f": {e}") + ".")
                 print("Check with: docker compose --project-directory "
                       f"{APP_DIR} --project-name oaap --profile store "
-                      "up -d store twin")
+                      "up -d " + " ".join(STORE_SERVICES))
         if profile == "fleet-hub":
             try:
                 _fleet_compose("up", "-d", "--no-deps", "fleet")
@@ -19866,11 +19867,11 @@ def cmd_node(args):
                       "check 'docker ps'.")
         if profile == "store":
             try:
-                _compose("stop", "store", "twin")
+                _compose("stop", *STORE_SERVICES)
                 print("The managed Postgres and digital-twin containers "
                       "were stopped (Postgres's data volume is kept).")
             except (subprocess.CalledProcessError, OSError):
-                print("WARNING: could not stop the 'store'/'twin' "
+                print("WARNING: could not stop the 'store' "
                       "containers — check 'docker ps'.")
         if profile == "broker":
             try:
@@ -19911,6 +19912,14 @@ def cmd_node(args):
 # verb already means the app/package store (oaap.apps.runtime, RFC-0012).
 
 STORE_CONTAINER = "oaap-store-1"  # compose v2 default: <project>-<service>-1
+
+
+# The four services of the node profile 'store' (docker-compose.yml): Postgres,
+# the twin, its outgoing webhooks and the push of the event bus. One list for
+# starting, stopping and the hint on failure -- 'hooks' and 'bus' were missing
+# from the two hand-written ones, so events waited until the next update
+# (CS 1349). test_store_profile.py holds it against docker-compose.yml.
+STORE_SERVICES = ("store", "twin", "hooks", "bus")
 
 
 def _compose(*compose_args):
