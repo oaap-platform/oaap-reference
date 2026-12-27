@@ -616,6 +616,14 @@ def is_npm(c):
     return NPM_IMAGE in img
 
 
+def npm_containers(containers, own_containers=()):
+    """The NPM containers of this node. An app of OAAP is none, whatever its
+    image is called: a tenant names its own app, and what is NPM here is read
+    by root and stopped by the switch (CS 1352)."""
+    own = set(own_containers or ())
+    return [c for c in containers or [] if is_npm(c) and not is_own(c, own)]
+
+
 def npm_data_source(c):
     """(kind, host path) of the container's /data mount: ('volume', name)
     or ('bind', path); ('', '') when it has none."""
@@ -634,37 +642,54 @@ def _as_list(v):
     try:
         import json
         x = json.loads(v or "[]")
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return []
     return x if isinstance(x, list) else []
 
 
+def _host_word(v):
+    """A name out of NPM's data as it may be shown and put into a command:
+    letters, digits and `*.-_:[]`, anything else a `?` (§10.8)."""
+    t = str(v or "").strip()[:253]
+    return "".join(ch if ch.isalnum() or ch in "*.-_:[]" else "?" for ch in t)
+
+
 def npm_hosts_from_rows(rows):
     """Rows of NPM's table `proxy_host` (dicts) -> hosts. Deleted rows are
-    dropped; a disabled host is kept and says so."""
+    dropped; a disabled host is kept and says so. A row that is none of
+    NPM's is left out, never the whole list."""
     out = []
     for r in rows or []:
-        if int(r.get("is_deleted") or 0):
-            continue
-        domains = [str(d).lower().strip().rstrip(".") for d in _as_list(r.get("domain_names"))
-                   if str(d).strip()]
-        if not domains:
-            continue
         try:
-            port = int(r.get("forward_port") or 0)
-        except (TypeError, ValueError):
-            port = 0
-        out.append({"id": int(r.get("id") or 0), "domains": domains,
-                    "scheme": str(r.get("forward_scheme") or "http").lower(),
-                    "host": str(r.get("forward_host") or "").strip(),
-                    "port": port,
-                    "enabled": bool(int(r.get("enabled") if r.get("enabled") is not None
-                                        else 1)),
-                    "access_list": bool(int(r.get("access_list_id") or 0)),
-                    "certificate": bool(int(r.get("certificate_id") or 0)),
-                    "websockets": bool(int(r.get("allow_websocket_upgrade") or 0)),
-                    "advanced": bool(str(r.get("advanced_config") or "").strip())})
+            h = _npm_host(r)
+        except (TypeError, ValueError, ArithmeticError):
+            continue
+        if h:
+            out.append(h)
     return sorted(out, key=lambda h: h["id"])
+
+
+def _npm_host(r):
+    """One row of `proxy_host` as a host, None for a deleted or empty one."""
+    if int(r.get("is_deleted") or 0):
+        return None
+    domains = [_host_word(d).lower().rstrip(".") for d in _as_list(r.get("domain_names"))
+               if str(d).strip()]
+    if not domains:
+        return None
+    try:
+        port = int(r.get("forward_port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    return {"id": int(r.get("id") or 0), "domains": domains,
+            "scheme": "https" if str(r.get("forward_scheme")).lower() == "https" else "http",
+            "host": _host_word(r.get("forward_host")),
+            "port": port,
+            "enabled": bool(int(r.get("enabled") if r.get("enabled") is not None else 1)),
+            "access_list": bool(int(r.get("access_list_id") or 0)),
+            "certificate": bool(int(r.get("certificate_id") or 0)),
+            "websockets": bool(int(r.get("allow_websocket_upgrade") or 0)),
+            "advanced": bool(str(r.get("advanced_config") or "").strip())}
 
 
 _CONF_SET = re.compile(r"^\s*set\s+\$(forward_scheme|server|port)\s+\"?([^\";\s]+)\"?\s*;",
@@ -683,7 +708,7 @@ def npm_hosts_from_conf(files):
             continue
         sets = dict(_CONF_SET.findall(text or ""))
         names = _CONF_NAME.search(text or "")
-        domains = [d.lower().rstrip(".") for d in (names.group(1).split() if names else [])]
+        domains = [_host_word(d).lower().rstrip(".") for d in (names.group(1).split() if names else [])]
         try:
             port = int(sets.get("port") or 0)
         except ValueError:
@@ -691,8 +716,8 @@ def npm_hosts_from_conf(files):
         if not domains or not sets.get("server"):
             continue
         out.append({"id": int(m.group(1)), "domains": domains,
-                    "scheme": sets.get("forward_scheme", "http").lower(),
-                    "host": sets["server"], "port": port, "enabled": True,
+                    "scheme": "https" if sets.get("forward_scheme", "").lower() == "https" else "http",
+                    "host": _host_word(sets["server"]), "port": port, "enabled": True,
                     "access_list": "auth_basic" in (text or "")
                                    or "allow " in (text or ""),
                     "certificate": "ssl_certificate" in (text or ""),
@@ -774,7 +799,9 @@ def npm_proposals(hosts, targets, adopted):
     {project: record}. state: "taken" (every domain is an own address of
     an exposure of that stack), "ready" (adopted, exposure to make),
     "adopt" (the stack is not adopted yet), "foreign" (OAAP cannot take
-    it), "off" (disabled in NPM)."""
+    it), "off" (disabled in NPM). The command is copied into a root shell:
+    it carries only full host names, and every word is quoted."""
+    import shlex
     out = []
     for h in hosts or []:
         t = targets.get(h["id"]) or {"kind": "none", "why": "?"}
@@ -796,21 +823,27 @@ def npm_proposals(hosts, targets, adopted):
             rec = (adopted or {}).get(t["project"])
             if rec is None:
                 p["state"] = "adopt"
-                p["command"] = (f"sudo oaap stacks adopt {t['project']} --tenant <mandant>")
+                p["command"] = (f"sudo oaap stacks adopt {shlex.quote(t['project'])} "
+                                "--tenant <mandant>")
             else:
                 have = {a for e in rec.get("exposures") or []
                         for a in e.get("addresses") or []}
                 missing = [d for d in h["domains"] if d not in have]
+                good = [d for d in missing if HOST_RE.match(d)]
+                if len(good) < len(missing):
+                    notes.append("kein vollständiger Name, nicht übernehmbar: "
+                                 + ", ".join(d for d in missing if d not in good))
                 if not missing:
                     p["state"] = "taken"
                 else:
                     p["state"] = "ready"
                     label = re.sub(r"[^a-z0-9-]", "-", h["domains"][0].split(".")[0])[:40]
                     label = label.strip("-") or f"npm{h['id']}"
-                    p["command"] = (
-                        f"sudo oaap stacks expose {t['project']} --name {label} "
-                        f"--service {t['service']} --port {t['port']} "
-                        + " ".join(f"--address {d}" for d in missing))
+                    if good:
+                        p["command"] = shlex.join(
+                            ["sudo", "oaap", "stacks", "expose", t["project"], "--name", label,
+                             "--service", t["service"], "--port", str(t["port"])]
+                            + [w for d in good for w in ("--address", d)])
         out.append(p)
     return out
 

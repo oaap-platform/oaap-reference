@@ -557,7 +557,7 @@ print("=== die App: Service Worker und Konten ===")
 sys.path.insert(0, os.path.join(SERVICES, "portal"))
 import mobile_view as mv  # noqa: E402
 sw = mv.SERVICE_WORKER
-ok("Service Worker: neue Fassung (m-4)", mv.SW_VERSION == "m-4" and "'m-4'" in sw)
+ok("Service Worker: neue Fassung (m-5)", mv.SW_VERSION == "m-5" and "'m-5'" in sw)
 ok("Service Worker zeigt den Push, der Tipp öffnet das Konto",
    "addEventListener('push'" in sw and "showNotification" in sw
    and "notificationclick" in sw and "?id=" in sw)

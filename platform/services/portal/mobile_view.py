@@ -30,12 +30,14 @@ Without a pairing the app works as in stage 1, with the browser's login.
 
 Pure: strings and bytes for the routes in app.py.
 """
+import base64
+import hashlib
 import json
 import struct
 import zlib
 
 THEME = "#0b3d5c"
-SW_VERSION = "m-4"
+SW_VERSION = "m-5"
 
 
 def colour_hex(key):
@@ -237,7 +239,7 @@ padding:12px 18px;min-height:48px;margin:4px 8px 4px 0}
 .btn.sec{background:none;color:var(--fg);border:1px solid var(--line)}
 .big{font-size:20px;word-break:break-all;margin:6px 0 10px}
 .qr{width:200px;max-width:100%;background:#fff;padding:8px;border-radius:8px}
-.qr svg{width:100%;height:auto;display:block}
+.qr img{width:100%;height:auto;display:block}
 label.chk{display:block;padding:8px 0;min-height:40px}
 label.chk input{width:20px;height:20px;vertical-align:-4px}
 </style>
@@ -280,6 +282,13 @@ function cur(){return ids.find(x=>x.id===active)||null;}
 // stage 2b: an identity of another node carries that node's address (base);
 // at home base is '' and every path stays relative
 const at=(p,path)=>((p&&p.base)||'')+path;
+// What another node answers is foreign content in this app: an address only
+// as http(s), a picture only as a picture (an <img> runs no script) -- never
+// as HTML, the page would run it with every account of this phone (CS 1352)
+const webAddress=u=>{try{const x=new URL(u);return x.protocol==='https:'||x.protocol===location.protocol?x.href:'';}
+  catch(e){return '';}};
+function qrImage(svg){const i=document.createElement('img');i.alt='QR-Code des Kurzlinks';
+  i.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(String(svg));return i;}
 const hostOf=b=>{try{return new URL(b).host;}catch(e){return '';}};
 const PAL=['#1565c0','#6a1b9a','#00695c','#ad1457','#ef6c00','#4e342e','#37474f','#2e7d32'];
 function idColour(p){let h=0;const t=(p.user||'')+'|'+(p.tenant||'')+'|'+(p.id||'');
@@ -541,7 +550,7 @@ function renderInst(main){
 // itself). The chat reads the picture with its tools (source `lage`) and
 // proposes; the buttons stay here. Only where the node names a chat.
 function askCard(main,frage){
-  const c=(who||{}).chat;if(!c||active==='all')return;
+  const c=webAddress((who||{}).chat);if(!c||active==='all')return;
   const k=el('div','card links');const a=el('a','','Frag den Assistenten');
   a.href=c.replace(/[/]+$/,'')+'/?frage='+encodeURIComponent(frage)+'&kontext=lage';
   a.target='_blank';a.rel='noopener';k.appendChild(a);main.appendChild(k);}
@@ -630,7 +639,7 @@ function renderLinkForm(main){
   if(!sl||!sl.ok){linkForm=false;main.appendChild(el('div','card mute',(sl&&sl.why)||'Hier lassen sich keine Kurzlinks anlegen.'));return;}
   if(made){const c=el('div','card');c.appendChild(el('div','mute','Neuer Kurzlink'));
     const u=el('div','big',made.url||made.message);c.appendChild(u);
-    if(made.qr){const q=el('div','qr');q.innerHTML=made.qr;c.appendChild(q);}
+    if(made.qr){const q=el('div','qr');q.appendChild(qrImage(made.qr));c.appendChild(q);}
     const row=el('div');row.style.marginTop='10px';
     if(made.url&&navigator.share){const b=el('button','btn','Teilen');
       b.onclick=()=>navigator.share({url:made.url,title:made.title||undefined}).catch(()=>null);row.appendChild(b);}
@@ -973,6 +982,16 @@ def page(name, short, node="", key=""):
     from html import escape
     return (PAGE.replace("__THEME__", colour_hex(key) if key else THEME).replace("__NAME__", escape(name))
             .replace("__SHORT__", escape(short)).replace("__NODE__", escape(node)))
+
+
+def policy():
+    """The page's Content-Security-Policy: exactly the one script of PAGE runs
+    (by its hash) -- nothing an answer brings along, no handler in an
+    attribute, no javascript: address (CS 1352)."""
+    script = PAGE.split("<script>", 1)[1].split("</script>", 1)[0]
+    digest = base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode("ascii")
+    return (f"script-src 'sha256-{digest}'; worker-src 'self'; object-src 'none'; "
+            "base-uri 'none'; form-action 'self'")
 
 
 def api_answer(view, scope, user, role, note="", shortlinks=None, node="", colour="",

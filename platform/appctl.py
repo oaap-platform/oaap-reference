@@ -32103,12 +32103,104 @@ def _npm_dir(c):
     return src if kind == "bind" and os.path.isdir(src) else ""
 
 
+# What NPM keeps is foreign (RFC-0122 §10.8), and root reads it every minute:
+# regular files below its own directory only, each up to a size, the database
+# for a few seconds (CS 1352).
+NPM_DB_MAX = 64 << 20
+NPM_CONF_MAX = 256 << 10
+NPM_ROWS_MAX = 2000
+NPM_READ_S = 5
+
+
+def _open_below(base, rel, directory=False):
+    """A descriptor of `rel` below `base` -- no part of the way a symlink, and
+    a regular file or (directory) a directory; OSError otherwise. Opening a
+    pipe does not wait."""
+    import stat
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    if not hasattr(os, "O_NOFOLLOW"):          # Windows: the tests only
+        fd = os.open(os.path.join(base, *rel), flags)
+    else:
+        fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+        for i, part in enumerate(rel):
+            last = i == len(rel) - 1 and not directory
+            try:
+                nxt = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                              | (0 if last else os.O_DIRECTORY), dir_fd=fd)
+            finally:
+                os.close(fd)
+            fd = nxt
+    if not directory and not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError("not a regular file")
+    return fd
+
+
+def _read_below(base, rel, limit):
+    """The bytes of a regular file below `base`, OSError when it holds more
+    than `limit`."""
+    with os.fdopen(_open_below(base, rel), "rb") as f:
+        if os.fstat(f.fileno()).st_size > limit:
+            raise OSError("larger than this reader takes")
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise OSError("larger than this reader takes")
+    return data
+
+
+def _npm_rows(path):
+    """The rows of NPM's table `proxy_host`: a TABLE of that name (a view could
+    compute anything), at most NPM_ROWS_MAX, within NPM_READ_S."""
+    import sqlite3
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        con.row_factory = sqlite3.Row
+        end = time.monotonic() + NPM_READ_S
+        con.set_progress_handler(lambda: time.monotonic() > end, 10000)
+        if hasattr(con, "setlimit"):           # Python 3.11
+            con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1 << 20)
+        con.execute("PRAGMA trusted_schema=OFF")
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                           "AND name = 'proxy_host'").fetchone():
+            raise sqlite3.DatabaseError("no table proxy_host")
+        out, size = [], 0
+        for r in con.execute("SELECT * FROM proxy_host LIMIT ?", (NPM_ROWS_MAX,)):
+            size += sum(len(v) for v in r if isinstance(v, (str, bytes)))
+            if size > NPM_DB_MAX:              # a computed column holds more than the file
+                raise sqlite3.DatabaseError("more than this reader takes")
+            out.append(dict(r))
+        return out
+    finally:
+        con.close()
+
+
+def _npm_conf_files(d):
+    """{file name: text} of nginx/proxy_host/<id>.conf below NPM's directory."""
+    out = {}
+    try:
+        if hasattr(os, "O_NOFOLLOW"):
+            fd = _open_below(d, ("nginx", "proxy_host"), directory=True)
+            try:
+                names = os.listdir(fd)
+            finally:
+                os.close(fd)
+        else:
+            names = os.listdir(os.path.join(d, "nginx", "proxy_host"))
+    except OSError:
+        return out
+    for fn in sorted(n for n in names if re.fullmatch(r"\d{1,9}\.conf", n))[:NPM_ROWS_MAX]:
+        with contextlib.suppress(OSError):
+            out[fn] = _read_below(d, ("nginx", "proxy_host", fn),
+                                  NPM_CONF_MAX).decode("utf-8", "replace")
+    return out
+
+
 def npm_read(containers=None):
     """{"containers": [...], "hosts": [...], "source": "sqlite|conf|",
     "error"?} -- read-only: the database is copied before it is opened."""
     import sqlite3
     allc = docker_inspect_all() if containers is None else containers
-    npms = [c for c in allc if stacks.is_npm(c)]
+    npms = stacks.npm_containers(allc, _own_container_names())
     out = {"containers": [stacks._name(c) for c in npms], "hosts": [], "source": ""}
     if not npms:
         return out
@@ -32120,33 +32212,24 @@ def npm_read(containers=None):
     if not d:
         out["error"] = "das Datenverzeichnis (/data) von NPM ist nicht lesbar"
         return out
-    db = os.path.join(d, "database.sqlite")
-    if os.path.isfile(db):
+    if os.path.lexists(os.path.join(d, "database.sqlite")):
         tmp = tempfile.mkdtemp(prefix="oaap-npm-")
         try:
             for ext in ("", "-wal", "-shm"):
-                if os.path.isfile(db + ext):
-                    shutil.copy2(db + ext, os.path.join(tmp, "db.sqlite" + ext))
-            con = sqlite3.connect(f"file:{os.path.join(tmp, 'db.sqlite')}?mode=ro", uri=True)
-            con.row_factory = sqlite3.Row
-            try:
-                rows = [dict(r) for r in con.execute("SELECT * FROM proxy_host")]
-            finally:
-                con.close()
-            out["hosts"], out["source"] = stacks.npm_hosts_from_rows(rows), "sqlite"
+                try:
+                    data = _read_below(d, ("database.sqlite" + ext,), NPM_DB_MAX)
+                except FileNotFoundError:
+                    continue
+                with open(os.path.join(tmp, "db.sqlite" + ext), "wb") as f:
+                    f.write(data)
+            out["hosts"] = stacks.npm_hosts_from_rows(_npm_rows(os.path.join(tmp, "db.sqlite")))
+            out["source"] = "sqlite"
             return out
         except (OSError, sqlite3.Error) as e:
             out["error"] = f"Datenbank von NPM nicht lesbar ({type(e).__name__})"
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
-    confdir = os.path.join(d, "nginx", "proxy_host")
-    files = {}
-    try:
-        for fn in os.listdir(confdir):
-            with open(os.path.join(confdir, fn), encoding="utf-8", errors="replace") as f:
-                files[fn] = f.read()
-    except OSError:
-        pass
+    files = _npm_conf_files(d)
     if files:
         out["hosts"], out["source"] = stacks.npm_hosts_from_conf(files), "conf"
         out.pop("error", None)
@@ -32163,9 +32246,9 @@ def npm_view(st=None, containers=None):
     r = npm_read(allc)
     if not r["containers"]:
         return {}
-    npm_nets = sorted({n for c in allc if stacks.is_npm(c) for n in stacks._nets(c)})
-    addrs = [a for a in (lan_address(),) if a]
     own = _own_container_names()
+    npm_nets = sorted({n for c in stacks.npm_containers(allc, own) for n in stacks._nets(c)})
+    addrs = [a for a in (lan_address(),) if a]
     targets = {h["id"]: stacks.npm_target(h, allc, own, npm_nets, addrs) for h in r["hosts"]}
     st = load_stacks() if st is None else st
     sw = _read_json_file(NPM_SWITCH_FILE) or {}

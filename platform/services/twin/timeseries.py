@@ -52,6 +52,14 @@ TEXT_MAX = 64
 GAP_FACTOR = 3               # a text gap after three expected intervals
 MAX_BATCH = 10000
 MAX_BUCKETS = 2000
+# the most states of a text series one answer reads (CS 1352): a writer may
+# keep 20 000 a minute, and the service has few workers for every tenant
+MAX_STATES = 50000
+# the largest number a series holds, either sign (CS 1352): beyond it
+# PostgreSQL's sum and avg overflow, and one such point stopped the roll-up
+NUMBER_MAX = 1e100
+# the times a point or a range may name: years 1 to 9998
+TIME_MIN, TIME_MAX = -62135596800 + DAY, 253370764800
 MAX_LABELS = 8
 DEFAULT_MAX_SERIES = 10000
 FUTURE_SLACK = 3600          # a point more than an hour ahead is refused
@@ -89,10 +97,20 @@ def _epoch(t):
 
 def parse_time(v):
     """Seconds since the epoch from a number or an ISO-8601 UTC string."""
+    t = _parse_time(v)
+    if not TIME_MIN <= t <= TIME_MAX:          # also what is no number (NaN)
+        raise TimeseriesError(f"not a time: {v!r}")
+    return t
+
+
+def _parse_time(v):
     if isinstance(v, bool):
         raise TimeseriesError("a time is a number of seconds or an ISO-8601 string")
     if isinstance(v, (int, float)):
-        return float(v)
+        try:
+            return float(v)
+        except OverflowError:
+            raise TimeseriesError("not a time: too large") from None
     if isinstance(v, str):
         s = v.strip()
         if s.endswith("Z"):
@@ -134,9 +152,14 @@ def check_text(value):
 def check_number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TimeseriesError("a number series takes numbers")
-    v = float(value)
+    try:
+        v = float(value)
+    except OverflowError:
+        raise TimeseriesError("not a finite number") from None
     if v != v or v in (float("inf"), float("-inf")):
         raise TimeseriesError("not a finite number")
+    if abs(v) > NUMBER_MAX:
+        raise TimeseriesError(f"at most {NUMBER_MAX:g}, either sign")
     return v
 
 
@@ -661,7 +684,11 @@ class PostgresDriver:
         else:
             sel = (f"SELECT series_id, {bucket} AS b, sum(mean * count) / sum(count), "
                    f"min(min), max(max), sum(count) FROM {self._q(src)}")
-        where = "WHERE t >= %s AND t < %s" + (" AND series_id = %s" if series_id else "")
+        # a point from before the bound of check_number is left out, or it
+        # would stop the roll-up of every series of the tenant
+        num = "x" if src_is_raw else "mean"
+        where = (f"WHERE t >= %s AND t < %s AND {num} BETWEEN -{NUMBER_MAX!r} "
+                 f"AND {NUMBER_MAX!r}") + (" AND series_id = %s" if series_id else "")
         args = (lo, hi, series_id) if series_id else (lo, hi)
         cur.execute(f"""INSERT INTO {self._q(dst)} (series_id, t, mean, min, max, count)
             {sel} {where} GROUP BY series_id, b
@@ -704,8 +731,15 @@ class PostgresDriver:
     def job(self, now):
         """The minutely platform job (RFC-0086 §5), in one call."""
         self.ensure_partitions(now)
-        r = self.roll_up(now)
+        failed = None
+        try:
+            r = self.roll_up(now)
+        except Exception as exc:  # noqa: BLE001 -- raised again below
+            failed = exc
+        # the retention holds whether or not the roll-up worked (CS 1352)
         e = self.expire(now)
+        if failed is not None:
+            raise failed
         return {"rolled_up": r, **e}
 
     # -- reading --
@@ -791,12 +825,14 @@ class PostgresDriver:
                 split = min(max(mark if mark is not None else lo, lo), to)
                 cur.execute(f"""SELECT {bucket} AS b, sum(mean * count), min(min), max(max),
                     sum(count) FROM {self._q(f"a{tier}_{s['policy']}")}
-                    WHERE series_id = %s AND t >= %s AND t < %s GROUP BY b""",
+                    WHERE series_id = %s AND t >= %s AND t < %s
+                    AND mean BETWEEN -{NUMBER_MAX!r} AND {NUMBER_MAX!r} GROUP BY b""",
                             (series_id, _ts(lo), _ts(split)))
                 add(cur.fetchall())
             if split < to:
                 cur.execute(f"""SELECT {bucket} AS b, sum(x), min(x), max(x), count(*)
                     FROM {self._q(raw)} WHERE series_id = %s AND t >= %s AND t < %s
+                    AND x BETWEEN -{NUMBER_MAX!r} AND {NUMBER_MAX!r}
                     GROUP BY b""", (series_id, _ts(split), _ts(to)))
                 add(cur.fetchall())
         self.conn.commit()
@@ -807,12 +843,15 @@ class PostgresDriver:
 
     def intervals(self, series_id, frm, to, now):
         """The state intervals of a text series overlapping [frm, to):
-        [{from, to, value, open}] with gaps left out (§4.4)."""
+        [{from, to, value, open}] with gaps left out (§4.4). More than
+        MAX_STATES of them are refused, not cut: a cut answer would show a
+        state that did not hold."""
         s = self.get_series(series_id)
         exp = s["expected_s"]
         with self.conn.cursor() as cur:
             cur.execute(f"""(SELECT t_from, value, last_seen FROM {self._q('text_states')}
-                    WHERE series_id = %s AND t_from < %s AND t_from >= %s ORDER BY t_from)
+                    WHERE series_id = %s AND t_from < %s AND t_from >= %s ORDER BY t_from
+                    LIMIT {MAX_STATES + 1})
                 UNION ALL
                 (SELECT t_from, value, last_seen FROM {self._q('text_states')}
                     WHERE series_id = %s AND t_from < %s ORDER BY t_from DESC LIMIT 1)
@@ -822,6 +861,9 @@ class PostgresDriver:
                         (series_id, _ts(to), _ts(frm), series_id, _ts(frm), series_id, _ts(to)))
             rows = sorted({(_epoch(a), b, _epoch(c)) for a, b, c in cur.fetchall()})
         self.conn.commit()
+        if sum(frm <= r[0] < to for r in rows) > MAX_STATES:
+            raise TimeseriesError(f"more than {MAX_STATES} states between 'from' and "
+                                  "'to' -- ask for a shorter time")
         out = []
         for i, (f, v, seen) in enumerate(rows):
             nxt = rows[i + 1][0] if i + 1 < len(rows) else None
@@ -849,12 +891,19 @@ class PostgresDriver:
                                   for i in iv]}
         while (to - frm) / step > MAX_BUCKETS:
             step *= 2
-        buckets = []
+        # one pass: the intervals are in order and do not overlap, so what
+        # ended before this bucket is never looked at again
+        buckets, first = [], 0
         b = _floor(frm, step)
         while b < to:
             e = b + step
             held, changes, at_end = {}, 0, None
-            for i in iv:
+            while first < len(iv) and iv[first]["to"] < b and not iv[first]["open"]:
+                first += 1
+            for k in range(first, len(iv)):
+                i = iv[k]
+                if i["from"] >= e:
+                    break
                 overlap = min(i["to"], e) - max(i["from"], b)
                 if overlap > 0:
                     held[i["value"]] = held.get(i["value"], 0) + overlap

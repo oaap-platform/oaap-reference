@@ -274,7 +274,7 @@ r = a.npm_read(CONTS)
 ok("aus der Datenbank gelesen", r["source"] == "sqlite" and [h["id"] for h in r["hosts"]]
    == [1, 5] and r["containers"] == ["npm-app-1"], r)
 ok("die Datenbank selbst blieb unberührt (nur gelesen, nur eine Kopie geöffnet)",
-   "mode=ro" in src and "shutil.copy2(db + ext" in src)
+   "mode=ro" in src and 'os.path.join(tmp, "db.sqlite")' in src)
 v = a.npm_view(containers=CONTS)
 ok("Ansicht: #1 übernommen (Name schon eigener Name), #5 nicht übernehmbar",
    {p["id"]: p["state"] for p in v["proposals"]} == {1: "taken", 5: "foreign"}, v)

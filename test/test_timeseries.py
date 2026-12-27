@@ -332,6 +332,37 @@ ok("das Protokoll nennt wer, was und wie viele Punkte",
    and rows[0][2] == sa["id"] and rows[0][3]["raw_points"] == 30
    and rows[0][3]["measure"] == "cpu", rows)
 
+print("\n=== Extreme Werte und viele Zustaende (CS 1352) ===")
+da = fresh("ts_conf_a")
+sa, _ = da.ensure_series("node-a", "cpu")
+sb, _ = da.ensure_series("node-b", "cpu")
+ok("ein Wert ueber der Grenze wird mit Grund abgelehnt",
+   raises(lambda: da.write(sa["id"], [(T0, 1e200)], T0 + 60), "at most"))
+top = ts.NUMBER_MAX
+da.write(sa["id"], [(T0, top), (T0 + 60, -top), (T0 + 120, top)], T0 + 300)
+da.write(sb["id"], [(T0, 1.0), (T0 + 60, 3.0)], T0 + 300)
+limit, ts.NUMBER_MAX = ts.NUMBER_MAX, 1e308          # as written until 0.1.568
+da.write(sb["id"], [(T0 + 90, 1e200), (T0 + 100, -1e200)], T0 + 300)
+ts.NUMBER_MAX = limit
+for later in (0, 3600, 3 * DAY):
+    da.job(T0 + 7200 + later)
+r = da.range(sb["id"], T0, T0 + 300, 300, T0 + 7200)["buckets"]
+ok("alte Extremwerte halten das Verdichten nicht an, die uebrigen zaehlen",
+   len(r) == 1 and r[0]["mean"] == 2.0 and r[0]["count"] == 2, r)
+r = da.range(sa["id"], T0, T0 + DAY, DAY, T0 + 4 * DAY)["buckets"]
+ok("Werte an der Grenze gehen durch alle Stufen", len(r) == 1 and r[0]["max"] == top
+   and r[0]["min"] == -top and r[0]["count"] == 3, r)
+r = da.range(sb["id"], T0 + 0, T0 + 200, 60, T0 + 300)
+ok("auch die Rohwerte lassen sich lesen", r["buckets"][0]["mean"] == 1.0, r)
+st, _ = da.ensure_series("node-a", "state", kind="text")
+da.write(st["id"], [(T0 + i, "ab"[i % 2]) for i in range(60)], T0 + 100)
+keep, ts.MAX_STATES = ts.MAX_STATES, 50
+ok("zu viele Zustaende: abgelehnt mit Grund, nicht gekuerzt",
+   raises(lambda: da.range(st["id"], T0, T0 + 60, None, T0 + 100), "shorter time")
+   and raises(lambda: da.range(st["id"], T0, T0 + 60, 60, T0 + 100), "shorter time"))
+ok("... ein kuerzerer Zeitraum geht", len(da.range(st["id"], T0 + 5, T0 + 55, None, T0 + 100)["intervals"]) >= 50)
+ts.MAX_STATES = keep
+
 for sch in ("ts_conf_a", "ts_conf-b"):
     with da.conn.cursor() as cur:
         cur.execute(f'DROP SCHEMA IF EXISTS "{sch}" CASCADE')

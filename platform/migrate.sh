@@ -680,6 +680,9 @@ Description=OAAP instance watch (container state for the portal, expiry of diagn
 
 [Service]
 Type=oneshot
+# A step that hangs must not hold every later minute (CS 1352): systemd sets
+# no limit for a oneshot, and while it runs the timer starts no other.
+TimeoutStartSec=15min
 Environment=OAAP_DATA_DIR=$OAAP_DATA_DIR
 ExecStart=$PYTHON3 $APP_DIR/appctl.py state-index
 ExecStart=$PYTHON3 $APP_DIR/appctl.py diagnose sweep

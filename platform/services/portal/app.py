@@ -24628,6 +24628,7 @@ def mobile_page():
     name, short, node = _mobile_names()
     resp = make_response(mv.page(name, short, node, _mobile_icon_key()))
     resp.headers["Content-Type"] = "text/html; charset=utf-8"
+    resp.headers["Content-Security-Policy"] = mv.policy()
     return _mobile_no_store(resp)
 
 
