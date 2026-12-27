@@ -9194,7 +9194,8 @@ def cmd_migrate_tenant_places(_args):
     # D15): nor the clients' door /twin/v1/*; oaap.data.twin 0.32 §2.45:
     # nor the browser's question before a client's call
     if have and ("handle /twin/v1/inbound/* {" not in have
-                 or "@twin_preflight method OPTIONS" not in have):
+                 or "@twin_preflight method OPTIONS" not in have
+                 or f"max_size {TWIN_BODY_MAX}" not in have):
         refresh_generated_sites()
         reload_gateway()
         print("")
@@ -22309,6 +22310,9 @@ def _twin_ensure_tables(schema):
 # enforce elsewhere, a syntactic impossibility. Used only here and in
 # the Caddyfile's '/twin/*' block; the two must always agree.
 TWIN_KEY_SCOPE = "oaap.twin"
+# CS 1351: the most a call to the twin may carry at the gateway -- the base
+# Caddyfile's '/twin/*' says the same, the twin itself in MAX_CONTENT_LENGTH.
+TWIN_BODY_MAX = "8MB"
 # RFC-0127 D15: the gateway's word that a call came in at the node's
 # external name; the twin reads it (twin/app.py TWIN_DOOR_HEADER) and lets
 # only an integration client through there. Written by the gateway on that
@@ -30200,6 +30204,10 @@ def _portal_site_body():
     # the session's way and send the program to the login form (303) --
     # measured from outside 2026-11-24. A program reads a status code.
     lines.append("\thandle /twin/v1/* {")
+    # as much as the twin itself takes -- exactly the base Caddyfile's (CS 1351)
+    lines.append("\t\trequest_body {")
+    lines.append(f"\t\t\tmax_size {TWIN_BODY_MAX}")
+    lines.append("\t\t}")
     # oaap.data.twin 0.32 §2.45: a browser asks first (OPTIONS, no key) --
     # the twin answers CORS for an origin some client of this node names;
     # identity is not asked. Disjoint from @twin_nokey (not OPTIONS there).

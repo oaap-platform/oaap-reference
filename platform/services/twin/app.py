@@ -119,6 +119,19 @@ import v1_mcp
 from urllib.parse import urlencode
 
 app = Flask(__name__)
+# CS 1351: the most a call may carry -- 500 operations or 10 000 points are far
+# below. Counted while reading, so it holds without a Content-Length too; the
+# gateway says the same (Caddyfile '/twin/*', appctl's site for '/twin/v1/*').
+app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
+MCP_BODY_MAX = 1024 * 1024
+
+
+@app.errorhandler(413)
+def _too_large(_e):
+    return jsonify({"error": "the body is larger than "
+                             f"{app.config['MAX_CONTENT_LENGTH'] // 1024 ** 2} MB"}), 413
+
+
 
 PLATFORM_APPS_DIR = "/platform-apps"
 REGISTRY_FILE = os.path.join(PLATFORM_APPS_DIR, "registry.json")
@@ -1231,6 +1244,15 @@ def _series_range(drv, sid):
 
 
 NO_OBJECT = "no such object, or not of a type this key may read"
+NO_SERIES = ("this share names the groups it hands over, and a time series belongs to none of "
+             "them -- it is not part of the share (oaap.data.twin 0.35 §2.29)")
+
+
+def _share_without_series(name):
+    """A share limited to some groups hands over no time series (CS 1351): a
+    series stands beside the groups, so the limit could not name it."""
+    share = _share_of(name)
+    return share is not None and share["groups"] is not None
 
 
 @app.get("/twin/v1/series")
@@ -1241,10 +1263,14 @@ def v1_series(conn, tenant_id, name, readable):
     oid, type_key = _object_type(conn, request.args["object"])
     if oid is None or type_key not in readable or _share_hides(conn, name, oid):
         return jsonify({"error": NO_OBJECT}), 404
+    if _share_without_series(name):
+        return jsonify({"object": _urn(oid), "series": [], "note": NO_SERIES})
     return _ts_read(tenant_id, lambda drv: _series_list(conn, drv, oid))
 
 
 def _v1_series_of(conn, readable, drv, sid, name=""):
+    if _share_without_series(name):
+        raise ts.NotFound(f"no series {sid}")
     s = drv.get_series(sid)
     oid, type_key = _object_type(conn, s["object"])
     if oid is None or type_key not in readable or _share_hides(conn, name, oid):
@@ -1588,10 +1614,11 @@ def v1_mcp_door():
     user = caller[0]
     if not (request.content_type or "").startswith("application/json"):
         return jsonify({"error": "MCP speaks JSON (Content-Type: application/json)"}), 415
-    if (request.content_length or 0) > 1024 * 1024:
+    raw = b"" if (request.content_length or 0) > MCP_BODY_MAX else request.get_data(cache=False)
+    if (request.content_length or len(raw)) > MCP_BODY_MAX:
         return jsonify({"error": "body too large (1 MB)"}), 413
     try:
-        msg = json.loads(request.get_data(cache=False) or b"{}")
+        msg = json.loads(raw or b"{}")
     except ValueError:
         return jsonify({"jsonrpc": "2.0", "id": None,
                         "error": {"code": -32700, "message": "Parse error"}})
@@ -1705,13 +1732,15 @@ def twin_openapi_person():
 
 
 # ------------------------------------------------ RFC-0120 stage 3: sync writes
-def v1_write(fn, apps=False):
+def v1_write(fn, apps=False, share=False):
     """The frame of every write of the door: an integration client -- and,
     with `apps`, an app instance for the types its manifest binds it to
     (oaap.data.twin 0.24: upsert by its own key, groups, periods, status,
     retire, batch; RFC-0123 §7.2) -- never a remote reader; its tenant's
     connection, one transaction -- a refusal anywhere rolls all of it back
-    and answers its sentence as JSON. Types and webhooks stay a client's."""
+    and answers its sentence as JSON. Types and webhooks stay a client's.
+    A partner's share only reads (§2.29): of these routes it has its webhooks
+    (`share`, the bell of the partner's node) and the reads (GET), no other."""
     @functools.wraps(fn)
     def wrapper(*a, **k):
         caller, err, code = require_caller()
@@ -1725,6 +1754,9 @@ def v1_write(fn, apps=False):
                                         "batches here, but not types or webhooks")
                                      + ("; a remote reader reads only" if is_remote(name)
                                         else "")}), 403
+        if not share and request.method != "GET" and _share_of(name) is not None:
+            return jsonify({"error": "a share reads only -- of the writes it has its webhooks "
+                                     "(oaap.data.twin §2.29)"}), 403
         conn = get_conn(tenant_id)
         if conn is None:
             return jsonify({"error": "this tenant has no twin yet"}), 409
@@ -1750,6 +1782,11 @@ def v1_write(fn, apps=False):
 def v1_write_app(fn):
     """v1_write that admits an app instance too (0.24)."""
     return v1_write(fn, apps=True)
+
+
+def v1_write_share(fn):
+    """v1_write that admits a partner's share: its webhooks."""
+    return v1_write(fn, share=True)
 
 
 # 412 -- one class for the headers and a batch's operations (0.32 §2.44)
@@ -1883,7 +1920,7 @@ def v1_batch(door):
 
 
 @app.post("/twin/v1/webhooks")
-@v1_write
+@v1_write_share
 def v1_add_hook(door):
     closed = tsy.egress_closed(tenant_record(door.tenant_id))
     res = tsy.add_hook(door.conn, door.principal, door.readable, _body(), HOOK_ALLOW, closed)
@@ -1897,14 +1934,14 @@ def v1_hooks(door):
 
 
 @app.delete("/twin/v1/webhooks/<int:hid>")
-@v1_write
+@v1_write_share
 def v1_remove_hook(door, hid):
     tsy.remove_hook(door.conn, door.principal, hid)
     return "", 204
 
 
 @app.post("/twin/v1/webhooks/<int:hid>/resume")
-@v1_write
+@v1_write_share
 def v1_resume_hook(door, hid):
     return jsonify(tsy.resume_hook(door.conn, door.principal, hid))
 
@@ -1996,6 +2033,8 @@ def v1_inbound(label, name):
     if client is None:
         return nothing
     principal = CLIENT_PREFIX + label
+    if _share_of(principal) is not None:
+        return nothing          # a share reads only; a receiver from before CS 1351 takes nothing
     conn = get_conn(client["tenant"])
     if conn is None:
         return nothing

@@ -246,6 +246,11 @@
 	}
 
 	handle /twin/* {
+		# as much as the twin itself takes (its MAX_CONTENT_LENGTH); a
+		# reading key could fill its memory before (CS 1351)
+		request_body {
+			max_size 8MB
+		}
 		# oaap.data.twin 0.32 §2.45: a browser asks first (OPTIONS, no
 		# key) before a client's call -- the twin answers CORS for an
 		# origin some client of this node names; identity is not asked,

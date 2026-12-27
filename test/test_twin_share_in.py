@@ -313,7 +313,7 @@ ok("ein Name aus einem Zeichen: abgewiesen", "2 bis 20" in bad, bad)
 
 def run():
     with pa:
-        return dict(tsin.run(pa, "pa", "pa", fetch, poll_s=900))
+        return dict(tsin.run(pa, "pa", "pa", lambda: fetch, poll_s=900))
 
 
 def replica():
@@ -662,7 +662,7 @@ with pa:
                    KEY["pers"], {}, "", "ta")
 PID = rec["id"]
 with pa:
-    word = dict(tsin.run(pa, "pa", "pa", fetch, poll_s=900)).get(PID)
+    word = dict(tsin.run(pa, "pa", "pa", lambda: fetch, poll_s=900)).get(PID)
 pst = q("SELECT * FROM twin_pa.share_in WHERE id = %s", PID)[0]
 ok("Feld mit Grund: geladen", str(word).startswith("loaded"), (word, pst["last_error"]))
 ok("Feld mit Grund: share_in.personal aus dem Modell", pst["personal"] == {"contact": WHY},
@@ -698,7 +698,7 @@ good = KEY["pers"]
 KEY["pers"] = "oaapk_widerrufen_" + uuid.uuid4().hex
 q("UPDATE twin_pa.share_in SET next_at = now() WHERE id = %s", PID)
 with pa:
-    word = dict(tsin.run(pa, "pa", "pa", fetch, poll_s=900)).get(PID)
+    word = dict(tsin.run(pa, "pa", "pa", lambda: fetch, poll_s=900)).get(PID)
 rv = client.get(f"/internal/twin/objects/{oid_a}", headers=HO)
 ob = rv.get_json() or {}
 ok("Ende der Freigabe: abgelehnt, die Objektseite sagt beendet mit Datum",
@@ -710,7 +710,7 @@ KEY["pers"] = good                      # the provider let it read again
 with pa:
     tsin.again(pa, PID)
 with pa:
-    word = dict(tsin.run(pa, "pa", "pa", fetch, poll_s=900)).get(PID)
+    word = dict(tsin.run(pa, "pa", "pa", lambda: fetch, poll_s=900)).get(PID)
 pst = q("SELECT * FROM twin_pa.share_in WHERE id = %s", PID)[0]
 ok("wieder gelesen: das Ende ist weg", pst["state"] == "live" and pst["ended_at"] is None,
    (word, pst["state"], pst["ended_at"]))
@@ -746,7 +746,7 @@ def pers_titles():
 def read_pers():
     q("UPDATE twin_pa.share_in SET next_at = now() WHERE id = %s", PID)
     with pa:
-        return dict(tsin.run(pa, "pa", "pa", fetch, poll_s=900)).get(PID)
+        return dict(tsin.run(pa, "pa", "pa", lambda: fetch, poll_s=900)).get(PID)
 
 
 ok("vor der Löschung: Raum N2 und Kunde Muster in der Kopie",

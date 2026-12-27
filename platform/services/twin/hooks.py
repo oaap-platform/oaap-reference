@@ -25,6 +25,11 @@ feed from the last id it got.
 - **The client's current rights decide:** the types are read from the client
   record and the registry at every delivery; a removed client's webhooks
   stop.
+- **One of them never stops the others** (CS 1351): whatever goes wrong with
+  one webhook, share or tenant is counted there and the loop goes on; a
+  request has a total time beside the socket's timeout, a tenant a time per
+  round, a share a budget of time and bytes per read. The incoming shares
+  are read in a thread of their own, so a slow provider delays no webhook.
 
 **The CloudEvents format** (RFC-0127 D7, stage 3; oaap.events.bus 0.8): a
 webhook registered with `format: cloudevents` gets, in one POST of
@@ -50,6 +55,7 @@ the feed carries the erasure: its note is dropped once the bell's cursor
 has passed the event. A removed client's webhook stays (stopped, `ended_at`)
 so that the path outlives the share, as D11 wants.
 """
+import contextlib
 import hashlib
 import hmac
 import http.client
@@ -58,6 +64,7 @@ import json
 import os
 import socket
 import ssl
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -80,7 +87,9 @@ STORE_PORT = int(os.environ.get("STORE_PORT", "5432"))
 ALLOW = tuple(h.strip().lower() for h in os.environ.get("OAAP_TWIN_HOOK_ALLOW", "").split(",")
               if h.strip())
 BATCH = 50
-TIMEOUT_S = 5
+TIMEOUT_S = 5                 # seconds for one step of a delivery
+TOTAL_S = 15                  # ... and for the whole of it, however it trickles
+TENANT_S = 30                 # after that the tenant's other webhooks wait for the next round
 FAILURES_MAX = 10
 GONE_WHY = "der Partner hat die Freigabe entfernt (410)"
 BACKOFF_MAX_S = 3600
@@ -123,12 +132,60 @@ class Refused(Exception):
     pass
 
 
+def reason(e):
+    """The sentence of a failed request -- without a NUL, which the store refuses."""
+    return str(e).replace("\x00", "")[:200] or e.__class__.__name__
+
+
+class _Line:
+    """A second handle on the connection in use: TLS takes the socket over,
+    this one can still end the connection."""
+    sock = None
+    late = False
+
+    def hold(self, sock):
+        self.sock = sock.dup()
+        if self.late:                 # the time was over before it stood
+            self.cut()
+        return sock
+
+    def cut(self):
+        self.late = True
+        if self.sock is not None:
+            with contextlib.suppress(OSError):
+                self.sock.shutdown(socket.SHUT_RDWR)
+
+
+@contextlib.contextmanager
+def bounded(total):
+    """The socket's timeout counts from byte to byte, so an answer that
+    trickles would hold the service for ever (CS 1351): after `total`
+    seconds the connection is ended from here."""
+    line = _Line()
+    watch = threading.Timer(total, line.cut)
+    watch.daemon = True
+    watch.start()
+    try:
+        try:
+            yield line
+        except Exception:
+            if not line.late:
+                raise
+        if line.late:
+            raise TimeoutError(f"no complete answer within {total:.0f} s")
+    finally:
+        watch.cancel()
+        watch.join()
+        if line.sock is not None:
+            line.sock.close()
+
+
 def checked_address(host, port):
     """The address to connect to: the first the name resolves to, after
     every one of them was checked to lie on the internet."""
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError as e:
+    except (OSError, UnicodeError) as e:   # UnicodeError: a label no name can have
         raise Refused(f"{host} does not resolve ({e})")
     addrs = [i[4][0] for i in infos]
     if host.lower() not in ALLOW:
@@ -139,22 +196,23 @@ def checked_address(host, port):
 
 
 class _Pinned(http.client.HTTPSConnection):
-    def __init__(self, host, addr, port, timeout):
+    def __init__(self, host, addr, port, timeout, line):
         super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
-        self._addr = addr
+        self._addr, self._line = addr, line
 
     def connect(self):
-        sock = socket.create_connection((self._addr, self.port), self.timeout)
+        sock = self._line.hold(socket.create_connection((self._addr, self.port), self.timeout))
         self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
 class _PinnedPlain(http.client.HTTPConnection):
-    def __init__(self, host, addr, port, timeout):
+    def __init__(self, host, addr, port, timeout, line):
         super().__init__(host, port, timeout=timeout)
-        self._addr = addr
+        self._addr, self._line = addr, line
 
     def connect(self):
-        self.sock = socket.create_connection((self._addr, self.port), self.timeout)
+        self.sock = self._line.hold(socket.create_connection((self._addr, self.port),
+                                                             self.timeout))
 
 
 def post(url, body, headers, method="POST"):
@@ -167,28 +225,34 @@ def post(url, body, headers, method="POST"):
     port = u.port or (443 if u.scheme == "https" else 80)
     addr = checked_address(host, port)
     cls = _Pinned if u.scheme == "https" else _PinnedPlain
-    conn = cls(host, addr, port, TIMEOUT_S)
-    try:
-        conn.request(method, (u.path or "/") + (f"?{u.query}" if u.query else ""), body=body,
-                     headers=headers)
-        r = conn.getresponse()
-        text = r.read(300).decode("utf-8", "replace")
-        if method == "OPTIONS":
-            return r.status, text, {k.lower(): v for k, v in r.getheaders()}
-        return r.status, text
-    finally:
-        conn.close()
+    with bounded(TOTAL_S) as line:
+        conn = cls(host, addr, port, TIMEOUT_S, line)
+        try:
+            conn.request(method, (u.path or "/") + (f"?{u.query}" if u.query else ""), body=body,
+                         headers=headers)
+            r = conn.getresponse()
+            text = r.read(300).decode("utf-8", "replace").replace("\x00", "")
+            if method == "OPTIONS":
+                out = r.status, text, {k.lower(): v for k, v in r.getheaders()}
+            else:
+                out = r.status, text
+        finally:
+            conn.close()
+    return out
 
 
 READ_TIMEOUT_S = 120          # an export of a large share takes its time
 READ_MAX = 256 * 1024 * 1024
+READ_TOTAL_S = 300            # what one read of one share may wait for its provider, all calls
 
 
-def get_json(method, url, key, body=None, ca=None):
+def get_json(method, url, key, body=None, ca=None, total=READ_TOTAL_S, budget=None):
     """(status, parsed JSON or None) of one call to a provider's /twin/v1
     for an incoming share (RFC-0145 stage 2) -- https only, the address
     checked like a webhook's (OAAP_TWIN_HOOK_ALLOW the exception), no
-    redirect followed; `ca` (PEM) trusts a provider's own certificate."""
+    redirect followed; `ca` (PEM) trusts a provider's own certificate. The
+    whole call ends after `total` seconds; `budget` ({"bytes": n}) is what a
+    read of a share may still take in, over all its calls."""
     u = urlsplit(url)
     host = u.hostname or ""
     if u.scheme != "https":
@@ -196,27 +260,31 @@ def get_json(method, url, key, body=None, ca=None):
     port = u.port or 443
     addr = checked_address(host, port)
     ctx = ssl.create_default_context(cadata=ca) if ca else ssl.create_default_context()
-    conn = http.client.HTTPSConnection(host, port, timeout=READ_TIMEOUT_S, context=ctx)
-    conn.sock = ctx.wrap_socket(socket.create_connection((addr, port), READ_TIMEOUT_S),
-                                server_hostname=host)
-    try:
-        data = json.dumps(body).encode() if body is not None else None
-        headers = {"Authorization": f"Bearer {key}", "User-Agent": USER_AGENT,
-                   "Accept": "application/json"}
-        if data is not None:
-            headers["Content-Type"] = "application/json"
-        conn.request(method, (u.path or "/") + (f"?{u.query}" if u.query else ""), body=data,
-                     headers=headers)
-        r = conn.getresponse()
-        raw = r.read(READ_MAX + 1)
-        if len(raw) > READ_MAX:
-            raise Refused("the answer is larger than 256 MB")
+    budget = budget if budget is not None else {"bytes": READ_MAX}
+    step = min(READ_TIMEOUT_S, max(total, 1))
+    with bounded(max(total, 1)) as line:
+        conn = http.client.HTTPSConnection(host, port, timeout=step, context=ctx)
         try:
-            return r.status, json.loads(raw.decode("utf-8")) if raw else None
-        except ValueError:
-            return r.status, None
-    finally:
-        conn.close()
+            conn.sock = ctx.wrap_socket(line.hold(socket.create_connection((addr, port), step)),
+                                        server_hostname=host)
+            data = json.dumps(body).encode() if body is not None else None
+            headers = {"Authorization": f"Bearer {key}", "User-Agent": USER_AGENT,
+                       "Accept": "application/json"}
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            conn.request(method, (u.path or "/") + (f"?{u.query}" if u.query else ""), body=data,
+                         headers=headers)
+            r = conn.getresponse()
+            raw = r.read(budget["bytes"] + 1)
+        finally:
+            conn.close()
+    if len(raw) > budget["bytes"]:
+        raise Refused(f"the provider answers more than {READ_MAX // 1024 ** 2} MB in one read")
+    budget["bytes"] -= len(raw)
+    try:
+        return r.status, json.loads(raw.decode("utf-8")) if raw else None
+    except (ValueError, RecursionError):   # RecursionError: nested without end
+        return r.status, None
 
 
 def run_incoming(conn, tenant_id, tenants, closed):
@@ -228,12 +296,24 @@ def run_incoming(conn, tenant_id, tenants, closed):
     if not label:
         return []
 
-    def fetch(method, url, key, body=None, ca=None):
-        try:
-            return get_json(method, url, key, body, ca)
-        except (Refused, OSError, http.client.HTTPException, ssl.SSLError) as e:
-            raise OSError(str(e)[:200] or e.__class__.__name__)
-    return tsin.run(conn, tenant_id, label, fetch, SHARE_POLL_S)
+    def new_fetch():
+        """The provider's calls of ONE read of one share: they share a budget
+        of time and bytes, so an endless feed ends (CS 1351)."""
+        left = {"s": float(READ_TOTAL_S)}
+        budget = {"bytes": READ_MAX}
+
+        def fetch(method, url, key, body=None, ca=None):
+            if left["s"] <= 0:
+                raise OSError(f"the provider took more than {READ_TOTAL_S} s for one read")
+            t0 = time.monotonic()
+            try:
+                return get_json(method, url, key, body, ca, total=left["s"], budget=budget)
+            except Exception as e:           # noqa: BLE001 -- noted at the share
+                raise OSError(reason(e))
+            finally:
+                left["s"] -= time.monotonic() - t0
+        return fetch
+    return tsin.run(conn, tenant_id, label, new_fetch, SHARE_POLL_S)
 
 
 def hook_origin(tenant_id, tenants):
@@ -250,8 +330,8 @@ def handshake_problem(url, origin, send=post):
     try:
         status, text, headers = send(url, None, {"WebHook-Request-Origin": origin,
                                                  "User-Agent": USER_AGENT}, method="OPTIONS")
-    except (Refused, OSError, http.client.HTTPException, ssl.SSLError) as e:
-        return "handshake: " + (str(e)[:180] or e.__class__.__name__)
+    except Exception as e:                   # noqa: BLE001 -- noted at the webhook
+        return "handshake: " + reason(e)[:180]
     allowed = (headers.get("webhook-allowed-origin") or "").strip()
     if not 200 <= status < 300:
         return f"handshake: OPTIONS answered HTTP {status}"
@@ -338,8 +418,8 @@ def deliver_ce(conn, hook, tenant_id, types, origin, now=None, send=post, share=
     try:
         status, text = send(hook["url"], body, headers)
         err = None if 200 <= status < 300 else f"HTTP {status}: {text[:120]}"
-    except (Refused, OSError, http.client.HTTPException, ssl.SSLError) as e:
-        err = str(e)[:200] or e.__class__.__name__
+    except Exception as e:                   # noqa: BLE001 -- noted at the webhook
+        err = reason(e)
     return _record(conn, hook, err, len(evs), nxt, bnext, handshook)
 
 
@@ -386,8 +466,8 @@ def deliver_one(conn, hook, client, tenant_id, closed, now=None, send=post, orig
     try:
         status, text = send(hook["url"], body, headers)
         err = None if 200 <= status < 300 else f"HTTP {status}: {text[:120]}"
-    except (Refused, OSError, http.client.HTTPException, ssl.SSLError) as e:
-        err = str(e)[:200] or e.__class__.__name__
+    except Exception as e:                   # noqa: BLE001 -- noted at the webhook
+        err = reason(e)
     with conn.cursor() as cur:
         if err is None:
             cur.execute("UPDATE webhooks SET cursor = %s, delivered = delivered + %s, "
@@ -419,9 +499,20 @@ def due_hooks(conn):
         return cur.fetchall()
 
 
+_last = {}                    # tenant -> the webhook its last round ended with
+
+
 def run_tenant(conn, tenant_id, clients, closed, origin="oaap"):
+    """One step of every webhook that is due, each committed on its own. A
+    round lasts TENANT_S; the next one starts behind the webhook this one
+    ended with, so slow receivers delay neither other tenants nor for ever
+    the webhooks behind them."""
     out = []
-    for hook in due_hooks(conn):
+    end, last = time.monotonic() + TENANT_S, _last.pop(tenant_id, 0)
+    for hook in sorted(due_hooks(conn), key=lambda h: (h["id"] <= last, h["id"])):
+        if time.monotonic() >= end:
+            _last[tenant_id] = out[-1][0] if out else last
+            break
         with conn.cursor() as cur:
             cur.execute("SELECT pg_try_advisory_xact_lock(hashtext(%s)) AS got",
                         (f"hook:{hook['id']}",))
@@ -431,8 +522,15 @@ def run_tenant(conn, tenant_id, clients, closed, origin="oaap"):
         client = clients.get(label)
         if client is not None and client.get("tenant") != tenant_id:
             client = None
-        out.append((hook["id"], deliver_one(conn, hook, client, tenant_id, closed,
-                                            origin=origin)))
+        try:
+            what = deliver_one(conn, hook, client, tenant_id, closed, origin=origin)
+        except psycopg2.Error:
+            raise
+        except Exception as e:               # noqa: BLE001 -- this webhook's own trouble
+            conn.rollback()
+            what = _record(conn, hook, f"{e.__class__.__name__}: {reason(e)}")
+        conn.commit()
+        out.append((hook["id"], what))
     return out
 
 
@@ -465,7 +563,10 @@ def deliver_notes(conn, tenant_id, clients, closed, now=None, send=post):
     for r in rows:
         by_hook.setdefault(r["hook_id"], []).append(r)
     out = []
+    end = time.monotonic() + TENANT_S
     for hid, notes in by_hook.items():
+        if time.monotonic() >= end:
+            break                            # the rest is still pending: the next round
         h = notes[0]
         with conn.cursor() as cur:
             cur.execute("SELECT pg_try_advisory_xact_lock(hashtext(%s)) AS got", (f"note:{hid}",))
@@ -504,8 +605,8 @@ def deliver_notes(conn, tenant_id, clients, closed, now=None, send=post):
                    "X-OAAP-Signature": sign(h["secret"], ts, body), "X-OAAP-Hook": str(hid)}
         try:
             status, text = send(h["url"], body, headers)
-        except (Refused, OSError, http.client.HTTPException, ssl.SSLError) as e:
-            status, text = None, str(e)[:200] or e.__class__.__name__
+        except Exception as e:               # noqa: BLE001 -- noted at the note
+            status, text = None, reason(e)
         nids = [n["id"] for n in batch]
         if status is not None and 200 <= status < 300:
             try:
@@ -545,51 +646,71 @@ def connect(schema, creds):
                             cursor_factory=psycopg2.extras.RealDictCursor, connect_timeout=5)
 
 
-def main():
-    log("started" + (f", private hosts allowed: {', '.join(ALLOW)}" if ALLOW else ""))
+def serve_hooks(conn, schema, tid, clients, tenants, closed):
+    with conn:
+        # RFC-0145 §14.2: the shares apps laid live in the tenant's table
+        mine = dict(clients)
+        mine.update(tas.records(conn, tid, live=True))   # an ended one is gone (§13)
+        for hid, what in run_tenant(conn, tid, mine, closed, hook_origin(tid, tenants)):
+            if what not in ("nothing", "waiting"):
+                log(f"{schema} webhook {hid}: {what}")
+    with conn:
+        for hid, what in deliver_notes(conn, tid, mine, closed):
+            if what != "waiting":
+                log(f"{schema} webhook {hid}: {what}")
+
+
+def serve_incoming(conn, schema, tid, clients, tenants, closed):
+    for iid, what in run_incoming(conn, tid, tenants, closed):
+        if what not in ("nothing", "busy"):
+            log(f"{schema} incoming share {iid}: {what}")
+
+
+def one_round(serve, quiet):
+    """`serve` for every tenant with a twin; what goes wrong with one is said
+    once and never keeps the next from its turn."""
+    secrets_map = _json(SECRETS_FILE, {})
+    clients = (_json(CLIENTS_FILE, {}) or {}).get("clients") or {}
+    tenants = _json(TENANTS_FILE, {})
+    for schema, creds in sorted(secrets_map.items()):
+        if not schema.startswith("twin_") or not isinstance(creds, dict) \
+                or "role" not in creds:
+            continue
+        tid = schema[len("twin_"):]
+        conn = None
+        try:
+            closed = tsy.egress_closed(tsy.tenant_of(tenants, tid))
+            conn = connect(schema, creds)
+            serve(conn, schema, tid, clients, tenants, closed)
+            quiet.pop(schema, None)
+        except psycopg2.errors.UndefinedTable:
+            pass                       # not migrated yet (oaap data store migrate-twin)
+        except Exception as e:         # noqa: BLE001 -- this tenant's own trouble
+            word = f"{e.__class__.__name__}: {str(e).strip()[:160]}"
+            if quiet.get(schema) != e.__class__:
+                log(f"{schema}: {word}")
+                quiet[schema] = e.__class__
+        finally:
+            if conn is not None:
+                with contextlib.suppress(psycopg2.Error):
+                    conn.close()
+
+
+def loop(serve):
     quiet = {}
     while True:
-        secrets_map = _json(SECRETS_FILE, {})
-        clients = (_json(CLIENTS_FILE, {}) or {}).get("clients") or {}
-        tenants = _json(TENANTS_FILE, {})
-        for schema, creds in sorted(secrets_map.items()):
-            if not schema.startswith("twin_") or not isinstance(creds, dict) \
-                    or "role" not in creds:
-                continue
-            tid = schema[len("twin_"):]
-            closed = tsy.egress_closed(tsy.tenant_of(tenants, tid))
-            try:
-                conn = connect(schema, creds)
-            except psycopg2.Error as e:
-                if quiet.get(schema) != "connect":
-                    log(f"{schema}: {str(e).strip()[:120]}")
-                    quiet[schema] = "connect"
-                continue
-            try:
-                with conn:
-                    # RFC-0145 §14.2: the shares apps laid live in the tenant's table
-                    mine = dict(clients)
-                    mine.update(tas.records(conn, tid, live=True))   # an ended one is gone (§13)
-                    for hid, what in run_tenant(conn, tid, mine, closed,
-                                                hook_origin(tid, tenants)):
-                        if what not in ("nothing", "waiting"):
-                            log(f"{schema} webhook {hid}: {what}")
-                    for hid, what in deliver_notes(conn, tid, mine, closed):
-                        if what != "waiting":
-                            log(f"{schema} webhook {hid}: {what}")
-                for iid, what in run_incoming(conn, tid, tenants, closed):
-                    if what not in ("nothing", "busy"):
-                        log(f"{schema} incoming share {iid}: {what}")
-                quiet.pop(schema, None)
-            except psycopg2.errors.UndefinedTable:
-                pass                       # not migrated yet (oaap data store migrate-twin)
-            except psycopg2.Error as e:
-                if quiet.get(schema) != "db":
-                    log(f"{schema}: {str(e).strip()[:160]}")
-                    quiet[schema] = "db"
-            finally:
-                conn.close()
+        try:
+            one_round(serve, quiet)
+        except Exception as e:         # noqa: BLE001 -- a file of the host half read
+            log(f"round failed: {e.__class__.__name__}: {str(e)[:160]}")
         time.sleep(IDLE_S)
+
+
+def main():
+    log("started" + (f", private hosts allowed: {', '.join(ALLOW)}" if ALLOW else ""))
+    # its own thread: a provider that is slow or means harm delays no webhook
+    threading.Thread(target=loop, args=(serve_incoming,), daemon=True).start()
+    loop(serve_hooks)
 
 
 if __name__ == "__main__":

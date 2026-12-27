@@ -848,6 +848,10 @@ def hook_problem(url, allowed_private=()):
         return "a webhook URL carries no user or password -- the signature proves the sender"
     if not host:
         return "'url' names no host"
+    try:
+        host.encode("idna")      # an empty label or one over 63 characters
+    except UnicodeError:
+        return f"'{host[:80]}' is not a host name"
     if host in allowed_private:
         return "" if u.scheme in ("http", "https") else "'url' is http(s)"
     if u.scheme != "https":

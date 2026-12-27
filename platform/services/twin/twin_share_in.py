@@ -47,11 +47,17 @@ tenant's own twin:
   the provider's webhook and closes its path.
 
 `fetch(method, url, key, body=None, ca=None)` -> (status, parsed JSON or
-None) is hooks.get_json in the service and a fake in the tests.
+None) is hooks.get_json in the service and a fake in the tests; `run` gets
+a function that makes one per read, so that one read's calls share a budget
+of time and bytes (hooks.run_incoming).
+
+What the provider answers is foreign input: whatever is wrong with its form
+ends this read with a sentence at this share, never the service (CS 1351).
 """
 import datetime
 import json
 import re
+import time
 
 import psycopg2
 
@@ -64,6 +70,7 @@ RESYNC_AT = 200              # more touched objects than this: read the export a
 BULK = True                  # the first load in a few statements (tests compare both ways)
 PAGE = 1000
 CHUNK = 500                  # objects per transaction of a load
+PAGES_MAX = 100              # pages of the feed in one read; the next one goes on from there
 BELL_KINDS = []              # every kind rings
 
 
@@ -570,7 +577,7 @@ def catch_up(conn, tenant_id, tenant_label, inc, fetch):
         nm = json.loads(nm)
     cursor = inc["cursor"]
     touched, left, entered, retired, erased, n = set(), set(), set(), set(), set(), 0
-    while True:
+    for _ in range(PAGES_MAX):
         doc = _get(fetch, inc, f"/changes?since={cursor}&limit={PAGE}")
         for c in doc.get("changes") or []:
             pid = _pid(c.get("object") or "")
@@ -591,9 +598,13 @@ def catch_up(conn, tenant_id, tenant_label, inc, fetch):
                 retired.add(pid)
             elif kind != "type.created":
                 touched.add(pid)
-        cursor = str(doc.get("next") or cursor)
+        nxt = str(int(doc.get("next") or cursor))
         if not doc.get("more"):
+            cursor = nxt
             break
+        if int(nxt) <= int(cursor):
+            raise RuntimeError("the provider's feed says 'more' and does not go on")
+        cursor = nxt
     if n == 0:
         return 0, cursor
     if erased:
@@ -670,13 +681,16 @@ def _apply(conn, tenant_id, inc, fetch, nm, touched, left, entered, retired):
 
 
 def due(conn):
+    """The incoming shares to read now. A ring counts only while the last read
+    went well: after a failure its waiting time holds, however often the
+    provider rings."""
     with conn.cursor() as cur:
         cur.execute("SELECT to_regclass('share_in') IS NOT NULL AS ok")
         if not cur.fetchone()["ok"]:
             return []
         cur.execute("SELECT * FROM share_in WHERE state IN ('new', 'live') AND "
                     "(next_at IS NULL OR next_at <= now() OR "
-                    " (rung_at IS NOT NULL AND (read_at IS NULL OR rung_at > read_at))) "
+                    " (rung_at IS NOT NULL AND last_error IS NULL AND (read_at IS NULL OR rung_at > read_at))) "
                     "ORDER BY id")
         return cur.fetchall()
 
@@ -716,12 +730,20 @@ def step(conn, tenant_id, tenant_label, inc, fetch, poll_s=POLL_S):
         conn.commit()
 
 
+def _sentence(e):
+    """What the page says about a failed read, without a NUL (the store refuses it)."""
+    if isinstance(e, (tw.Refused, RuntimeError, OSError, ValueError, psycopg2.Error)) \
+            and not isinstance(e, RecursionError) and str(e):
+        return str(e).replace("\x00", "")[:300]
+    return f"the provider's answer does not have the expected form ({e.__class__.__name__})"
+
+
 def _step(conn, tenant_id, tenant_label, inc, fetch, poll_s):
-    note = None
+    note, t0 = None, time.monotonic()
     try:
         if inc["cursor"] is None:
             start = _get(fetch, inc, "/changes?since=now&limit=1")
-            cursor = str(start.get("next"))
+            cursor = str(int(start.get("next")))
             n = load(conn, tenant_id, tenant_label, inc, fetch)
             what = f"loaded {n}"
         else:
@@ -743,21 +765,23 @@ def _step(conn, tenant_id, tenant_label, inc, fetch, poll_s):
                         (str(e)[:300], inc["id"]))
         conn.commit()
         return "refused"
-    except (tw.Refused, RuntimeError, OSError, ValueError, psycopg2.Error) as e:
+    except Exception as e:           # noqa: BLE001 -- the provider's answer is foreign input
         conn.rollback()
+        # a read that took long waits longer: a provider that only holds us
+        # gets at most a fifth of the time the other shares need too
+        wait = max(60, int(4 * (time.monotonic() - t0)))
         with conn.cursor() as cur:
             cur.execute("UPDATE share_in SET last_error = %s, next_at = now() + "
-                        "interval '60 seconds' WHERE id = %s",
-                        ((str(e) or e.__class__.__name__)[:300], inc["id"]))
+                        "%s * interval '1 second' WHERE id = %s", (_sentence(e), wait, inc["id"]))
         conn.commit()
         return "failed"
 
 
-def run(conn, tenant_id, tenant_label, fetch, poll_s=POLL_S):
+def run(conn, tenant_id, tenant_label, new_fetch, poll_s=POLL_S):
     out = []
     for inc in due(conn):
         conn.commit()
-        out.append((inc["id"], step(conn, tenant_id, tenant_label, inc, fetch, poll_s)))
+        out.append((inc["id"], step(conn, tenant_id, tenant_label, inc, new_fetch(), poll_s)))
     return out
 
 
