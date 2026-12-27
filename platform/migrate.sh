@@ -590,6 +590,38 @@ EOF
     || say "  WARNING: the tenant domain check timer could not be enabled."
 fi
 
+# --- the site check timer (RFC-0141 §4) ---
+# Only the installer wrote it, so a node that was updated rather than
+# installed never ran the weekly check (CS 1350). Idempotent.
+if command -v systemctl >/dev/null 2>&1 && [ -d /etc/systemd/system ]; then
+  PYTHON3="$(command -v python3 || echo /usr/bin/python3)"
+  cat > /etc/systemd/system/oaap-site-check.service <<EOF
+[Unit]
+Description=OAAP site check (RFC-0141: reads the start pages whose weekday it is)
+
+[Service]
+Type=oneshot
+Nice=10
+Environment=OAAP_DATA_DIR=$OAAP_DATA_DIR
+ExecStart=$PYTHON3 $APP_DIR/appctl.py site-check --due
+EOF
+  cat > /etc/systemd/system/oaap-site-check.timer <<'EOF'
+[Unit]
+Description=OAAP site check, daily
+
+[Timer]
+OnCalendar=*-*-* 05:10:00
+RandomizedDelaySec=20m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable --now oaap-site-check.timer >/dev/null 2>&1 \
+    || say "  WARNING: the site check timer could not be enabled."
+fi
+
 # --- disks and archives (RFC-0063) ---
 # The boot unit that opens adopted disks, and the template unit an archive
 # source runs in. A node that was updated rather than installed has

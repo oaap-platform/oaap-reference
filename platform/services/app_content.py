@@ -25,6 +25,7 @@ FORMAT = "oaap.content/1"
 META = "content.json"
 MAX_BYTES = 1024 * 1024
 MAX_CONTENTS = 20
+MAX_DEPTH = 50                   # objects and lists inside one another
 TOP_KEYS = ("content", "type", "id", "version", "title", "summary", "params", "body")
 PARAM_KINDS = ("text", "word", "bool")
 PARAM_KEYS = ("kind", "label", "default")
@@ -106,6 +107,18 @@ def declaration_errors(m):
     return out
 
 
+def too_deep(doc):
+    """More than MAX_DEPTH levels? Counted without recursion, and asked first:
+    written with an indent, a small file nested 850 deep grew 450 times (CS 1350)."""
+    level = [doc]
+    for _ in range(MAX_DEPTH + 1):
+        level = [x for v in level if isinstance(v, (dict, list))
+                 for x in (v.values() if isinstance(v, dict) else v)]
+        if not level:
+            return False
+    return any(isinstance(v, (dict, list)) for v in level)
+
+
 def secrets_in(value, where="body"):
     """The places in a body that hold a secret; the value itself is never named."""
     out = []
@@ -171,8 +184,10 @@ def _check(raw, app_id):
         return None, f"larger than {MAX_BYTES // 1024} KB"
     try:
         doc = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return None, "not valid JSON"
+    if too_deep(doc):
+        return None, f"more than {MAX_DEPTH} levels inside one another"
     bad = problems(doc, app_id)
     if bad:
         return None, "; ".join(bad[:3]) + (f" (and {len(bad) - 3} more)" if len(bad) > 3 else "")

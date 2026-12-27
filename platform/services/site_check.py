@@ -28,8 +28,8 @@ and the store the host writes and the portal reads:
 Shared by the host (appctl) and the portal (its Dockerfile copies it).
 Stdlib only.
 """
+import contextlib
 import datetime
-import gzip
 import hashlib
 import html.parser
 import http.client
@@ -38,6 +38,7 @@ import os
 import re
 import socket
 import ssl
+import threading
 import time
 import urllib.parse
 import zlib
@@ -53,7 +54,9 @@ MAX_SMALL = 64 * 1024             # robots.txt, the sitemap's head
 MAX_REDIRECTS = 5
 MAX_PAGES = 10                    # stage 3: pages beside the start page
 GAP = 0.2                         # seconds between two requests
-TIMEOUT = 15
+TIMEOUT = 15                      # seconds for one step of a request
+TOTAL = 2                         # times the timeout: the whole request, however it trickles
+RUN_MAX = 300                     # seconds: after that a run asks for nothing more
 RUN_EVERY = 6 * 86400             # the weekly run: not again within six days
 LATE = 8 * 86400                  # ... and on any day once this late
 BUTTON_EVERY = 3600               # "Jetzt prüfen" at most once an hour
@@ -108,6 +111,15 @@ def due(name, last_ts, now):
 
 # --- fetching ---------------------------------------------------------
 
+def _gunzip(raw, limit):
+    """At most `limit` bytes of what a gzip answer unpacks to (CS 1350):
+    199 KB on the wire were 200 MB in memory. Not gzip -> as it came."""
+    try:
+        return zlib.decompressobj(31).decompress(raw, limit) if limit else b""
+    except zlib.error:
+        return raw
+
+
 class AddressRefused(Exception):
     """The guard of a Probe does not let it talk to this address."""
 
@@ -128,6 +140,7 @@ class Probe:
         self.requests = 0
         self.bytes = 0
         self._ips = {}
+        self._line = None             # a second handle on the connection in use
 
     def _ip(self, host):
         if host not in self._ips:
@@ -143,7 +156,43 @@ class Probe:
         why = self.guard(ip, port) if self.guard else ""
         if why:
             raise AddressRefused(why)
-        return socket.create_connection((ip, port), self.timeout)
+        s = socket.create_connection((ip, port), self.timeout)
+        self._line = s.dup()          # TLS takes `s` over; this handle still ends the connection
+        return s
+
+    @contextlib.contextmanager
+    def _bounded(self):
+        """The socket timeout counts from byte to byte, so a server that
+        sends one now and then would hold the run for ever (CS 1350). After
+        TOTAL times the timeout the connection is ended from here."""
+        late = threading.Event()
+        end = time.monotonic() + TOTAL * self.timeout
+
+        def cut():
+            while not late.is_set():  # the connection may not be there yet
+                line = self._line
+                if time.monotonic() >= end and line is not None:
+                    late.set()
+                    try:
+                        line.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    return
+                if done.wait(max(0.05, end - time.monotonic())):
+                    return
+        done = threading.Event()
+        watch = threading.Thread(target=cut, daemon=True)
+        watch.start()
+        try:
+            yield late
+            if late.is_set():
+                raise TimeoutError(f"no complete answer within {TOTAL * self.timeout} s")
+        finally:
+            done.set()
+            watch.join()
+            line, self._line = self._line, None
+            if line is not None:
+                line.close()
 
     def get(self, url, limit=MAX_BYTES, method="GET"):
         """One request, no redirect followed -> dict (status 0 = no answer)."""
@@ -161,22 +210,20 @@ class Probe:
             else:
                 c = http.client.HTTPConnection(host, u.port or 80, timeout=self.timeout)
             c._create_connection = lambda addr, timeout, src=None: self._connect(host, addr[1])
-            c.request(method, (u.path or "/") + ("?" + u.query if u.query else ""),
-                      headers={"User-Agent": self.ua, "Accept-Encoding": "gzip",
-                               "Accept": "text/html,*/*;q=0.8"})
-            r = c.getresponse()
-            ttfb = time.time() - t0
-            raw = r.read(limit + 1) if method == "GET" and limit else b""
-            self.bytes += len(raw)
+            with self._bounded():
+                c.request(method, (u.path or "/") + ("?" + u.query if u.query else ""),
+                          headers={"User-Agent": self.ua, "Accept-Encoding": "gzip",
+                                   "Accept": "text/html,*/*;q=0.8"})
+                r = c.getresponse()
+                ttfb = time.time() - t0
+                raw = r.read(limit + 1) if method == "GET" and limit else b""
+                self.bytes += len(raw)
             h = {k.lower(): v for k, v in r.getheaders()}
             cookies = [v.split("=", 1)[0].strip() for k, v in r.getheaders()
                        if k.lower() == "set-cookie"]
             body = raw[:limit]
             if h.get("content-encoding") == "gzip":
-                try:
-                    body = gzip.decompress(body)
-                except (OSError, EOFError, zlib.error):
-                    pass
+                body = _gunzip(body, MAX_BYTES if limit else 0)
             return {"status": r.status, "h": h, "raw": len(raw), "body": body,
                     "ttfb": ttfb, "big": len(raw) > limit, "cookies": cookies}
         except Exception as e:                      # noqa: BLE001
@@ -191,7 +238,7 @@ class Probe:
         """-> (days left, TLS version, error)."""
         try:
             ctx = ssl.create_default_context()
-            with self._connect(host, 443) as s, ctx.wrap_socket(s, server_hostname=host) as ss:
+            with self._bounded(), self._connect(host, 443) as s, ctx.wrap_socket(s, server_hostname=host) as ss:
                 na = ss.getpeercert()["notAfter"]
                 ver = ss.version()
             end = datetime.datetime.strptime(na, "%b %d %H:%M:%S %Y %Z")
@@ -212,7 +259,7 @@ class Probe:
         except (ValueError, ssl.SSLError, AttributeError):
             return "unknown"
         try:
-            with self._connect(host, 443) as s, ctx.wrap_socket(s, server_hostname=host):
+            with self._bounded(), self._connect(host, 443) as s, ctx.wrap_socket(s, server_hostname=host):
                 return "accepted"
         except ssl.SSLError as e:
             return tls_verdict(e)
@@ -523,8 +570,11 @@ def collect(canon, aliases=(), ua=None, edge=False, probe=None):
         if _host_of(base, u) == canon and u not in seen:
             seen.add(u)
             named.append(u)
-    big, uncached, hashed = [], 0, 0
+    big, uncached, hashed, fetched = [], 0, 0, 0
     for u in named[:MAX_ASSETS]:
+        if time.time() - t0 > RUN_MAX:
+            break
+        fetched += 1
         ar = p.get(u)
         total += ar["raw"]
         ct = (ar["h"].get("content-type") or "").lower()
@@ -541,7 +591,7 @@ def collect(canon, aliases=(), ua=None, edge=False, probe=None):
                 uncached += 1
     modern = [s.rsplit("/", 1)[-1][:60] for s, in_pic in page.imgs
               if s.lower().split("?")[0].endswith((".avif", ".webp")) and not in_pic]
-    obs["assets"] = {"named": len(named), "fetched": min(len(named), MAX_ASSETS),
+    obs["assets"] = {"named": len(named), "fetched": fetched,
                      "kb": round(total / 1024), "plain": plain[:8],
                      "notransform": notransform, "big": big[:8], "modern": modern[:8],
                      "hashed": hashed, "uncached": uncached}
@@ -588,6 +638,8 @@ def collect(canon, aliases=(), ua=None, edge=False, probe=None):
             cands.append((u, origin))
         pages = []
         for u, origin in cands[:MAX_PAGES]:
+            if time.time() - t0 > RUN_MAX:
+                break
             pr = p.get(u)
             ent = {"path": (urllib.parse.urlsplit(u).path or "/")[:80], "from": origin,
                    "status": pr["status"]}
@@ -604,7 +656,7 @@ def collect(canon, aliases=(), ua=None, edge=False, probe=None):
                 ent["noindex"] = "noindex" in ((pp.meta.get("robots") or "") + " "
                                                + (pr["h"].get("x-robots-tag") or "")).lower()
             pages.append(ent)
-        obs["pages"] = {"checked": pages, "more": max(0, len(cands) - MAX_PAGES)}
+        obs["pages"] = {"checked": pages, "more": len(cands) - len(pages)}
     obs.update({"requests": p.requests, "seconds": round(time.time() - t0, 1),
                 "kb": round(p.bytes / 1024)})
     return obs

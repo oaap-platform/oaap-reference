@@ -64,6 +64,8 @@ def judge(doc):
     """'' or the sentence that says why this is no own content."""
     if not isinstance(doc, dict) or doc.get("content") != ac.FORMAT:
         return f"Das ist keine Inhaltsdatei ({ac.FORMAT})."
+    if ac.too_deep(doc):
+        return f"Der Inhalt ist tiefer verschachtelt als {ac.MAX_DEPTH} Ebenen."
     where = secret_sentences(doc.get("body"))
     if where:
         return (" · ".join(where[:3]) + " steht ein Kennwort oder ein Schlüssel. Ein Inhalt trägt keine Geheimnisse; "
@@ -335,6 +337,8 @@ def read_package(raw):
         return no(f"{PACK_FILE} ist kein JSON in UTF-8.")
     if not isinstance(pkg, dict) or pkg.get("package") != PACK_FORMAT:
         return no(f"Das ist kein Inhaltspaket ({PACK_FORMAT}).")
+    if ac.too_deep(pkg):
+        return no(f"{PACK_FILE} ist tiefer verschachtelt als {ac.MAX_DEPTH} Ebenen.")
     extra = sorted(set(pkg) - {"package", "id", "version", "title", "summary"})
     if extra:
         return no(f"{PACK_FILE}: das Feld „{str(extra[0])[:40]}“ gibt es nicht.")
