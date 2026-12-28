@@ -1504,7 +1504,7 @@ def egress_view_write():
         vw = {"schema": "0.1", "written": _iso_now(), "node_rule": rule,
               "tenants": tenants}
         os.makedirs(APPS_DIR, exist_ok=True)
-        tmp = EGRESS_VIEW + ".tmp"
+        tmp = _tmp(EGRESS_VIEW)
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(vw, fh)
         os.chmod(tmp, 0o644)
@@ -1857,42 +1857,25 @@ class DestinationRefused(Exception):
 
 def load_destinations():
     """{tenant-id: {name: record}} -- the objects, never a secret."""
-    try:
-        with open(DESTINATIONS_FILE, encoding="utf-8") as f:
-            return (json.load(f) or {}).get("destinations") or {}
-    except (OSError, ValueError):
-        return {}
+    return _state_load(DESTINATIONS_FILE, lambda d: d.get("destinations"))
 
 
 def save_destinations(dests):
-    os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = DESTINATIONS_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"schema": "0.1", "destinations": dests}, f, indent=2)
-    os.replace(tmp, DESTINATIONS_FILE)
     # Targets and names, no secret -- the portal reads this mount.
-    os.chmod(DESTINATIONS_FILE, 0o644)
+    _state_save(DESTINATIONS_FILE, dests, lambda d: d.get("destinations"),
+                lambda d: {"schema": "0.1", "destinations": d}, depth=2, mode=0o644)
 
 
 def load_dest_secrets():
     """{tenant-id: {name: secret}}."""
-    try:
-        with open(DEST_SECRETS_FILE, encoding="utf-8") as f:
-            return (json.load(f) or {}).get("secrets") or {}
-    except (OSError, ValueError):
-        return {}
+    return _state_load(DEST_SECRETS_FILE, lambda d: d.get("secrets"))
 
 
 def save_dest_secrets(secrets_):
-    """0600 on the TEMPORARY file, before the move -- the reason
-    `save_idp_secrets` gives: a chmod afterwards leaves a window."""
     os.makedirs(DEST_SECRETS_DIR, exist_ok=True)
     os.chmod(DEST_SECRETS_DIR, 0o700)
-    tmp = DEST_SECRETS_FILE + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump({"secrets": secrets_}, f, indent=2)
-    os.replace(tmp, DEST_SECRETS_FILE)
+    _state_save(DEST_SECRETS_FILE, secrets_, lambda d: d.get("secrets"),
+                lambda d: {"secrets": d}, depth=2, private=True)
 
 
 def docker_subnets(net=None):
@@ -2270,7 +2253,7 @@ def write_destinations_caddy(reg=None):
     if _read_file(path) == text:
         return False
     os.makedirs(CADDY_APPS_DIR, exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = _tmp(path)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
@@ -2373,7 +2356,7 @@ def ensure_assertion_key():
         return False
     os.makedirs(ASSERTION_DIR, exist_ok=True)
     os.chmod(ASSERTION_DIR, 0o700)
-    tmp = ASSERTION_KEY_FILE + ".tmp"
+    tmp = _tmp(ASSERTION_KEY_FILE)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="ascii") as f:
         f.write(secrets.token_hex(32) + "\n")
@@ -2676,8 +2659,9 @@ def mail_set(target, sender, sender_name="", user="", secret="", reply_to="",
         sec.setdefault(tid, {})[MAIL_DEST] = secret
     else:
         (sec.get(tid) or {}).pop(MAIL_DEST, None)
-    save_dest_secrets(sec)
-    save_destinations(dests)
+    with _registry_lock():          # the password and its server belong together
+        save_dest_secrets(sec)
+        save_destinations(dests)
     audit_tenant("mail.set", tid, subject=MAIL_DEST, who=who, role=role,
                  detail=f"{host}:{port} {tls}, sender {sender}"
                  + (f", user {user}" if user else ", no login"))
@@ -3252,24 +3236,18 @@ class NotifyRefused(Exception):
     """A list or route that must not be kept, said in one sentence."""
 
 
-def notify_load():
-    try:
-        with open(NOTIFY_FILE, encoding="utf-8") as f:
-            d = json.load(f) or {}
-    except (OSError, ValueError):
-        d = {}
+def _notify_shape(d):
     return d if isinstance(d.get("scopes"), dict) else {"schema": notify.SCHEMA,
                                                         "scopes": {}}
 
 
+def notify_load():
+    return _state_load(NOTIFY_FILE, _notify_shape)
+
+
 def notify_save(d):
-    os.makedirs(APPS_DIR, exist_ok=True)
     d["schema"] = notify.SCHEMA
-    tmp = NOTIFY_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(d, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, NOTIFY_FILE)
-    os.chmod(NOTIFY_FILE, 0o644)
+    _state_save(NOTIFY_FILE, d, _notify_shape, depth=2, mode=0o644, ensure_ascii=False)
 
 
 def notify_scope(tid, data=None):
@@ -3299,7 +3277,7 @@ def _notify_state_rw(fn=None):
     if json.dumps(st, sort_keys=True) == before and os.path.exists(NOTIFY_STATE_FILE):
         return st
     os.makedirs(NOTIFY_DIR, mode=0o700, exist_ok=True)
-    tmp = NOTIFY_STATE_FILE + ".tmp"
+    tmp = _tmp(NOTIFY_STATE_FILE)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(st, f, indent=2, ensure_ascii=False)
@@ -3457,7 +3435,7 @@ def _notify_log_trim():
     keep = notify.LOG_KEEP * max(1, len(load_tenants()))
     if len(lines) <= keep * 2:
         return
-    tmp = NOTIFY_LOG_FILE + ".tmp"
+    tmp = _tmp(NOTIFY_LOG_FILE)
     with open(tmp, "w", encoding="utf-8") as f:
         f.writelines(lines[-keep:])
     os.replace(tmp, NOTIFY_LOG_FILE)
@@ -4460,7 +4438,7 @@ def matter_seen_job(req, actor):
     if not ok:
         return False, "this matter is no longer open"
     os.makedirs(NOTIFY_DIR, mode=0o700, exist_ok=True)
-    tmp = NOTIFY_SEEN_FILE + ".tmp"
+    tmp = _tmp(NOTIFY_SEEN_FILE)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(store, f, indent=1, ensure_ascii=False)
@@ -4491,7 +4469,7 @@ def notify_view_write():
                 return view           # unchanged: apps/ is not touched
     except (OSError, ValueError):
         pass
-    tmp = NOTIFY_VIEW_FILE + ".tmp"
+    tmp = _tmp(NOTIFY_VIEW_FILE)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"written": _iso_now(), "reach": view}, f)
     os.replace(tmp, NOTIFY_VIEW_FILE)
@@ -4804,7 +4782,7 @@ def ledger_write_day(day, measured_now):
         kept = report.read_ledger(path)
         if len(kept) > report.LEDGER_KEEP_DAYS * 1.1:
             kept = report.trim_lines(kept, day)
-            tmp = path + ".tmp"
+            tmp = _tmp(path)
             with open(tmp, "w", encoding="utf-8") as f:
                 for e in kept:
                     f.write(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n")
@@ -5964,7 +5942,7 @@ def _couple_keep(tid, name, tk, ans, who):
     if tk.get("ca"):
         os.makedirs(DEST_TRUST_DIR, exist_ok=True)
         os.chmod(DEST_TRUST_DIR, 0o755)
-        tmp = f + ".tmp"
+        tmp = _tmp(f)
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(str(tk["ca"]))
         os.chmod(tmp, 0o644)              # a public certificate; the gateway reads it
@@ -6452,29 +6430,23 @@ CONNECT_PLATFORM_HOSTS = ("identity", "portal", "store", "twin", "broker",
 CONNECT_FRONT_DOOR = ("gateway", GATEWAY_CONTAINER)
 
 
-def load_connect():
-    try:
-        with open(CONNECT_FILE, encoding="utf-8") as f:
-            c = json.load(f) or {}
-    except (OSError, ValueError):
-        c = {}
-    c.setdefault("keys", {})
-    c.setdefault("connectors", {})
-    c.setdefault("exposure", {})
-    c.setdefault("exposure_closed", {})
+def _connect_shape(c):
+    for k in ("keys", "connectors", "exposure", "exposure_closed"):
+        c[k] = c.get(k) or {}
     return c
 
 
+def load_connect():
+    return _state_load(CONNECT_FILE, _connect_shape)
+
+
 def save_connect(c):
-    os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = CONNECT_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"schema": "0.2", "keys": c.get("keys") or {},
-                   "connectors": c.get("connectors") or {},
-                   "exposure": c.get("exposure") or {},
-                   "exposure_closed": c.get("exposure_closed") or {}}, f, indent=2)
-    os.replace(tmp, CONNECT_FILE)
-    os.chmod(CONNECT_FILE, 0o644)
+    _state_save(CONNECT_FILE, c, _connect_shape,
+                lambda d: {"schema": "0.2", "keys": d.get("keys") or {},
+                           "connectors": d.get("connectors") or {},
+                           "exposure": d.get("exposure") or {},
+                           "exposure_closed": d.get("exposure_closed") or {}},
+                depth=2, mode=0o644)
 
 
 def _connect_secrets_dir():
@@ -6485,7 +6457,7 @@ def _connect_secrets_dir():
 def _write_secret_file(path, text):
     """0600 on the temporary file, before the move (save_dest_secrets)."""
     _connect_secrets_dir()
-    tmp = path + ".tmp"
+    tmp = _tmp(path)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
@@ -6493,15 +6465,13 @@ def _write_secret_file(path, text):
 
 
 def load_connector_keys():
-    try:
-        with open(CONNECTOR_KEYS_FILE, encoding="utf-8") as f:
-            return (json.load(f) or {}).get("keys") or {}
-    except (OSError, ValueError):
-        return {}
+    return _state_load(CONNECTOR_KEYS_FILE, lambda d: d.get("keys"))
 
 
 def save_connector_keys(keys):
-    _write_secret_file(CONNECTOR_KEYS_FILE, json.dumps({"keys": keys}, indent=2))
+    _connect_secrets_dir()
+    _state_save(CONNECTOR_KEYS_FILE, keys, lambda d: d.get("keys"),
+                lambda d: {"keys": d}, private=True)
 
 
 def connect_gateway_key():
@@ -6970,7 +6940,7 @@ def write_exposures_caddy():
     if _read_file(path) == text:
         return False
     os.makedirs(CADDY_APPS_DIR, exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = _tmp(path)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
@@ -7614,6 +7584,12 @@ def _registry_read():
         return {"instances": {}, "retained": {}}
 
 
+def _tmp(path):
+    """The name of a file being written, never another process's: two
+    writers of one ".tmp" left half a file in place (0.1.578)."""
+    return f"{path}.{os.getpid()}-{secrets.token_hex(3)}.tmp"
+
+
 def load_registry():
     """The registry, remembering what it looked like now: save_registry()
     writes the difference, not the copy (registry_merge)."""
@@ -7645,6 +7621,86 @@ def _registry_lock():
             os.close(fd)
 
 
+class _Kept(dict):
+    """What a state file said when it was read: `text` of the file `src`,
+    or `bad`, why it could not be read. A plain dict has neither."""
+    src = text = None
+    bad = ""
+
+
+def _state_text(path):
+    """(text, why it cannot be read). Not there yet: (None, "")."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read(), ""
+    except FileNotFoundError:
+        return None, ""
+    except (OSError, ValueError) as e:
+        return None, f"cannot be read ({getattr(e, 'strerror', '') or 'damaged'})"
+
+
+def _state_parse(text, pick):
+    """(dict, why not)."""
+    try:
+        doc = json.loads(text) if text is not None else {}
+    except ValueError:
+        return {}, "is damaged (not JSON)"
+    if not isinstance(doc, dict):
+        return {}, "is damaged (not an object)"
+    got = pick(doc)
+    return (got, "") if isinstance(got, dict) else ({}, "")
+
+
+def _state_load(path, pick=lambda d: d, parse=_state_parse):
+    """A state file of this node, for _state_save(). An unreadable one still
+    reads as empty -- a status page must come up -- but it is remembered,
+    and nothing is saved over it."""
+    text, bad = _state_text(path)
+    got, damaged = parse(text, pick)
+    kept = _Kept(got)
+    kept.src, kept.text, kept.bad = path, text, bad or damaged
+    return kept
+
+
+def _state_save(path, mine, pick=lambda d: d, wrap=lambda d: d, depth=1,
+                mode=None, private=False, parse=_state_parse, dump=None, **js):
+    """Write what changed in `mine` since _state_load(), on top of what the
+    file says now (registry_merge.store) -- the lock is held for that only.
+    A plain dict, or one read from another file, is written as it is."""
+    dump = dump or (lambda d: json.dumps(d, **{"indent": 2, **js}))
+    with _registry_lock():
+        tracked = getattr(mine, "src", None) == path
+        if tracked:
+            text, bad = _state_text(path)
+            now, damaged = parse(text, pick)
+            bad = mine.bad or bad or damaged
+            if bad:
+                die(f"{path} {bad} -- nothing was written, so that what is in it "
+                    "is not lost. Repair it or take it from a backup, then repeat.")
+            if text is not None and text != mine.text:
+                base, _bad = parse(mine.text, pick)
+                registry_merge.into(mine, registry_merge.store(
+                    base, json.loads(json.dumps(mine)), now, depth))
+        text = dump(wrap(mine))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = _tmp(path)
+        try:
+            # the mode goes on before the move: no moment in which a secret
+            # lies there readable
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if private else 0o666)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+            if mode is not None:
+                os.chmod(tmp, mode)
+            os.replace(tmp, path)
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+            raise
+        if tracked:
+            mine.text = text
+
+
 def _process_mark(pid):
     """When this process started, '' when there is none: a pid alone is reused."""
     try:
@@ -7668,7 +7724,7 @@ def reserve_port(reg, name):
         if port is None:
             die("no free port available on this node for another app")
         kept[str(port)] = {"name": name, "pid": os.getpid(), "mark": _process_mark(os.getpid())}
-        tmp = path + ".tmp"
+        tmp = _tmp(path)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(kept, f)
         os.replace(tmp, path)
@@ -7711,7 +7767,7 @@ def _registry_write(reg):
     for k in [k for k, v in kept.items() if v.get("id") in live]:
         del kept[k]
     os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = REGISTRY + ".tmp"
+    tmp = _tmp(REGISTRY)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(reg, f, indent=2)
     os.replace(tmp, REGISTRY)
@@ -7744,25 +7800,20 @@ def _iso_now():
 
 
 def load_tenants():
-    """{uuid: record} -- empty dict on a node not yet migrated."""
-    try:
-        with open(TENANTS_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return {}
-    tenants = data.get("tenants") if isinstance(data, dict) else None
-    return tenants if isinstance(tenants, dict) else {}
+    """{uuid: record} -- empty dict on a node not yet migrated. A damaged
+    file ends the command: a node that takes it for "no tenants" would
+    rewrite its gateway without them."""
+    got = _state_load(TENANTS_FILE, lambda d: d.get("tenants"))
+    if "damaged" in got.bad:
+        die(f"{TENANTS_FILE} {got.bad} -- nothing was changed. Take it from a backup.")
+    return got
 
 
 def save_tenants(tenants):
-    os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = TENANTS_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"tenants": tenants}, f, indent=2)
-    os.replace(tmp, TENANTS_FILE)
     # identity and portal read this file through a read-only mount; it
     # carries no secret, only names and references.
-    os.chmod(TENANTS_FILE, 0o644)
+    _state_save(TENANTS_FILE, tenants, lambda d: d.get("tenants"),
+                lambda d: {"tenants": d}, mode=0o644)
 
 
 def default_tenant_id():
@@ -7787,6 +7838,11 @@ def ensure_default_tenant():
     tid = default_tenant_id()
     if tid:
         return tid
+    with _registry_lock():          # two at once would make two
+        return default_tenant_id() or _make_default_tenant()
+
+
+def _make_default_tenant():
     tenants = load_tenants()
     tid = str(uuid.uuid4())
     tenants[tid] = {
@@ -8083,7 +8139,7 @@ def stamp_data_tenant(name, tid):
     if not tid:
         return
     path = os.path.join(instance_dir(name), TENANT_MARKER)
-    tmp = path + ".tmp"
+    tmp = _tmp(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(tid + "\n")
@@ -8964,6 +9020,14 @@ def tenant_create(label, name="", account="", account_name=""):
     the record cannot come out differently depending on which door it
     came through.
     """
+    with _registry_lock():          # one label, one tenant: judged and written at once
+        err = tenant_label_error(label, "create")
+        if err:
+            die(err)
+        return _tenant_create(label, name, account, account_name)
+
+
+def _tenant_create(label, name, account, account_name):
     tenants = load_tenants()
     tid = str(uuid.uuid4())
     tenants[tid] = {
@@ -10964,7 +11028,7 @@ def _rewrite_identity_users(change, why):
             pass
         new, count = change(list(have))
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
+        tmp = _tmp(path)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(new, f, indent=2)
         os.chmod(tmp, st.st_mode & 0o7777 if st else 0o600)
@@ -11331,7 +11395,7 @@ def situation_write(now=None, force=False):
         if not name:
             continue
         path = os.path.join(SITUATION_DIR, name + ".json")
-        tmp = path + ".tmp"
+        tmp = _tmp(path)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(view, f, ensure_ascii=False, indent=1)
         os.chmod(tmp, 0o644)
@@ -13316,7 +13380,7 @@ def tenant_build_view_write():
                 row["history"] = hist
             profiles.append(row)
         os.makedirs(APPS_DIR, exist_ok=True)
-        tmp = BUILD_VIEW + ".tmp"
+        tmp = _tmp(BUILD_VIEW)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"schema": "0.1", "written": _iso_now(),
                        "profiles": profiles,
@@ -13560,7 +13624,7 @@ def tenant_profile_job(req, role, actor):
             if cur_doc is not None:
                 tenant_build.history_put(PROFILE_DIR, pid, cur_raw, "")
             tenant_build.history_put(PROFILE_DIR, pid, data, actor)
-            tmp = path + ".tmp"
+            tmp = _tmp(path)
             with open(tmp, "wb") as f:
                 f.write(data)
             os.chmod(tmp, 0o644)
@@ -13608,7 +13672,7 @@ def tenant_request_view_write():
         now = _utcnow()
         tenant_request.prune(REQUEST_DIR, now)
         os.makedirs(APPS_DIR, exist_ok=True)
-        tmp = REQUEST_VIEW + ".tmp"
+        tmp = _tmp(REQUEST_VIEW)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(tenant_request.view(REQUEST_DIR, now), f)
         os.replace(tmp, REQUEST_VIEW)
@@ -15520,7 +15584,7 @@ def tenant_recipe_view_write():
             for r in recipe_request.all_requests(RECIPE_REQUEST_DIR)][:RECIPE_VIEW_KEEP]
         inbox_key, _inbox = recipe_inbox()
         os.makedirs(APPS_DIR, exist_ok=True)
-        tmp = RECIPE_VIEW + ".tmp"
+        tmp = _tmp(RECIPE_VIEW)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"schema": "0.2", "written": _iso_now(), "tenants": tlist,
                        "recipes": recipes, "runs": runs[:RECIPE_VIEW_KEEP],
@@ -16701,7 +16765,9 @@ def cmd_tenant(args):
         t["former_labels"] = former
         t["label"] = new
         t["label_since"] = _iso_now()       # _recipe_record_tenant
-        save_tenants(tenants)
+        with _registry_lock():
+            _tenant_write_common(new, "rename to")
+            save_tenants(tenants)
         # Identifiers follow the label, so every instance of this tenant
         # moves to a new key -- registry, containers, network, gateway
         # file, token and permits. The DATA stays exactly where it is.
@@ -17220,7 +17286,8 @@ def _tenant_domains_sweep(tenants):
         except SystemExit:
             # as in `domain check`: back to pending, files without them
             for tid in activated:
-                tenants[tid]["domain"]["state"] = "pending"
+                if (tenants.get(tid) or {}).get("domain"):
+                    tenants[tid]["domain"]["state"] = "pending"
             save_tenants(tenants)
             refresh_generated_sites()
             reload_gateway()
@@ -17314,11 +17381,13 @@ def load_profiles():
 
 
 def save_profiles(profiles):
-    os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = NODE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"profiles": sorted(set(profiles))}, f, indent=2)
-    os.replace(tmp, NODE_FILE)
+    _state_save(NODE_FILE, {"profiles": sorted(set(profiles))})
+
+
+def _profile_switch(profile, on):
+    """One profile on or off; the others as the file has them now."""
+    with _registry_lock():
+        save_profiles((set(load_profiles()) | {profile}) if on else (set(load_profiles()) - {profile}))
 
 
 def has_profile(name):
@@ -17426,7 +17495,7 @@ def parse_node_tags(text):
 
 def _node_identity_write(rec):
     os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = NODE_IDENTITY_FILE + ".tmp"
+    tmp = _tmp(NODE_IDENTITY_FILE)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(rec, f, indent=2, ensure_ascii=False)
     os.replace(tmp, NODE_IDENTITY_FILE)
@@ -17510,7 +17579,7 @@ def _set_platform_env(key, value):
     lines = [l for l in lines if not l.startswith(key + "=")]
     if value is not None:
         lines.append(f"{key}={value}")
-    tmp = path + ".tmp"
+    tmp = _tmp(path)
     with open(tmp, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     os.replace(tmp, path)
@@ -18589,7 +18658,7 @@ def _care_pending_rw(fn):
         pending = []
     pending = fn(list(pending) if isinstance(pending, list) else [])
     if pending:
-        tmp = CARE_EVENTS_PENDING + ".tmp"
+        tmp = _tmp(CARE_EVENTS_PENDING)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(pending[-CARE_EVENTS_KEEP:], f, ensure_ascii=False)
         os.replace(tmp, CARE_EVENTS_PENDING)
@@ -18812,7 +18881,7 @@ def _space_state():
 
 def _space_write(path, data, mode):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = _tmp(path)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=1, ensure_ascii=False)
     os.chmod(tmp, mode)
@@ -19142,7 +19211,7 @@ def upgrade_view_write(rows=None, measured=None):
             pass
     view["log"] = tail
     os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = UPGRADE_VIEW + ".tmp"
+    tmp = _tmp(UPGRADE_VIEW)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(view, f, indent=1)
     os.chmod(tmp, 0o644)
@@ -19159,7 +19228,7 @@ def upgrade_state():
 
 def _upgrade_write(state):
     os.makedirs(UPGRADE_DIR, mode=0o700, exist_ok=True)
-    tmp = UPGRADE_STATE + ".tmp"
+    tmp = _tmp(UPGRADE_STATE)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, indent=1)
     os.chmod(tmp, 0o600)
@@ -19795,7 +19864,7 @@ def cmd_node(args):
             if missing:
                 die(f"'fleet-hub' needs {' and '.join(repr(x) for x in missing)} "
                     "first (RFC-0085 §8): oaap node add-profile <profile>")
-        save_profiles(profiles + [profile])
+        _profile_switch(profile, True)
         print(f"Node profile '{profile}' added: {PROFILES[profile]}")
         if profile == "dev":
             print("Note: on this node the portal may now install from any Git\n"
@@ -19947,7 +20016,7 @@ def cmd_node(args):
             die(f"cannot remove profile 'stacks' — {len(load_stacks())} guest "
                 "stack(s) still adopted. Retire them first: 'oaap stacks retire "
                 "<project>'.")
-        save_profiles([p for p in profiles if p != profile])
+        _profile_switch(profile, False)
         print(f"Node profile '{profile}' removed.")
         if profile == "stacks":
             # without the profile nothing about foreign containers is
@@ -21754,22 +21823,14 @@ TWIN_SECRETS_FILE = os.path.join(APPS_DIR, "twin-secrets.json")
 
 
 def _twin_secrets_load():
-    try:
-        with open(TWIN_SECRETS_FILE, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    return _state_load(TWIN_SECRETS_FILE, lambda d: d)
 
 
 def _twin_secrets_save(secrets_map):
-    os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = TWIN_SECRETS_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(secrets_map, f, indent=2)
-    os.replace(tmp, TWIN_SECRETS_FILE)
     # oaap.data.twin's own secret -- the twin container's read-only
     # mount is the only reader besides this host; never an app's.
-    os.chmod(TWIN_SECRETS_FILE, 0o600)
+    _state_save(TWIN_SECRETS_FILE, secrets_map, lambda d: d,
+                lambda d: d, mode=0o600, private=True)
 
 
 def _twin_ensure_schema(tenant_id):
@@ -23286,7 +23347,7 @@ def org_view_write(only=None):
     if not only:
         parts = {k: v for k, v in parts.items() if k in load_tenants()}
     os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = ORG_VIEW + ".tmp"
+    tmp = _tmp(ORG_VIEW)
     # 0600: names and owners are the tenant's; the portal reads as root
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -23651,7 +23712,7 @@ def shortlinks_view_write(reg=None, only=""):
             else:
                 out[tid] = _shortlinks_tenant_view(insts, tid, sl, tenants)
         os.makedirs(APPS_DIR, exist_ok=True)
-        tmp = SHORTLINKS_VIEW + ".tmp"
+        tmp = _tmp(SHORTLINKS_VIEW)
         # 0600: the targets and titles are the tenant's; the portal reads as root
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -23697,7 +23758,7 @@ def shortlinks_store_read(tid):
 def shortlinks_store_write(tid, st):
     os.makedirs(SHORTLINKS_STORE_DIR, mode=0o700, exist_ok=True)
     path = shortlinks_store_path(tid)
-    tmp = path + ".tmp"
+    tmp = _tmp(path)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(st, f, ensure_ascii=False, separators=(",", ":"))
@@ -23959,7 +24020,7 @@ def shortlinks_watch_update(tid, fn):
         fcntl.flock(lock, fcntl.LOCK_EX)
         w = shortlinks_watch_read(tid)
         w = fn(w) or w
-        tmp = path + ".tmp"
+        tmp = _tmp(path)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(w, f, ensure_ascii=False, separators=(",", ":"))
@@ -25255,7 +25316,7 @@ def events_catalog_write(reg=None):
                          "endpoint": inst["events"].get("endpoint") or "",
                          "publishes": inst["events"].get("publishes") or [],
                          "subscribes": inst["events"].get("subscribes") or []}
-        tmp = EVENTS_CATALOG + ".tmp"
+        tmp = _tmp(EVENTS_CATALOG)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"schema": "0.1", "written": _iso_now(), "instances": out}, f, indent=2)
         os.replace(tmp, EVENTS_CATALOG)
@@ -25268,7 +25329,7 @@ def events_catalog_write(reg=None):
                 sec = load_env(name, inst).get("OAAP_EVENTS_SECRET", "")
                 if sec:
                     secrets_out[name] = sec
-        tmp = EVENTS_SECRETS + ".tmp"
+        tmp = _tmp(EVENTS_SECRETS)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(secrets_out, f)
@@ -27644,38 +27705,22 @@ TWIN_CLIENT_PREFIX = "client:"
 
 
 def load_twin_clients():
-    try:
-        with open(TWIN_CLIENTS_FILE, encoding="utf-8") as f:
-            return json.load(f).get("clients") or {}
-    except (OSError, ValueError):
-        return {}
+    return _state_load(TWIN_CLIENTS_FILE, lambda d: d.get("clients"))
 
 
 def save_twin_clients(clients):
-    os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = TWIN_CLIENTS_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"schema": "0.1", "clients": clients}, f, indent=2)
-    os.replace(tmp, TWIN_CLIENTS_FILE)
-    os.chmod(TWIN_CLIENTS_FILE, 0o644)       # labels, tenants, type keys -- no secret
+    _state_save(TWIN_CLIENTS_FILE, clients, lambda d: d.get("clients"),
+                lambda d: {"schema": "0.1", "clients": d}, mode=0o644)
 
 
 def load_twin_readers():
-    try:
-        with open(TWIN_READERS_FILE, encoding="utf-8") as f:
-            return (json.load(f) or {}).get("readers") or {}
-    except (OSError, ValueError):
-        return {}
+    return _state_load(TWIN_READERS_FILE, lambda d: d.get("readers"))
 
 
 def save_twin_readers(readers):
-    os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = TWIN_READERS_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"schema": "0.1", "readers": readers}, f, indent=2)
-    os.replace(tmp, TWIN_READERS_FILE)
     # labels, tenants, type keys -- no secret; the twin reads this mount
-    os.chmod(TWIN_READERS_FILE, 0o644)
+    _state_save(TWIN_READERS_FILE, readers, lambda d: d.get("readers"),
+                lambda d: {"schema": "0.1", "readers": d}, mode=0o644)
 
 
 def twin_reader_add(label, tid, reads, days=None, who="root", active_types=None):
@@ -28046,7 +28091,7 @@ def interfaces_gateways_read(tid, who="root", call=None, now=None):
         "read_at": now or _now_iso_z(),
         "by": str(who or "")[:120], "gateways": rows}
     os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = INTERFACES_FILE + ".tmp"
+    tmp = _tmp(INTERFACES_FILE)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(snap, f, indent=2, ensure_ascii=False)
     os.replace(tmp, INTERFACES_FILE)
@@ -28640,7 +28685,7 @@ def guard_scan(names=None):
     out = {"scanned": _iso_now() if names is None else prev.get("scanned", ""),
            "instances": results}
     os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = GUARD_SCAN_FILE + ".tmp"
+    tmp = _tmp(GUARD_SCAN_FILE)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(out, f, indent=1, ensure_ascii=False)
     os.replace(tmp, GUARD_SCAN_FILE)
@@ -29091,7 +29136,7 @@ def sweep_upstreams():
         want = upstream_once(have, nets)
         if want == have:
             continue
-        tmp = path + ".tmp"
+        tmp = _tmp(path)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(want)
@@ -31276,18 +31321,14 @@ STACKS_SITE = "guest-stacks.caddy"
 
 
 def load_stacks():
-    try:
-        with open(STACKS_FILE, encoding="utf-8") as f:
-            d = json.load(f)
-    except (OSError, ValueError):
-        return {}
-    return d.get("stacks") if isinstance(d.get("stacks"), dict) else {}
+    return _state_load(STACKS_FILE, lambda d: d.get("stacks"))
 
 
 def save_stacks(st):
     # Readable by the portal (tiles, the server_admin's page); holds no
     # secret -- a stack's variables are never read in stage 1.
-    _write_json_private(STACKS_FILE, {"schema": "0.1", "stacks": st}, mode=0o644)
+    _state_save(STACKS_FILE, st, lambda d: d.get("stacks"),
+                lambda d: {"schema": "0.1", "stacks": d}, mode=0o644)
 
 
 def _own_container_names(reg=None):
@@ -31856,22 +31897,14 @@ PORTAINER_PORT = 9000
 
 
 def load_portainer():
-    try:
-        with open(PORTAINER_FILE, encoding="utf-8") as f:
-            d = json.load(f)
-    except (OSError, ValueError):
-        return {}
-    return d if isinstance(d, dict) else {}
+    return _state_load(PORTAINER_FILE, lambda d: d)
 
 
 def save_portainer(d):
     os.makedirs(STACKS_SECRETS_DIR, exist_ok=True)
     os.chmod(STACKS_SECRETS_DIR, 0o700)
-    tmp = PORTAINER_FILE + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(d, f, indent=2)
-    os.replace(tmp, PORTAINER_FILE)
+    _state_save(PORTAINER_FILE, d, lambda d: d,
+                lambda d: d, depth=0, private=True)
 
 
 def _portainer_base(key, inst=None):
@@ -33550,7 +33583,7 @@ def cmd_external(args):
     conf = {"host": host}
     if edge:
         conf["edge"] = edge
-    tmp = EXTERNAL_FILE + ".tmp"
+    tmp = _tmp(EXTERNAL_FILE)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(conf, f, indent=2)
     os.replace(tmp, EXTERNAL_FILE)
@@ -33585,19 +33618,19 @@ def cmd_external(args):
 # entry is shared — users, apps, updates and backups stay per platform.
 
 def load_edge():
-    try:
-        with open(EDGE_FILE, encoding="utf-8") as f:
-            return json.load(f).get("routes", [])
-    except (OSError, ValueError):
-        return []
+    routes = _Rows(_state_load(EDGE_FILE).get("routes") or [])
+    routes.base = json.loads(json.dumps(routes))
+    return routes
 
 
 def save_edge(routes):
-    os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = EDGE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"routes": routes}, f, indent=2)
-    os.replace(tmp, EDGE_FILE)
+    with _registry_lock():
+        kept = _state_load(EDGE_FILE)
+        if getattr(routes, "base", None) is not None:
+            _rows_merge(routes, kept.get("routes") or [])
+            routes.base = json.loads(json.dumps(routes))
+        kept["routes"] = list(routes)
+        _state_save(EDGE_FILE, kept, depth=0)
 
 
 def write_edge_caddy():
@@ -33665,7 +33698,7 @@ def cmd_edge(args):
         if key.isdigit() and 1 <= int(key) <= len(routes):
             routes.pop(int(key) - 1)
         else:
-            routes = [r for r in routes if r["host"] != key]
+            routes[:] = [r for r in routes if r["host"] != key]
         if len(routes) == before:
             die("no matching edge route")
         save_edge(routes)
@@ -33800,24 +33833,19 @@ def env_path(name, inst=None):
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
+def _env_parse(text, _pick=None):
+    pairs = (l.rstrip("\r\n").split("=", 1) for l in (text or "").split("\n") if "=" in l)
+    return {k.strip(): v.strip() for k, v in pairs if ENV_NAME_RE.match(k.strip())}, ""
+
+
 def load_env(name, inst=None):
-    try:
-        with open(env_path(name, inst), encoding="utf-8") as f:
-            pairs = (l.rstrip("\r\n").split("=", 1) for l in f if "=" in l)
-            return {k.strip(): v.strip() for k, v in pairs if ENV_NAME_RE.match(k.strip())}
-    except OSError:
-        return {}
+    return _state_load(env_path(name, inst), parse=_env_parse)
 
 
 def save_env(name, env, inst=None):
-    path = env_path(name, inst)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.writelines(f"{k}={v}\n" for k, v in env.items()
-                     if ENV_NAME_RE.match(str(k)) and "\n" not in str(v))
-    os.replace(tmp, path)
+    _state_save(env_path(name, inst), env, depth=0, private=True, parse=_env_parse,
+                dump=lambda d: "".join(f"{k}={v}\n" for k, v in d.items()
+                                       if ENV_NAME_RE.match(str(k)) and "\n" not in str(v)))
     # The portal cannot read this file (tenant tree); what its card shows
     # must follow every write, or the next save compares against old values.
     config_view_write()
@@ -34611,7 +34639,7 @@ def _restart_write(name, rows):
     os.makedirs(RESTARTS_DIR, exist_ok=True)
     os.chmod(RESTARTS_DIR, 0o755)
     path = _restart_file(name)
-    tmp = path + ".tmp"
+    tmp = _tmp(path)
     with open(tmp, "w", encoding="utf-8") as f:
         for r in rows[-RESTART_KEEP:]:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
@@ -34750,7 +34778,7 @@ def restart_detect(instances, states, services_of, boot=None):
             journal = None
     try:
         os.makedirs(APPS_DIR, exist_ok=True)
-        tmp = RESTARTS_SEEN + ".tmp"
+        tmp = _tmp(RESTARTS_SEEN)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(now_seen, f)
         os.replace(tmp, RESTARTS_SEEN)
@@ -34795,27 +34823,15 @@ IDP_SECRETS_FILE = os.path.join(IDP_DIR, "secrets.json")
 
 
 def load_idp_secrets():
-    try:
-        with open(IDP_SECRETS_FILE, encoding="utf-8") as f:
-            return (json.load(f) or {}).get("providers") or {}
-    except (OSError, ValueError):
-        return {}
+    return _state_load(IDP_SECRETS_FILE, lambda d: d.get("providers"))
 
 
 def save_idp_secrets(providers):
-    """Write the client secrets, 0600, and never any wider.
-
-    The mode is set on the TEMPORARY file before it is moved into
-    place, not afterwards: a chmod after os.replace leaves a window in
-    which the file exists readable, and a window is all a secret needs.
-    """
+    """Write the client secrets, 0600, and never any wider."""
     os.makedirs(IDP_DIR, exist_ok=True)
     os.chmod(IDP_DIR, 0o700)
-    tmp = IDP_SECRETS_FILE + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump({"providers": providers}, f, indent=2)
-    os.replace(tmp, IDP_SECRETS_FILE)
+    _state_save(IDP_SECRETS_FILE, providers, lambda d: d.get("providers"),
+                lambda d: {"providers": d}, private=True)
 
 
 # The connectors this node holds (RFC-0041 K3, step 4). A DIFFERENT
@@ -34834,28 +34850,15 @@ IDP_CONNECTORS_FILE = os.path.join(IDP_ADMIN_DIR, "connectors.json")
 
 
 def load_idp_connectors():
-    try:
-        with open(IDP_CONNECTORS_FILE, encoding="utf-8") as f:
-            return (json.load(f) or {}).get("connectors") or {}
-    except (OSError, ValueError):
-        return {}
+    return _state_load(IDP_CONNECTORS_FILE, lambda d: d.get("connectors"))
 
 
 def save_idp_connectors(connectors):
-    """Write the admin credentials, 0600, and never any wider.
-
-    The mode goes on the temporary file before the move, for the reason
-    `save_idp_secrets` gives: a chmod after os.replace leaves a window
-    in which the file exists readable, and a window is all a secret
-    needs.
-    """
+    """Write the admin credentials, 0600, and never any wider."""
     os.makedirs(IDP_ADMIN_DIR, exist_ok=True)
     os.chmod(IDP_ADMIN_DIR, 0o700)
-    tmp = IDP_CONNECTORS_FILE + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump({"connectors": connectors}, f, indent=2)
-    os.replace(tmp, IDP_CONNECTORS_FILE)
+    _state_save(IDP_CONNECTORS_FILE, connectors, lambda d: d.get("connectors"),
+                lambda d: {"connectors": d}, private=True)
 
 
 def ensure_idp_admin_dir():
@@ -35528,7 +35531,7 @@ def state_view_write(reg=None):
                                   else "running"),
                          "maintenance": bool(inst.get("maintenance"))}
         os.makedirs(APPS_DIR, exist_ok=True)
-        tmp = STATE_VIEW + ".tmp"
+        tmp = _tmp(STATE_VIEW)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"schema": "0.1", "written": _iso_now(),
                        "runtime_ok": runtime_ok, "instances": out}, f, indent=2)
@@ -35824,7 +35827,7 @@ def diagnose_logs_write(name, inst=None, tail=DIAGNOSE_TAIL_DEFAULT,
     os.makedirs(DIAGNOSE_DIR, exist_ok=True)
     os.chmod(DIAGNOSE_DIR, 0o700)
     path = diagnose_snapshot_file(name)
-    tmp = path + ".tmp"
+    tmp = _tmp(path)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump({"schema": "0.1", "written": _iso_now(), "tail": tail,
@@ -36241,7 +36244,7 @@ def wake_key():
         pass
     os.makedirs(APPS_DIR, exist_ok=True)
     k = secrets.token_hex(24)
-    tmp = WAKE_KEY_FILE + ".tmp"
+    tmp = _tmp(WAKE_KEY_FILE)
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(k + "\n")
     os.replace(tmp, WAKE_KEY_FILE)
@@ -36286,7 +36289,7 @@ def write_instance_modes(reg=None):
             except (KeyError, TypeError):
                 pass
     os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = MODES_FILE + ".tmp"
+    tmp = _tmp(MODES_FILE)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"schema": "0.1", "written": _iso_now(), "instances": out,
                    "standby_containers": sorted(sleeping)}, f, indent=2)
@@ -37160,7 +37163,7 @@ def idle_sweep(now=None):
                           _idle_specs(reg))
     state = idle.update(state, now, reads)
     os.makedirs(os.path.dirname(IDLE_FILE), exist_ok=True)
-    tmp = IDLE_FILE + ".tmp"
+    tmp = _tmp(IDLE_FILE)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"schema": "0.1", "written": _iso_now(), "instances": state}, f)
     os.replace(tmp, IDLE_FILE)
@@ -37239,23 +37242,15 @@ class AccessRefused(Exception):
 
 
 def load_access():
-    try:
-        with open(ACCESS_FILE, encoding="utf-8") as f:
-            return (json.load(f) or {}).get("accesses") or {}
-    except (OSError, ValueError):
-        return {}
+    return _state_load(ACCESS_FILE, lambda d: d.get("accesses"))
 
 
 def save_access(accesses):
-    os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = ACCESS_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"schema": "0.1", "accesses": accesses}, f, indent=2)
-    os.replace(tmp, ACCESS_FILE)
     # ids, instance names, holder names, PUBLIC keys -- no secret lives
     # in this file. A WireGuard peer's private key (SS5.3) is shown
     # once, in the CLI's own output, and never written here (D10).
-    os.chmod(ACCESS_FILE, 0o644)
+    _state_save(ACCESS_FILE, accesses, lambda d: d.get("accesses"),
+                lambda d: {"schema": "0.1", "accesses": d}, mode=0o644)
 
 
 def access_alive(rec):
@@ -37375,7 +37370,7 @@ def wg_instance_state(instance):
 
 def _wg_save_instance_state(instance, state):
     os.makedirs(WG_DATA_DIR, exist_ok=True)
-    tmp = wg_instance_state_file(instance) + ".tmp"
+    tmp = _tmp(wg_instance_state_file(instance))
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f)
     os.replace(tmp, wg_instance_state_file(instance))
@@ -41730,28 +41725,23 @@ GATE_HEADERS = ("X-OAAP-Gate-Tenant", "X-OAAP-Gate-Target", "X-OAAP-Gate-Access"
 GATE_ACCESS_DAYS = 90
 
 
-def load_gates():
-    try:
-        with open(GATES_FILE, encoding="utf-8") as f:
-            doc = json.load(f)
-    except (OSError, ValueError):
-        return gates.empty_store()
-    if not isinstance(doc, dict):
-        return gates.empty_store()
+def _gates_shape(doc):
+    for k, v in gates.empty_store().items():
+        doc.setdefault(k, v)
     doc.setdefault("gates", {})
     doc.setdefault("processes", {})
     return doc
 
 
+def load_gates():
+    return _state_load(GATES_FILE, _gates_shape)
+
+
 def save_gates(doc):
-    os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = GATES_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(doc, f, indent=2, sort_keys=True, ensure_ascii=False)
-    os.replace(tmp, GATES_FILE)
     # identity reads it through a read-only mount; it holds no secret --
     # names, fields and which queue a delivery goes to
-    os.chmod(GATES_FILE, 0o644)
+    _state_save(GATES_FILE, doc, _gates_shape, depth=2, mode=0o644,
+                sort_keys=True, ensure_ascii=False)
 
 
 def gate_target(insts, tid, proc):
@@ -41899,7 +41889,7 @@ def gate_stats_fold(lines, now=None):
     stats, events = gate_stats.fold(old, lines, known, now)
     stats["folded"] = day
     os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = GATE_STATS_FILE + ".tmp"
+    tmp = _tmp(GATE_STATS_FILE)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(stats, f, sort_keys=True, ensure_ascii=False)
     os.chmod(tmp, 0o644)           # identity and the portal read it; no secret
@@ -43460,21 +43450,15 @@ def _cohort_path(tid, name):
 
 
 def load_cohort(tid, name):
-    try:
-        with open(os.path.join(_cohort_path(tid, name), "cohort.json"),
-                  encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return None
+    return _state_load(os.path.join(_cohort_path(tid, name), "cohort.json")) or None
 
 
 def save_cohort(rec):
-    d = _cohort_path(rec["tenant"], rec["name"])
-    os.makedirs(d, exist_ok=True)
-    tmp = os.path.join(d, "cohort.json.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(rec, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, os.path.join(d, "cohort.json"))
+    path = os.path.join(_cohort_path(rec["tenant"], rec["name"]), "cohort.json")
+    if getattr(rec, "src", None) != path and _state_load(path).bad:
+        die(f"{path} {_state_load(path).bad} -- a cohort of this name exists; nothing was written")
+    _state_save(path,
+                rec, depth=0, ensure_ascii=False)
 
 
 def find_cohort(name, tenant_label=""):
@@ -43525,21 +43509,14 @@ def _cohort_with_seats(tpl, rec):
 
 def load_cohort_secrets():
     """{tenant-id: {name: value}} -- named secrets a template may refer to."""
-    try:
-        with open(COHORT_SECRETS_FILE, encoding="utf-8") as f:
-            return (json.load(f) or {}).get("secrets") or {}
-    except (OSError, ValueError):
-        return {}
+    return _state_load(COHORT_SECRETS_FILE, lambda d: d.get("secrets"))
 
 
 def save_cohort_secrets(secrets_):
     os.makedirs(DEST_SECRETS_DIR, exist_ok=True)
     os.chmod(DEST_SECRETS_DIR, 0o700)
-    tmp = COHORT_SECRETS_FILE + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump({"secrets": secrets_}, f, indent=2)
-    os.replace(tmp, COHORT_SECRETS_FILE)
+    _state_save(COHORT_SECRETS_FILE, secrets_, lambda d: d.get("secrets"),
+                lambda d: {"secrets": d}, depth=2, private=True)
 
 
 def _cohort_audit(action, rec, detail="", subject=""):
@@ -44743,7 +44720,7 @@ def cohort_view_write():
                     if rec:
                         out.setdefault(tid, {})[name] = cohort_describe(rec)
         os.makedirs(APPS_DIR, exist_ok=True)
-        tmp = COHORT_VIEW + ".tmp"
+        tmp = _tmp(COHORT_VIEW)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"schema": "0.1", "written": _iso_now(), "cohorts": out}, f)
         os.replace(tmp, COHORT_VIEW)
@@ -45098,19 +45075,12 @@ import hmac
 
 
 def load_tokens():
-    try:
-        with open(DEPLOY_TOKENS, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    return _state_load(DEPLOY_TOKENS, lambda d: d)
 
 
 def save_tokens(tokens):
-    os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = DEPLOY_TOKENS + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(tokens, f, indent=2)
-    os.replace(tmp, DEPLOY_TOKENS)
+    _state_save(DEPLOY_TOKENS, tokens, lambda d: d,
+                lambda d: d)
 
 
 def drop_token(name, reason):
@@ -45150,19 +45120,12 @@ def audit_deploy(entry):
 # makes revocation meaningful.
 
 def load_fleet_keys():
-    try:
-        with open(FLEET_KEYS, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    return _state_load(FLEET_KEYS, lambda d: d)
 
 
 def save_fleet_keys(keys):
-    os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = FLEET_KEYS + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(keys, f, indent=2)
-    os.replace(tmp, FLEET_KEYS)
+    _state_save(FLEET_KEYS, keys, lambda d: d,
+                lambda d: d)
 
 
 def audit_fleet(entry):
@@ -45212,7 +45175,7 @@ def _read_json_file(path):
 
 def _write_json_private(path, data, mode=0o600):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = _tmp(path)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
@@ -45411,7 +45374,7 @@ def _fleet_write_verdict(state, now_e):
     try:
         doc = fleet_watch.verdict(state, now_e, fleet_node_name(),
                                   _read_json_file(FLEET_VERDICT) or {}, _pair_removed())
-        tmp = FLEET_VERDICT + ".tmp"
+        tmp = _tmp(FLEET_VERDICT)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(doc, f)
@@ -45714,7 +45677,7 @@ def fleet_hub_twin(label):
     plan = model_register_data_model(fm.ORIGIN, fm.PACKAGE, fm.VERSION, dm, tenant_id=tid)
     timeseries_enable(tid)
     os.makedirs(FLEET_DIR, exist_ok=True)
-    tmp = FLEET_HUB_FILE + ".tmp"
+    tmp = _tmp(FLEET_HUB_FILE)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump({"tenant": tid, "hub": fleet_node_name(), "set": _iso_now()}, f)
@@ -45750,13 +45713,7 @@ def fleet_disclose_load():
     pseudonyms. The portal reads it (read-only mount); it holds no secret
     worth more than the registry beside it -- whoever reads it can read the
     tenant names anyway."""
-    try:
-        with open(FLEET_DISCLOSE_FILE, encoding="utf-8") as f:
-            d = json.load(f)
-        if not isinstance(d, dict):
-            d = {}
-    except (OSError, ValueError):
-        d = {}
+    d = _state_load(FLEET_DISCLOSE_FILE)
     if d.get("ceiling") in FLEET_DISCLOSE_LEVELS and d.get("salt"):
         return d
     d.setdefault("ceiling", "pseudonym")
@@ -45769,12 +45726,7 @@ def fleet_disclose_load():
 
 
 def fleet_disclose_save(d):
-    os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = FLEET_DISCLOSE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(d, f, indent=2)
-    os.replace(tmp, FLEET_DISCLOSE_FILE)
-    os.chmod(FLEET_DISCLOSE_FILE, 0o644)
+    _state_save(FLEET_DISCLOSE_FILE, d, depth=0, mode=0o644)
 
 
 def fleet_disclose(level, tenant_label="", who="root", role="root"):
@@ -46592,7 +46544,7 @@ def fleet_command_view_write(now=None):
             "verbs": {v: list(a) for v, a in fleet_cmd.VERBS.items()},
             "default": list(fleet_cmd.DEFAULT_ACCEPT), "node": node, "hub": hub}
     os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = FLEET_CMD_VIEW + ".tmp"
+    tmp = _tmp(FLEET_CMD_VIEW)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(view, f, indent=1, ensure_ascii=False)
     os.chmod(tmp, 0o644)
@@ -47036,7 +46988,7 @@ def _pair_load():
 def _pair_save(d):
     os.makedirs(FLEET_PAIR_DIR, exist_ok=True)
     os.chmod(FLEET_PAIR_DIR, 0o700)
-    tmp = FLEET_PAIR_FILE + ".tmp"
+    tmp = _tmp(FLEET_PAIR_FILE)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(d, f, indent=1)
@@ -47127,7 +47079,7 @@ def _pair_view_write(d=None):
         "offers": len([o for o in entry.get("offers") or [] if o.get("expires", 0) > now]),
     }
     os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = FLEET_PAIR_VIEW + ".tmp"
+    tmp = _tmp(FLEET_PAIR_VIEW)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(view, f, indent=1)
     os.chmod(tmp, 0o644)
@@ -47451,7 +47403,7 @@ def bridge_files_upgrade(conf_dir=None, keep_dir=None, now=None):
         os.makedirs(keep_dir, exist_ok=True)
         os.chmod(keep_dir, 0o700)
         shutil.copy2(path, os.path.join(keep_dir, f"{name}.before-{int(now or time.time())}"))
-        tmp = path + ".tmp"
+        tmp = _tmp(path)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(new)
@@ -47507,7 +47459,7 @@ def fleet_pair_entry_add(text, now=None):
         d["hub"].setdefault("entries", {})[entry] = {
             "https": obj["https"], "broker": ans["broker"], "secret": ans["pair_secret"],
             "since": _pair_iso(now), "operator": ans["operator_user"]}
-    tmp = path + ".tmp"
+    tmp = _tmp(path)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(conf)
@@ -48366,7 +48318,7 @@ def artifact_index_write(reg=None):
                               "received": _iso(st.st_mtime)})
             if files:
                 out[name] = files
-        tmp = ARTIFACT_INDEX + ".tmp"
+        tmp = _tmp(ARTIFACT_INDEX)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"schema": "0.1", "instances": out}, f, indent=2)
         os.replace(tmp, ARTIFACT_INDEX)
@@ -48413,7 +48365,7 @@ def config_view_write(reg=None):
                 "set": sorted(e["key"] for e in entries if e["value"]),
                 "keys": [e["key"] for e in entries],
             }
-        tmp = CONFIG_VIEW + ".tmp"
+        tmp = _tmp(CONFIG_VIEW)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"schema": "0.1", "written": _iso_now(),
                        "instances": out}, f, indent=2)
@@ -48664,19 +48616,12 @@ def envelope_gate(hard, confirm, channel, confirmed):
 # it: a grant is spent, not kept (RFC-0019, Studio section).
 
 def load_grants():
-    try:
-        with open(ARTIFACT_GRANTS, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    return _state_load(ARTIFACT_GRANTS, lambda d: d)
 
 
 def save_grants(grants):
-    os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = ARTIFACT_GRANTS + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(grants, f, indent=2)
-    os.replace(tmp, ARTIFACT_GRANTS)
+    _state_save(ARTIFACT_GRANTS, grants, lambda d: d,
+                lambda d: d)
 
 
 def _now():
@@ -48684,24 +48629,33 @@ def _now():
     return datetime.datetime.now(datetime.timezone.utc).timestamp()
 
 
-def _grants_prune(grants):
+def _grants_prune(grants, gone=lambda key, grant: False):
+    """The same object without the expired ones and those `gone` names --
+    the same one, so that save_grants() knows what it was read from."""
     now = _now()
-    return {k: v for k, v in grants.items() if v.get("expires", 0) > now}
+    for k in [k for k, v in grants.items() if not v.get("expires", 0) > now or gone(k, v)]:
+        del grants[k]
+    return grants
 
 
 def grant_create(kind, instance, digest, payload, ttl=GRANT_TTL):
-    grants = _grants_prune(load_grants())
     # one live grant per instance and kind — announcing again replaces
     # the previous announcement instead of accumulating open doors
-    grants = {k: v for k, v in grants.items()
-              if not (v.get("kind") == kind and v.get("instance") == instance)}
+    grants = _grants_prune(load_grants(), lambda _k, v: v.get("kind") == kind
+                           and v.get("instance") == instance)
     grants[digest] = {"kind": kind, "instance": instance, "attempts": 0,
                       "expires": _now() + ttl, "payload": payload}
     save_grants(grants)
 
 
 def grant_spend(kind, instance, digest):
-    """Consume a grant. Returns its payload, or None if it does not hold."""
+    """Consume a grant. Returns its payload, or None if it does not hold.
+    Under the lock from the read on: "single use" means one of two."""
+    with _registry_lock():
+        return _grant_spend(kind, instance, digest)
+
+
+def _grant_spend(kind, instance, digest):
     grants = _grants_prune(load_grants())
     entry = grants.get(digest)
     if (not entry or entry.get("kind") != kind
@@ -48745,8 +48699,7 @@ def grants_of_kind(kind):
 
 
 def grants_drop_for(instance, reason=""):
-    grants = {k: v for k, v in _grants_prune(load_grants()).items()
-              if v.get("instance") != instance}
+    grants = _grants_prune(load_grants(), lambda _k, v: v.get("instance") == instance)
     save_grants(grants)
     if reason:
         print(f"Artifact grants for '{instance}' dropped ({reason}).")
@@ -50122,7 +50075,7 @@ def rehearsal_view_write(reg=None):
                "free_kbytes": shutil.disk_usage(DATA_DIR).free // 1024,
                "default_days": REHEARSAL_DAYS, "step_days": REHEARSAL_STEP,
                "archives": archives, "instances": instances}
-        tmp = REHEARSAL_VIEW + ".tmp"
+        tmp = _tmp(REHEARSAL_VIEW)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(rec, f, indent=2)
         os.replace(tmp, REHEARSAL_VIEW)
@@ -50332,9 +50285,8 @@ def cmd_grant(args):
         die("name the instance whose grant should be revoked")
     if not any(g["instance"] == args.name for g in open_grants):
         die(f"no open creation grant for '{args.name}'")
-    grants = {k: v for k, v in _grants_prune(load_grants()).items()
-              if not (v.get("kind") == "create"
-                      and v.get("instance") == args.name)}
+    grants = _grants_prune(load_grants(), lambda _k, v: v.get("kind") == "create"
+                           and v.get("instance") == args.name)
     save_grants(grants)
     print(f"Creation grant for '{args.name}' revoked.")
 
@@ -50523,6 +50475,16 @@ class SourcesUnreadable(Exception):
     """The source list is there but this process may not read it."""
 
 
+class _Rows(list):
+    """A list of records as read; `base` is a copy of that moment."""
+    base = None
+
+
+def _rows_merge(rows, now):
+    """`rows` with what others changed in the file since it was read."""
+    rows[:] = registry_merge.three(rows.base, json.loads(json.dumps(rows)), now, True)
+
+
 def load_sources():
     """Store sources in the object form of RFC-0012 §2.
 
@@ -50547,7 +50509,7 @@ def load_sources():
         raise SourcesUnreadable(STORE_SOURCES)
     except (OSError, ValueError):
         data = {}
-    sources, migrated, seen = [], False, set()
+    sources, migrated, seen = _Rows(), False, set()
     for entry in (data.get("sources") or []):
         if not isinstance(entry, dict) or not str(entry.get("url") or "").strip():
             migrated = True          # unusable line, dropped on next write
@@ -50560,16 +50522,21 @@ def load_sources():
         sources.append(src)
         migrated = migrated or changed
     removed = sorted({str(x) for x in (data.get("removed_shipped") or [])})
+    sources.base = (json.loads(json.dumps(sources)), list(removed))
     return sources, removed, migrated
 
 
 def save_sources(sources, removed):
-    os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = STORE_SOURCES + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"sources": sources, "removed_shipped": sorted(set(removed))},
-                  f, indent=2, ensure_ascii=False)
-    os.replace(tmp, STORE_SOURCES)
+    with _registry_lock():
+        if getattr(sources, "base", None) is not None:
+            now, gone, _mig = load_sources()
+            was = set(sources.base[1])
+            removed[:] = sorted((set(gone) - (was - set(removed))) | (set(removed) - was))
+            sources.base = sources.base[0]
+            _rows_merge(sources, list(now))
+            sources.base = (json.loads(json.dumps(sources)), list(removed))
+        _state_save(STORE_SOURCES, {"sources": sources, "removed_shipped": sorted(set(removed))},
+                    ensure_ascii=False)
 
 
 def follow_origin_targets(exists=None):
@@ -51037,7 +51004,7 @@ def catalog_view_write():
         except catalog_source.CatalogError as e:
             doc = {"error": str(e)[:300], "apps": []}
         path = os.path.join(APPS_DIR, fn)
-        tmp = path + ".tmp"
+        tmp = _tmp(path)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(doc, f)
         os.replace(tmp, path)
@@ -51455,7 +51422,7 @@ def bulk_load(jid):
 def bulk_save(job):
     os.makedirs(BULK_DIR, exist_ok=True)
     os.chmod(BULK_DIR, 0o755)
-    tmp = _bulk_path(job["id"]) + ".tmp"
+    tmp = _tmp(_bulk_path(job["id"]))
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(job, f, indent=1, ensure_ascii=False)
     os.chmod(tmp, 0o644)
@@ -52700,9 +52667,8 @@ def cmd_process_deploys(_args):
                 if act_tenant is not None and not inst:
                     name = instance_key(act_tenant, local_name)
                 before = len(load_grants())
-                grants = {k: v for k, v in _grants_prune(load_grants()).items()
-                          if not (v.get("kind") == "create"
-                                  and v.get("instance") == name)}
+                grants = _grants_prune(load_grants(), lambda _k, v:
+                                       v.get("kind") == "create" and v.get("instance") == name)
                 save_grants(grants)
                 ok = True
                 msg = ("creation grant revoked" if len(grants) < before
@@ -52868,7 +52834,11 @@ def cmd_process_deploys(_args):
                 msg = err
             else:
                 had = len(load_tenants())
-                tid, _t = tenant_create(label, str(req.get("title") or "").strip())
+                try:
+                    tid, _t = tenant_create(label, str(req.get("title") or "").strip())
+                except SystemExit:      # taken in this very moment
+                    tid, msg = "", LAST_DIE or "refused"
+            if not msg:
                 audit_tenant_id = tid
                 name = label          # what the log and the result name
                 ok = True
@@ -54679,7 +54649,7 @@ def backup_schedule_write():
            "target": target, "unit": BACKUP_UNIT,
            "next": _unit_prop(BACKUP_UNIT, "NextElapseUSecRealtime")}
     try:
-        tmp = BACKUP_SCHEDULE_FILE + ".tmp"
+        tmp = _tmp(BACKUP_SCHEDULE_FILE)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(rec, f, indent=2)
         os.replace(tmp, BACKUP_SCHEDULE_FILE)
@@ -54773,20 +54743,12 @@ BACKUP_EXCLUSIONS = os.path.join(APPS_DIR, "backup-exclusions.json")
 
 def load_backup_exclusions():
     """{tenant-id: {reason, who, since}} — tenants the node archive omits."""
-    try:
-        with open(BACKUP_EXCLUSIONS, encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    return _state_load(BACKUP_EXCLUSIONS, lambda d: d)
 
 
 def save_backup_exclusions(ex):
-    os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = BACKUP_EXCLUSIONS + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(ex, f, indent=2)
-    os.replace(tmp, BACKUP_EXCLUSIONS)
+    _state_save(BACKUP_EXCLUSIONS, ex, lambda d: d,
+                lambda d: d)
 
 
 BACKUP_CLASS_FILE = os.path.join(APPS_DIR, "backup-class.json")
@@ -54838,7 +54800,7 @@ def backup_class_set(cls=None, reason=None, skip_test=None, who="root"):
         return "Unchanged."
     new.update(who=who, since=_iso_now())
     os.makedirs(APPS_DIR, exist_ok=True)
-    tmp = BACKUP_CLASS_FILE + ".tmp"
+    tmp = _tmp(BACKUP_CLASS_FILE)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(new, f, indent=2, ensure_ascii=False)
     os.replace(tmp, BACKUP_CLASS_FILE)
@@ -55330,7 +55292,7 @@ def _tenant_archive(tid, label, out_dir, out_file):
     stage = tempfile.mkdtemp(prefix="oaap-tenant-backup-")
     out_path = os.path.join(out_dir, out_file)
     tmp_tar = out_path[:-len(".tar.gz")] + ".part.tar"
-    tmp_out = out_path + ".tmp"
+    tmp_out = _tmp(out_path)
 
     users = _read_identity_users()
     if users is None:
@@ -56090,7 +56052,7 @@ def _node_archive(out_dir, out_file, out_path):
     # half-written file must not be mistakable for an archive, least of
     # all by the tired eye at two in the morning.
     tmp_tar = out_path[:-len(".tar.gz")] + ".part.tar"
-    tmp_out = out_path + ".tmp"
+    tmp_out = _tmp(out_path)
     downtime = 0.0
     t0 = time.monotonic()
     # `tenants` carries every instance's data and its instance.env
@@ -57517,7 +57479,7 @@ def disk_view_write():
         vw = _disk_view_build(dreg, load_registry(), devs, _mount_table(),
                               scans, old)
         os.makedirs(APPS_DIR, exist_ok=True)
-        tmp = DISK_VIEW + ".tmp"
+        tmp = _tmp(DISK_VIEW)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(vw, f)
         os.chmod(tmp, 0o644)

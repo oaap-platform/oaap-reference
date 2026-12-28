@@ -405,7 +405,7 @@ m.save_idp_connectors({})
 good, said = m.mcp_idp_apply("vuebung-mcpgw", out=lambda *_: None)
 ok("Konnektor nicht mehr auf dem Knoten: abgelehnt", not good
    and "no longer on this node" in said, said)
-m.save_idp_connectors(held)
+m.save_idp_connectors(dict(held))      # a plain dict: put back whole (0.1.578)
 
 print("B.9 Probelauf, Einrichten, Abschalten")
 S["calls"].clear()
@@ -465,7 +465,7 @@ with contextlib.redirect_stdout(buf):
     done = m.mcp_idp_retire("vuebung-mcpgw", inst)
 ok("KOEDER: Konnektor weg -- kein stilles OK, beide Namen genannt",
    not done and GW in buf.getvalue() and SI in buf.getvalue(), buf.getvalue())
-m.save_idp_connectors(held)
+m.save_idp_connectors(dict(held))      # a plain dict: put back whole (0.1.578)
 
 print("B.11 tenant check fragt den Anbieter (D13)")
 reset()
@@ -489,7 +489,7 @@ m.save_idp_connectors(cs)
 f, u = m.tenant_check_providers(m.load_tenants())
 ok("nicht erreichbar: genannt, nicht als bestanden gezaehlt", f == [] and len(u) == 1
    and "vuebung" in u[0], (f, u))
-m.save_idp_connectors(held)
+m.save_idp_connectors(dict(held))      # a plain dict: put back whole (0.1.578)
 
 print("B.12 Der Portal-Auftrag")
 br = src[src.index('elif action == "mcp_idp":'):]

@@ -43,8 +43,21 @@ def loaded(doc):
     return reg
 
 
-def three(base, mine, now):
-    """One value. _NO stands for 'not there'."""
+def _ident(rows):
+    """{identity: row} of a list of records, or None when it is not one."""
+    for f in ("id", "slug", "host", "name", "label"):
+        if all(isinstance(r, dict) and isinstance(r.get(f), str) for r in rows):
+            got = {r[f]: r for r in rows}
+            if len(got) == len(rows):
+                return got
+    return None
+
+
+def three(base, mine, now, rows=False):
+    """One value. _NO stands for 'not there'. `rows`: a list of records
+    (each with an id, slug, name ...) is merged record by record, and a
+    part somebody else took away stays away. Not for the registry, where
+    a missing part can mean "open" (visibility)."""
     if mine is _NO and base is _NO:
         return now
     if mine is not _NO and base is not _NO and mine == base:
@@ -53,11 +66,48 @@ def three(base, mine, now):
         b = base if isinstance(base, dict) else {}
         out = {}
         for k in [*now, *(k for k in mine if k not in now)]:
-            v = three(b.get(k, _NO), mine.get(k, _NO), now.get(k, _NO))
+            v = three(b.get(k, _NO), mine.get(k, _NO), now.get(k, _NO), rows)
             if v is not _NO:
                 out[k] = v
         return out
+    if rows and now is _NO and isinstance(base, dict) and isinstance(mine, dict):
+        return _NO             # withdrawn meanwhile (a permission, a domain): it stays so
+    if rows and mine != now and all(isinstance(x, list) for x in (base, mine, now)):
+        f = [_ident(x) for x in (base, mine, now)]
+        if None not in f:
+            return list(store(*f, 1).values())
     return mine
+
+
+def store(base, mine, now, depth):
+    """A file of records (0.1.578: tenants, destinations, keys, ...). They
+    lie `depth` keys deep: tenants 1 ({id: record}), destinations 2
+    ({tenant: {name: record}}); 0 means the file itself is one record.
+
+    Other than in the registry, one key is one record: whoever removed it
+    meanwhile is right (a daily check never brings back a tenant), and one
+    both sides made new is the later one whole, never a mixture."""
+    if depth <= 0:
+        return three(base, mine, now, True)
+    out = {}
+    for k in [*now, *(k for k in mine if k not in now)]:
+        b, m, n = (d.get(k, _NO) for d in (base, mine, now))
+        inner = depth > 1 and all(isinstance(x, dict) or x is _NO for x in (b, m, n))
+        if m == b:                                   # not mine to say
+            v = n
+        elif inner:
+            v = store(*({} if x is _NO else x for x in (b, m, n)), depth - 1)
+            if not v and (m is _NO or n is _NO):
+                v = _NO
+        elif m is _NO or b is _NO:                   # I removed it / I made it
+            v = m
+        elif n is _NO:                               # somebody else removed it
+            v = _NO if isinstance(m, dict) else m
+        else:
+            v = three(b, m, n, True)
+        if v is not _NO:
+            out[k] = v
+    return out
 
 
 def _find(instances, key, iid):
