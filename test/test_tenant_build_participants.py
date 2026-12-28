@@ -210,6 +210,22 @@ ok("jedes Konto: Mandant, Rolle user, Wechselzwang, beide Fristen",
    body.get("tenant") == "t-kurs" and body.get("roles") == ["user"]
    and body.get("must_change_password") is True and body.get("deactivate_at")
    and body.get("delete_at") > body.get("deactivate_at"), body)
+import re  # noqa: E402
+ok("§19.15: lesbare Bloecke, jedes anders, ohne 0/1/i/l/o",
+   all(re.fullmatch(r"(?:[a-hj-km-np-z2-9]{4}-){2}[a-hj-km-np-z2-9]{4}", r["password"]) for r in rows)
+   and len({r["password"] for r in rows}) == 3 and "password_stays" not in rows[0], rows)
+kp = os.path.join(WORK, "bleibt.csv")
+okb, msg, _m = a.user_add_batch("t-kurs", {"prefix": "kb", "to": "2", "keep_password": "true"},
+                                kp, "betreiber", "server_admin")
+ok("§19.15 Koeder: bleibt ohne Frist -> keiner angelegt, keine Liste",
+   not okb and "kb01" not in USERS and not os.path.exists(kp), msg)
+okb, msg, _m = a.user_add_batch("t-kurs", {"prefix": "kb", "to": "2", "keep_password": "true",
+                                           "deactivate_after": "1d"}, kp, "betreiber", "server_admin")
+krows = list(csv.DictReader(open(kp, encoding="utf-8")))
+ok("§19.15: bleibt mit Frist -> kein Wechselzwang, Sperrdatum gesetzt, in der Pruefspur vermerkt",
+   okb and USERS["kb01"]["body"]["must_change_password"] is False
+   and USERS["kb01"]["body"].get("deactivate_at") and krows[0].get("password_stays") == "yes"
+   and "Passwort bleibt" in json.dumps(AUDIT, default=str, ensure_ascii=False), (msg, krows))
 ok("kein Passwort in Pruefspur oder Satz",
    rows[0]["password"] not in json.dumps(AUDIT, default=str) and rows[0]["password"] not in msg)
 okb, msg, _m = a.user_add_batch("t-kurs", {"prefix": "x", "to": "2"}, path,
@@ -266,6 +282,10 @@ ok("die Liste einer Kohorte (andere Spalten) bekommt keine Seiten",
    mg.handout_sheets(b"seat,username,password\r\ns1,u,p\r\n") is None)
 blob, enc = mg.handout_zip(raw, "")
 names = zipfile.ZipFile(io.BytesIO(blob)).namelist()
+kept = mg.handout_sheets(b"username,display_name,password,address,password_stays\r\nk1,K,abcd-efgh-jkmn,,yes\r\n").decode()
+ok("§19.15 Zettel: wer nicht wechselt, liest nichts von einem Wechsel",
+   "bis zum Ende des Kurses" in kept and "eigenes Passwort" not in kept and "Startpasswort" not in kept
+   and "eigenes Passwort" in html)
 ok("ZIP ohne Passwort: handout.csv und zettel.html", names == ["handout.csv", "zettel.html"]
    and enc is False, names)
 try:
@@ -371,6 +391,17 @@ q = QUEUED[-1] if QUEUED else {}
 ok("server_admin: Auftrag user-batch fuer den gewaehlten Mandanten",
    r.status_code == 303 and q.get("action") == "user-batch" and q.get("op") == "add"
    and q["args"]["tenant"] == "t-kurs" and q["args"]["to"] == "5", q)
+ok("§19.15 Formular: aendern vorgewaehlt, bleibt waehlbar",
+   'value="false" checked' in t and 'name="keep_password" value="true" >' in t)
+n = len(QUEUED)
+r = c.post("/users/participants", headers=H, data={"tenant": "t-kurs", "to": "5", "keep_password": "true"})
+p = r.get_data(as_text=True)
+ok("§19.15 Koeder: bleibt ohne Frist -> abgelehnt, nichts im Spool, Wahl bleibt stehen",
+   r.status_code == 400 and len(QUEUED) == n and "braucht ein Ende" in p and 'value="true" checked' in p)
+r = c.post("/users/participants", headers=H, data={"tenant": "t-kurs", "to": "5", "keep_password": "true",
+                                                   "deactivate_after": "1d"})
+ok("§19.15: bleibt mit Frist geht in den Auftrag",
+   r.status_code == 303 and QUEUED[-1]["args"]["keep_password"] == "true", QUEUED[-1])
 WHO.update(role="tenant_admin", tenant="t-kurs")
 H2 = {"X-OAAP-User": "tom", "X-OAAP-Roles": "tenant_admin"}
 r = c.post("/users/participants", headers=H2, data={"tenant": "t-fremd", "to": "5"})

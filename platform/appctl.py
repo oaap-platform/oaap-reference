@@ -13112,7 +13112,7 @@ class _BuildDrivers:
             # opened BEFORE the first account exists (cohort §10): a list
             # that cannot be written stops the step while no password is
             # held only by it
-            handout = cohort.Handout(path, head=BUILD_HANDOUT_HEAD)
+            handout = cohort.Handout(path, head=batch_handout_head(spec))
         except OSError as exc:
             return False, f"Teilnehmerliste {path}: {exc.strerror or exc}", []
         rec.setdefault("handouts", []).append(path)
@@ -13121,12 +13121,12 @@ class _BuildDrivers:
         made_now = reset = 0
         try:
             for user, shown, how in todo:
-                password = generate_password()
+                password = readable_password()
                 if how == "create":
                     body = {"username": user, "roles": spec["roles"],
                             "groups": spec["groups"], "tenant": tid,
                             "password": password, "display_name": shown,
-                            "must_change_password": True}
+                            "must_change_password": not spec["keep_password"]}
                     if deact or dele:
                         body.update({"deactivate_at": deact, "delete_at": dele,
                                      "schedule_reason": "Aufbau " + ctx["state"]["id"]})
@@ -13136,13 +13136,15 @@ class _BuildDrivers:
                                        or f"identity antwortete {code}")), []
                     made_now += 1
                 else:
-                    code, res = identity_user_set_password(user, password, True)
+                    code, res = identity_user_set_password(
+                        user, password, not spec["keep_password"])
                     if code != 200:
                         return False, (f"{user}: " + str(res.get("error")
                                        or f"identity antwortete {code}")), []
                     reset += 1
                 handout.add({"username": user, "display_name": shown,
-                             "password": password, "address": address})
+                             "password": password, "address": address,
+                             "password_stays": "yes"})
                 made.append(f"account:{user}")
                 ctx["save"]()
         finally:
@@ -13676,6 +13678,12 @@ def tenant_build_profiles():
 BUILD_HANDOUT_HEAD = ["username", "display_name", "password", "address"]
 
 
+def batch_handout_head(spec):
+    """The list's columns. One more when the passwords stay (RFC-0055
+    §19.15): the printed page must not promise a change that never comes."""
+    return BUILD_HANDOUT_HEAD + (["password_stays"] if spec["keep_password"] else [])
+
+
 def tenant_build_handout_refusal(path):
     """Why a participant list may not go to `path` ('' when it may): never
     over a file that is there (a second copy of passwords), never into the
@@ -13738,7 +13746,7 @@ def batch_names_refusal(spec, users, known, seen=()):
 
 
 BATCH_ARGS = ("prefix", "from", "to", "roles", "groups", "display_name",
-              "ends", "deactivate_after", "delete_after")
+              "ends", "deactivate_after", "delete_after", "keep_password")
 
 
 def user_add_batch(tid, given, handout, who, role):
@@ -13778,7 +13786,7 @@ def user_add_batch(tid, given, handout, who, role):
     if why:
         return False, "Teilnehmerliste: " + why, []
     try:
-        lst = cohort.Handout(handout, head=BUILD_HANDOUT_HEAD)
+        lst = cohort.Handout(handout, head=batch_handout_head(spec))
     except OSError as exc:
         return False, f"Teilnehmerliste {handout}: {exc.strerror or exc}", []
     host = load_external()
@@ -13787,11 +13795,11 @@ def user_add_batch(tid, given, handout, who, role):
     reason = "Teilnehmer " + datetime.date.today().isoformat() + " (" + who + ")"
     try:
         for user, _nn, shown in spec["names"]:
-            password = generate_password()
+            password = readable_password()
             body = {"username": user, "roles": spec["roles"],
                     "groups": spec["groups"], "tenant": tid,
                     "password": password, "display_name": shown,
-                    "must_change_password": True}
+                    "must_change_password": not spec["keep_password"]}
             if deact or dele:
                 body.update({"deactivate_at": deact, "delete_at": dele,
                              "schedule_reason": reason})
@@ -13799,14 +13807,16 @@ def user_add_batch(tid, given, handout, who, role):
             if code != 201:
                 break
             lst.add({"username": user, "display_name": shown,
-                     "password": password, "address": address})
+                     "password": password, "address": address,
+                     "password_stays": "yes"})
             made.append(user)
     finally:
         lst.close()
     audit_tenant("user.add-batch", tid, subject=a["prefix"], who=who, role=role,
                  result="ok" if len(made) == len(spec["names"]) else "partial",
                  detail=f"{len(made)} von {len(spec['names'])}"
-                        + (f", ab {made[0]}" if made else ""))
+                        + (f", ab {made[0]}" if made else "")
+                        + (", Passwort bleibt" if spec["keep_password"] else ""))
     if len(made) < len(spec["names"]):
         stop = spec["names"][len(made)][0]
         return False, (f"{len(made)} von {len(spec['names'])} Konten angelegt; "
@@ -42958,6 +42968,18 @@ def generate_password(length=14):
     return "".join(_secrets.choice(_PASSWORD_ALPHABET) for _ in range(length))
 
 
+_BLOCK_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+
+
+def readable_password(blocks=3, size=4):
+    """A participant's password: abcd-efgh-jkmn, typed from paper or a
+    screen (RFC-0055 §19.15). 31 characters, 12 places: about 59 bits,
+    behind the sign-in's own limit on wrong tries."""
+    import secrets as _secrets
+    return "-".join("".join(_secrets.choice(_BLOCK_ALPHABET) for _ in range(size))
+                    for _ in range(blocks))
+
+
 def _when_note(u):
     """The dates of a user, for a list line ('' when there are none)."""
     bits = []
@@ -43064,7 +43086,8 @@ def _cmd_user_add_batch(args):
              "roles": args.roles, "groups": args.groups,
              "display_name": args.display_name or "Teilnehmer {nn}",
              "ends": args.ends, "deactivate_after": args.deactivate_after,
-             "delete_after": args.delete_after}
+             "delete_after": args.delete_after,
+             "keep_password": "true" if args.keep_password else ""}
     ok, msg, made = user_add_batch(tid, given, path, _operator_name(), "root")
     print(msg)
     if made:
@@ -58707,7 +58730,8 @@ def build_parser():
                     help="'add': make a password and print it ONCE")
     pu.add_argument("--keep-password", dest="keep_password", action="store_true",
                     help="'add'/'password': do NOT force a new password at the "
-                         "first sign-in (RFC-0046 §6.2)")
+                         "first sign-in (RFC-0046 §6.2). 'add-batch': the same, "
+                         "and only with --deactivate-after or --delete-after")
     pu.add_argument("--deactivate-at", dest="deactivate_at", default=None,
                     help="'add'/'schedule': date (YYYY-MM-DD, UTC) from which "
                          "the user cannot sign in; '' clears")

@@ -157,10 +157,12 @@ def handout_sheets(csv_bytes):
             '<table>'
             f'<tr><th>Adresse</th><td>{addr or "–"}</td></tr>'
             f'<tr><th>Benutzername</th><td><code>{escape(r.get("username") or "")}</code></td></tr>'
-            f'<tr><th>Startpasswort</th><td><code>{escape(r.get("password") or "")}</code></td></tr>'
+            f'<tr><th>{"Passwort" if r.get("password_stays") == "yes" else "Startpasswort"}</th><td><code>{escape(r.get("password") or "")}</code></td></tr>'
             '</table>'
-            '<p>Beim ersten Anmelden wählst Du ein eigenes Passwort. '
-            'Das Startpasswort gilt danach nicht mehr.</p></section>')
+            + ('<p>Dieses Passwort gilt bis zum Ende des Kurses. Gib es nicht weiter.</p></section>'
+               if r.get("password_stays") == "yes" else
+               '<p>Beim ersten Anmelden wählst Du ein eigenes Passwort. '
+               'Das Startpasswort gilt danach nicht mehr.</p></section>'))
     return ('<!DOCTYPE html><html lang="de"><head><meta charset="utf-8">'
             '<title>Zugänge</title><style>'
             'body{font:16px/1.5 system-ui,sans-serif;margin:0}'

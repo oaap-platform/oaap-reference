@@ -15,7 +15,7 @@ D. Treiber: legt je Konto an, schreibt `made` je Konto, die Liste vor dem
    Passwort; fremde Konten werden nie uebernommen.
 E. Ganzer Lauf mit Rueckbau: die Teilnehmer gehen ohne --purge-accounts,
    ein befoerdertes Konto bleibt und haelt den Rueckbau an.
-F. Profil schulung 1.0.0.
+F. Profil schulung 1.1.0.
 """
 import csv
 import json
@@ -76,6 +76,15 @@ ok("ein Praefix, das keinen Benutzernamen ergibt, abgelehnt",
 ok("ungueltige Gruppe abgelehnt",
    "group" in refused(tb.batch_spec, {"prefix": "t", "from": "1", "to": "2",
                                       "groups": "ok,Böse Gruppe"}))
+# §19.15: Passwort bleibt -- nur mit einem Ende der Konten
+ok("§19.15: ohne Angabe wird gewechselt", spec["keep_password"] is False)
+ok("§19.15 Koeder: bleibt ohne Frist abgelehnt",
+   "need an end" in refused(tb.batch_spec, {"prefix": "t", "from": "1", "to": "2", "keep_password": "true"}))
+ok("§19.15: bleibt mit Sperrfrist oder mit Loeschfrist",
+   all(tb.batch_spec({"prefix": "t", "from": "1", "to": "2", "keep_password": "true", k: "1d"})["keep_password"]
+       for k in ("deactivate_after", "delete_after")))
+ok("§19.15 Koeder: etwas anderes als ja/nein abgelehnt",
+   "true or false" in refused(tb.batch_spec, {"prefix": "t", "from": "1", "to": "2", "keep_password": "vielleicht"}))
 s2 = tb.batch_spec({"prefix": "t", "from": "1", "to": "2",
                     "deactivate_after": "1d", "delete_after": "2w"})
 today = date(2026, 12, 19)
@@ -375,7 +384,7 @@ P = os.path.join(ROOT, "..", "oaap-docs", "szenarien", "profile", "schulung.json
 if os.path.exists(P):
     doc = json.load(open(P, encoding="utf-8"))
     ok("schulung ohne Probleme", tb.profile_problems(doc) == [], tb.profile_problems(doc))
-    ok("Version 1.0.0", doc.get("version") == "1.0.0")
+    ok("Version 1.1.0", doc.get("version") == "1.1.0")
     ok("kein Realm, kein Warteschritt",
        not [s for s in doc["steps"] if s["type"] in ("idp.provision", "manual")])
     vals, pr = tb.param_values(doc, {"label": "kurs1", "title": "Kurs 1"})

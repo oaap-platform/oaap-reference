@@ -138,12 +138,13 @@ STEP_TYPES = {
     "recipe.apply":   (("recipe",), ("needs", "with")),
     # RFC-0055 §19: the participants of a training tenant -- prefix + a
     # zero-padded number from `from` to `to`, always with a password the
-    # person must change, written once into the build's handout and never
+    # person must change (or, with `keep_password`, keeps until the account
+    # ends, §19.15), written once into the build's handout and never
     # into the state file. `ends` (a date) and the two offsets set the
     # identity dates (§19.4, T4). Never an administrator (§19.2).
     "accounts.batch": (("prefix", "from", "to"),
                        ("roles", "groups", "display_name", "ends",
-                        "deactivate_after", "delete_after")),
+                        "deactivate_after", "delete_after", "keep_password")),
 }
 # set by appctl: (profile, pins) -> (expanded profile, {recipe: digest},
 # problems); None leaves recipe.apply as it is (and nothing can drive it)
@@ -658,6 +659,10 @@ def _batch_profile_problems(where, sid, st, before, steps):
         if isinstance(v, str) and not TEMPLATE_RE.search(v) \
                 and not DURATION_RE.match(v.strip().lower()):
             out.append(f"{where} ('{sid}'): '{k}' is a duration like 1d or 2w")
+    v = st.get("keep_password")
+    if isinstance(v, str) and not TEMPLATE_RE.search(v) \
+            and v.strip().lower() not in TRUE_WORDS + FALSE_WORDS:
+        out.append(f"{where} ('{sid}'): 'keep_password' is true or false")
     return out
 
 
@@ -671,7 +676,7 @@ def batch_spec(args, label=""):
 
     {"names": [(username, nn, display_name)], "roles": [...],
      "groups": [...], "ends": "YYYY-MM-DD" or "", "deactivate_days": n|None,
-     "delete_days": n|None}
+     "delete_days": n|None, "keep_password": bool}
     """
     prefix = str(args.get("prefix") or "").strip().lower()
     try:
@@ -723,7 +728,18 @@ def batch_spec(args, label=""):
         if not m:
             raise Refusal(f"accounts.batch: '{k}' is a duration like 1d or 2w")
         days[k] = int(m.group(1)) * (7 if m.group(2) == "w" else 1)
+    keep = str(args.get("keep_password") or "").strip().lower()
+    if keep not in TRUE_WORDS + FALSE_WORDS:
+        raise Refusal("accounts.batch: 'keep_password' is true or false")
+    keep = keep in TRUE_WORDS
+    if keep and days["deactivate_after"] is None and days["delete_after"] is None:
+        # §19.15: whoever holds the list can sign in as every participant
+        # for as long as the accounts live -- so they must end
+        raise Refusal("accounts.batch: initial passwords that stay need an "
+                      "end -- set when the accounts are locked "
+                      "(deactivate_after) or deleted (delete_after)")
     return {"names": names, "roles": roles, "groups": groups, "ends": ends,
+            "keep_password": keep,
             "deactivate_days": days["deactivate_after"],
             "delete_days": days["delete_after"]}
 

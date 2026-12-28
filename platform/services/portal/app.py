@@ -19660,13 +19660,17 @@ def users_batch_start():
     if not _same_origin():
         return "Zugriff verweigert: fremde Herkunft.", 403
     keys = ("tenant", "prefix", "from", "to", "roles", "groups", "display_name",
-            "ends", "deactivate_after", "delete_after")
+            "ends", "deactivate_after", "delete_after", "keep_password")
     form = {k: request.form.get(k, "").strip() for k in keys}
     form["roles"] = ",".join(request.form.getlist("roles")) or form["roles"] or "user"
     if not form["to"]:
         return users_batch_page(form, "Bitte „bis Nummer“ ausfüllen.", 400)
     if sc[1] == "server_admin" and not form["tenant"]:
         return users_batch_page(form, "Bitte einen Mandanten wählen.", 400)
+    if form["keep_password"] == "true" and not (form["deactivate_after"] or form["delete_after"]):
+        # the host refuses it too (batch_spec); here the form keeps its values
+        return users_batch_page(form, "„Passwort bleibt“ braucht ein Ende: bitte Sperren oder "
+                                      "Löschen nach dem Kursende ausfüllen.", 400)
     # the tenant travels as a WISH: the host puts a tenant_admin into their own
     tid = sc[0] if sc[1] != "server_admin" else form["tenant"]
     rid = management_api.enqueue(tid, sc[1], "add", dict(form, tenant=tid),
@@ -19786,7 +19790,7 @@ USERS_BATCH_BODY = """
 </div>
 {% endif %}
 <form class="card" method="post" action="/users/participants">
-  <p>Legt viele Konten auf einmal an, mit Startpasswort und Wechselzwang — etwa für eine Schulung
+  <p>Legt viele Konten auf einmal an, mit einem lesbaren Passwort je Person (<code>abcd-efgh-jkmn</code>) — etwa für eine Schulung
   in einem Mandanten, den es schon gibt. Die Namen sind ein Präfix und eine Nummer
   (<code>kurs1-tn01</code> …); kein Name des Bereichs darf auf dem Knoten schon vergeben sein.
   In einem Mandanten mit eigenem Anmeldedienst (Realm) geht das nicht.</p>
@@ -19800,6 +19804,10 @@ USERS_BATCH_BODY = """
   <fieldset><legend>Rollen</legend>{% for r in all_roles %}
     <label class="seatopt"><input type="checkbox" name="roles" value="{{ r }}" {{ 'checked' if r in (form.roles or 'user').split(',') }}> {{ r }}</label>{% endfor %}</fieldset>
   <label>Gruppen (durch Komma) <input type="text" name="groups" value="{{ form.groups or '' }}"></label>
+  <fieldset><legend>Passwort beim ersten Anmelden</legend>
+    <label class="seatopt"><input type="radio" name="keep_password" value="false" {{ '' if form.keep_password == 'true' else 'checked' }}> ändern: jede Person wählt ein eigenes</label>
+    <label class="seatopt"><input type="radio" name="keep_password" value="true" {{ 'checked' if form.keep_password == 'true' else '' }}> bleibt: das Passwort der Liste gilt bis zum Ende der Konten</label>
+    <p class="muted">„Bleibt“ spart im Kurs Zeit. Wer die Liste hat, kann sich aber als jede dieser Personen anmelden. Darum nur mit Sperr- oder Löschfrist.</p></fieldset>
   <label>Kursende (leer = heute + 7 Tage) <input type="date" name="ends" value="{{ form.ends or '' }}"></label>
   <label>Sperren nach dem Kursende (z. B. <code>1d</code>, leer = nie) <input type="text" name="deactivate_after" value="{{ form.deactivate_after or '' }}"></label>
   <label>Löschen nach dem Kursende (z. B. <code>14d</code>, leer = nie) <input type="text" name="delete_after" value="{{ form.delete_after or '' }}"></label>
