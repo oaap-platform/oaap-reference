@@ -197,9 +197,9 @@ REG = {"instances": {
     "kunde-flows": {"tenant": "t-kunde", "id": "i-f1", "app_id": "node-red", "name": "flows", "version": "0.7.0", "port": 8102,
                     "setup": {"path": "/oaap/setup"}, "instance_rights": ["mqtt"], "granted": copy.deepcopy(G),
                     "content_types": ac.types_of(NR)},
-    "kunde-werkzeuge": {"tenant": "t-kunde", "id": "i-w1", "app_id": "mcp-gateway", "name": "werkzeuge", "version": "0.59.0",
+    "kunde-werkzeuge": {"tenant": "t-kunde", "id": "i-w1", "app_id": "mcp-gateway", "name": "werkzeuge", "version": "0.66.0",
                         "setup": {"path": "/oaap/setup"}},
-    "kunde-chat": {"tenant": "t-kunde", "id": "i-c1", "app_id": "chat", "name": "chat", "version": "0.40.0"}}}
+    "kunde-chat": {"tenant": "t-kunde", "id": "i-c1", "app_id": "chat", "name": "chat", "version": "0.51.0"}}}
 a.save_registry(REG)
 metas = a.app_content_publish_instance("kunde-halle", REG["instances"]["kunde-halle"], pkg)
 c, s = metas
