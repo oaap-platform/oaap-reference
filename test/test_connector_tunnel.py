@@ -23,6 +23,7 @@ Aufruf: python3 test/test_connector_tunnel.py
 """
 import asyncio
 import calendar
+import contextlib
 import hashlib
 import json
 import os
@@ -129,6 +130,7 @@ async def until(pred, timeout=8.0):
 
 # --- das Backend hinter dem inneren Knoten ---------------------------------
 SEEN = []
+HUGE = 480                      # chunks of 64 KiB: 30 MiB, more than any buffer
 
 
 async def backend_handler(request):
@@ -138,7 +140,90 @@ async def backend_handler(request):
                  "sha": hashlib.sha256(body).hexdigest()})
     if request.path.endswith("/big"):
         return web.Response(body=b"x" * (3 * 1024 * 1024 + 7))
+    if request.path.endswith("/huge"):
+        resp = web.StreamResponse()
+        await resp.prepare(request)
+        try:
+            for _ in range(HUGE):
+                await resp.write(b"h" * 65536)
+        except ConnectionError:
+            pass
+        return resp
     return web.json_response(SEEN[-1])
+
+
+async def old_peer(http, base, key, gw):
+    """An inner node from before CS 1369 names no window and cannot be told
+    to stop: beyond its buffer its call ends, and ends visibly."""
+    async with http.ws_connect(base + "/connect/tunnel", protocols=(connect.SUBPROTOCOL,),
+                               headers={"Authorization": "Bearer " + key}) as ws:
+        await ws.send_json({"t": "hello", "connector": "old", "version": 1,
+                            "offers": [{"name": "erp", "kind": "http"}]})
+        await asyncio.sleep(0.3)
+
+        async def call(path):
+            async with http.get(base + "/via/x01/erp" + path, headers=gw()) as r:
+                return r.status, await r.read()
+
+        async def opened():
+            while True:
+                msg = await ws.receive(timeout=10)
+                if msg.type == aiohttp.WSMsgType.TEXT and json.loads(msg.data)["t"] == "open":
+                    return json.loads(msg.data)
+        t = asyncio.ensure_future(call("/a"))
+        m = await opened()
+        ok("CS 1369: an old inner node is not promised a window", "window" not in m, m)
+        await ws.send_json({"t": "head", "id": m["id"], "status": 200, "headers": []})
+        await ws.send_bytes(connect.frame(connect.DATA, m["id"], b"old"))
+        await ws.send_bytes(connect.frame(connect.END, m["id"]))
+        ok("CS 1369: an old inner node still answers", await t == (200, b"old"))
+
+        t = asyncio.ensure_future(call("/cut"))
+        m = await opened()
+        await ws.send_json({"t": "head", "id": m["id"], "status": 200, "headers": []})
+        await ws.send_bytes(connect.frame(connect.DATA, m["id"], b"half"))
+        await ws.send_json({"t": "cancel", "id": m["id"]})
+        try:
+            whole = await asyncio.wait_for(t, 5)
+        except (aiohttp.ClientError, ConnectionError):
+            whole = None
+        ok("CS 1369: an answer cut off is an error for the caller, not a short answer",
+           whole is None, whole)
+
+        # many calls nobody takes from (no head yet, so not even a socket
+        # swallows some of it): together no more than 64 MiB, and a call that
+        # hoards nothing is not the one that pays for it
+        async def sleeper():
+            async with http.get(base + "/via/x01/erp/s", headers=gw()) as r:
+                await asyncio.sleep(60)
+        tasks = [asyncio.ensure_future(sleeper()) for _ in range(6)]
+        ids = [(await opened())["id"] for _ in tasks]
+        t = asyncio.ensure_future(call("/klein"))
+        small = (await opened())["id"]
+        await ws.send_json({"t": "head", "id": small, "status": 200, "headers": []})
+        for _ in range(230):
+            for i in ids:
+                await ws.send_bytes(connect.frame(connect.DATA, i, b"s" * connect.CHUNK))
+        await ws.send_bytes(connect.frame(connect.DATA, small, b"da"))
+        await ws.send_bytes(connect.frame(connect.END, small))
+        ok("CS 1369: beside six hoarders a small call is answered", await t == (200, b"da"))
+        cut = 0
+        with contextlib.suppress(asyncio.TimeoutError):
+            while True:
+                msg = await asyncio.wait_for(ws.receive(), 1)
+                if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED):
+                    break
+                cut += msg.type == aiohttp.WSMsgType.TEXT and json.loads(msg.data)["t"] == "cancel"
+        ok("CS 1369: only as many hoarders are cut off as needed", cut == 2, (cut,))
+        for x in tasks:
+            x.cancel()
+
+        s = connect.Stream(connect.OLD_PEER_BUFFER)
+        n = 0
+        while s.put(b"x" * connect.CHUNK):
+            n += 1
+        ok("CS 1369: the buffer for an old inner node ends at 16 MiB",
+           n * connect.CHUNK == connect.OLD_PEER_BUFFER, n)
 
 
 async def main():
@@ -279,6 +364,38 @@ async def main():
             async with http.get(base + "/via/x01/erp/api/big", headers=gw()) as r:
                 big = await r.read()
             ok("a 3 MiB answer arrives whole", len(big) == 3 * 1024 * 1024 + 7, len(big))
+            # 1369 -- a caller that does not read holds up nobody but itself
+            async def asleep(path):
+                rd_, wr_ = await asyncio.open_connection("127.0.0.1", outer["port"], limit=1024)
+                head = "".join(f"{k}: {v}\r\n" for k, v in gw().items())
+                wr_.write(f"GET {path} HTTP/1.1\r\nHost: x\r\n{head}\r\n".encode())
+                await wr_.drain()
+                wr_.transport.pause_reading()
+                return wr_
+            sleepers = [await asleep("/via/x01/erp/api/huge") for _ in range(3)]
+            await asyncio.sleep(1.5)
+            t0 = time.monotonic()
+            async with http.get(base + "/via/x01/erp/api/orders", headers=gw()) as r:
+                await r.read()
+            took = time.monotonic() - t0
+            ok("CS 1369: three callers asleep, the next call goes through at once",
+               r.status == 200 and took < 1.5, (r.status, round(took, 2)))
+            got = 0
+            async with http.get(base + "/via/x01/erp/api/huge", headers=gw()) as r:
+                async for chunk in r.content.iter_chunked(65536):
+                    got += len(chunk)
+                    if got < 40 * 65536:
+                        await asyncio.sleep(0.02)
+            ok("CS 1369: a slow reader still gets 30 MiB whole", got == HUGE * 65536, got)
+            blob30 = os.urandom(1024 * 1024) * 30
+            async with http.post(base + "/via/x01/erp/api/upload", data=blob30,
+                                 headers=gw()) as r:
+                b = await r.json() if r.status == 200 else {}
+            ok("CS 1369: a 30 MiB request body arrives whole",
+               b.get("sha") == hashlib.sha256(blob30).hexdigest(), b.get("len"))
+            for w_ in sleepers:
+                w_.transport.abort()
+
             async with http.head(base + "/via/x01/erp/api/orders", headers=gw()) as r:
                 ok("HEAD passes", r.status == 200, r.status)
 
@@ -356,6 +473,8 @@ async def main():
             await asyncio.sleep(3)
             ok("T5 a paused connector does not reconnect",
                not read_state(outer)["tunnels"]["x01"]["connected"])
+            await old_peer(http, base, KEY, gw)     # now, while the real one keeps away
+            await until(lambda: not read_state(outer)["tunnels"]["x01"]["connected"], 6)
             inner_conf["connectors"]["x01"]["paused"] = False
             write_json(os.path.join(inner["apps"], "connect.json"), inner_conf)
             ok("resume reconnects", await until(

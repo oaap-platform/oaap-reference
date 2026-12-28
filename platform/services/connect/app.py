@@ -117,7 +117,11 @@ CHUNK = 64 * 1024
 DATA, END = 1, 2
 FORWARD_DIAL_TIMEOUT = 10
 HEAD_TIMEOUT = 120          # spec 2.6: no answer within 120 s -> 504
-QUEUE_WAIT = 30             # a reader that stalls this long loses its stream
+QUEUE_WAIT = 30             # an old peer without a window: wait this long for room
+WINDOW = 1024 * 1024        # what one call may hold here, unread (CS 1369)
+OLD_PEER_BUFFER = 16 * WINDOW   # outer side: an old inner node cannot be told to stop
+OLD_PEER_TOTAL = 64 * WINDOW    # ... and all its calls together
+STALL = 120                 # a caller that takes nothing for this long is let go
 BACKOFF_MAX = 60
 LOG_CAP = 5 * 1024 * 1024
 
@@ -349,26 +353,106 @@ def unframe(data):
 
 
 class Stream:
-    """One call's receiving half: control answers and body chunks."""
+    """One call's body in each direction, with a window of its own.
 
-    def __init__(self):
+    Until CS 1369 the tunnel's one reader WAITED while a call's queue was
+    full: a visitor who did not read stopped every other call of the
+    tunnel for 30 seconds, again and again (CS 1369). Now nobody waits for
+    a slow reader. Each side says how many bytes it holds per call
+    (`window` in `hello` and `open`), the other sends no more than that,
+    and `more` gives back what was read. What comes beyond the window
+    ends this call, never the tunnel."""
+
+    def __init__(self, limit=WINDOW):
         self.head = asyncio.get_running_loop().create_future()
-        self.body = asyncio.Queue(maxsize=64)
+        self.limit = limit
+        self.buf = bytearray()     # not a queue of frames: a frame of one byte costs one byte
+        self.done = self.broken = False
+        self.news, self.room = asyncio.Event(), asyncio.Event()
+        self.credit = None         # what may still be sent; None: the other side names no window
+        self.credited = asyncio.Event()
+        self.unread = 0            # read here, not yet given back
+
+    def put(self, item):
+        """A chunk, or None for the end. False: beyond the window."""
+        if item is None:
+            self.done = True
+        elif len(self.buf) + len(item) > self.limit:
+            return False
+        else:
+            self.buf += item
+        self.news.set()
+        return True
 
     async def feed(self, item):
-        try:
-            await asyncio.wait_for(self.body.put(item), QUEUE_WAIT)
-            return True
-        except asyncio.TimeoutError:
-            return False
+        """put(), for a peer that knows no window: wait a while for room."""
+        end = time.monotonic() + QUEUE_WAIT
+        while not self.put(item):
+            self.room.clear()
+            try:
+                await asyncio.wait_for(self.room.wait(), max(0.01, end - time.monotonic()))
+            except asyncio.TimeoutError:
+                return False
+        return True
+
+    def end(self):
+        """Ended before its time: whoever reads must not take it for whole."""
+        self.broken = self.broken or not self.done
+        self.put(None)
+
+    async def get(self):
+        """The next bytes, or None at the end."""
+        while not self.buf:
+            if self.done:
+                return None
+            self.news.clear()
+            await self.news.wait()
+        chunk = bytes(self.buf[:CHUNK])
+        del self.buf[:CHUNK]
+        self.room.set()
+        return chunk
+
+    def give_back(self, n):
+        """Bytes to grant now, in steps: a message per chunk would be noise."""
+        self.unread += n
+        if self.unread < WINDOW // 4:
+            return 0
+        n, self.unread = self.unread, 0
+        return n
+
+    def allow(self, n):
+        if self.credit is not None and isinstance(n, int) and n > 0:
+            self.credit += n
+            self.credited.set()
+
+    async def spend(self, n):
+        """Wait until the other side has room for n more bytes."""
+        while self.credit is not None and self.credit < n:
+            self.credited.clear()
+            await self.credited.wait()
+        if self.credit is not None:
+            self.credit -= n
 
 
-async def body_chunks(stream):
+def window_of(m):
+    """The window a message names, None when it names none (a peer from
+    before CS 1369). Less than a chunk could never be filled."""
+    n = m.get("window")
+    return n if isinstance(n, int) and not isinstance(n, bool) and n >= CHUNK else None
+
+
+async def body_chunks(stream, more=None):
+    """The body as it comes; `more(n)` grants what was taken."""
     while True:
-        item = await stream.body.get()
+        item = await stream.get()
         if item is None:
+            if stream.broken:
+                raise ConnectionResetError("the body was cut off")
             return
         yield item
+        n = stream.give_back(len(item)) if more else 0
+        if n:
+            await more(n)
 
 
 # ----------------------------------------------------------- the node
@@ -1277,6 +1361,7 @@ class Tunnel:
         self.since = now_iso()
         self.offers = []
         self.connector = ""
+        self.window = None         # what the inner side holds per call; None: an old one
         self.streams = {}
         self.next_id = 1
         self.closed = False
@@ -1331,10 +1416,7 @@ class Tunnel:
         for s in self.streams.values():
             if not s.head.done():
                 s.head.set_result({"t": "error", "status": status, "reason": reason})
-            try:
-                s.body.put_nowait(None)
-            except asyncio.QueueFull:
-                pass
+            s.end()
 
     async def run(self):
         async for msg in self.ws:
@@ -1349,6 +1431,7 @@ class Tunnel:
                         # spec 2.8.5: a person's tunnel has no offers
                         self.offers = _offers(m.get("offers"))
                     if t == "hello":
+                        self.window = window_of(m)
                         self.connector = str(m.get("connector", ""))[:40]
                     self.node.dirty()
                 elif t == "expose":
@@ -1365,14 +1448,30 @@ class Tunnel:
                         if not s.head.done():
                             s.head.set_result({"t": "error", "status": 502,
                                                "reason": "the inner side cancelled the call"})
-                        await s.feed(None)
+                        s.end()
+                elif t == "more":
+                    s = self.streams.get(m.get("id"))
+                    if s:
+                        s.allow(m.get("bytes"))
             elif msg.type == aiohttp.WSMsgType.BINARY:
                 kind, sid, payload = unframe(msg.data)
                 s = self.streams.get(sid)
                 if not s:
                     continue
-                if not await s.feed(payload if kind == DATA else None):
+                fits = s.put(payload if kind == DATA else None)
+                if self.window is None and sum(
+                        len(x.buf) for x in self.streams.values()) > OLD_PEER_TOTAL:
+                    # the call that hoards the most goes, not the one that
+                    # happened to receive the last chunk
+                    sid, s = max(self.streams.items(), key=lambda x: len(x[1].buf))
+                    fits = False
+                if not fits:
+                    # more than this call may hold: this call ends, no other waits
                     self.streams.pop(sid, None)
+                    if not s.head.done():
+                        s.head.set_result({"t": "error", "status": 502,
+                                           "reason": "the inner side sent more than it may"})
+                    s.end()
                     await self.send_json({"t": "cancel", "id": sid})
             elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE):
                 break
@@ -1404,7 +1503,9 @@ class Tunnel:
     async def carry(self, request, prefix, extra, caller, logger, logrec, exposure=False):
         sid = self.next_id
         self.next_id += 1
-        s = Stream()
+        flow = self.window is not None
+        s = Stream(WINDOW if flow else OLD_PEER_BUFFER)
+        s.credit = self.window
         self.streams[sid] = s
         raw = request.raw_path
         rest = raw[len(prefix):] if raw.startswith(prefix) else "/"
@@ -1428,12 +1529,13 @@ class Tunnel:
             await self.send_json({"t": "open", "id": sid, **extra,
                                   "method": request.method, "path": rest,
                                   "headers": headers, "body": has_body,
-                                  "caller": caller})
+                                  "caller": caller, **({"window": WINDOW} if flow else {})})
 
             async def pump_body():
                 nonlocal sent
                 if has_body:
                     async for chunk in request.content.iter_chunked(CHUNK):
+                        await s.spend(len(chunk))
                         sent += len(chunk)
                         await self.send_bytes(frame(DATA, sid, chunk))
                 await self.send_bytes(frame(END, sid))
@@ -1461,11 +1563,26 @@ class Tunnel:
                     resp.content_length = int(v)
             await resp.prepare(request)
             while True:
-                chunk = await s.body.get()
+                chunk = await s.get()
                 if chunk is None:
                     break
                 received += len(chunk)
-                await resp.write(chunk)
+                try:
+                    await asyncio.wait_for(resp.write(chunk), STALL)
+                except asyncio.TimeoutError:
+                    s.broken = True
+                    break
+                n = s.give_back(len(chunk)) if flow else 0
+                if n:
+                    await self.send_json({"t": "more", "id": sid, "bytes": n})
+            if s.broken:
+                # never a clean end for half an answer: cut the caller's
+                # connection, so nobody takes it for the whole
+                result = "cut off mid-answer"
+                await self.send_json({"t": "cancel", "id": sid})
+                if request.transport:
+                    request.transport.abort()
+                return resp
             await resp.write_eof()
             return resp
         except (asyncio.CancelledError, ConnectionResetError):
@@ -1642,7 +1759,7 @@ class Connector:
                         self._announced = self.offer_list()
                         await self.send_json({"t": "hello", "connector": self.label,
                                               "offers": self._announced,
-                                              "version": WIRE_VERSION})
+                                              "version": WIRE_VERSION, "window": WINDOW})
                         log(f"connector {self.label}: connected to {url}")
                         self.node.dirty()
                         await self.sync_exposures(fresh=True)
@@ -1690,6 +1807,7 @@ class Connector:
                 if m.get("t") == "open":
                     sid = m.get("id")
                     s = Stream()
+                    s.credit = window_of(m)
                     task = asyncio.ensure_future(self.handle_open(m, s, http))
                     self.streams[sid] = (s, task)
                     task.add_done_callback(lambda _t, sid=sid: self.streams.pop(sid, None))
@@ -1697,6 +1815,10 @@ class Connector:
                     entry = self.streams.pop(m.get("id"), None)
                     if entry:
                         entry[1].cancel()
+                elif m.get("t") == "more":
+                    entry = self.streams.get(m.get("id"))
+                    if entry:
+                        entry[0].allow(m.get("bytes"))
                 elif m.get("t") == "exposed":
                     self.exposed[str(m.get("ref", ""))] = {
                         k: m.get(k) for k in ("name", "host", "url", "expires", "public")}
@@ -1716,7 +1838,8 @@ class Connector:
                 kind, sid, payload = unframe(msg.data)
                 entry = self.streams.get(sid)
                 if entry:
-                    if not await entry[0].feed(payload if kind == DATA else None):
+                    item, st = (payload if kind == DATA else None), entry[0]
+                    if not (await st.feed(item) if st.credit is None else st.put(item)):
                         entry[1].cancel()
             elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE):
                 break
@@ -1780,7 +1903,9 @@ class Connector:
 
             async def body():
                 nonlocal received
-                async for chunk in body_chunks(s):
+                async def more(n):
+                    await self.send_json({"t": "more", "id": sid, "bytes": n})
+                async for chunk in body_chunks(s, None if s.credit is None else more):
                     received += len(chunk)
                     yield chunk
             try:
@@ -1796,6 +1921,7 @@ class Connector:
                                                       if k.lower() not in HOP
                                                       or k.lower() == "content-length"]})
                     async for chunk in r.content.iter_chunked(CHUNK):
+                        await s.spend(len(chunk))
                         sent += len(chunk)
                         await self.send_bytes(frame(DATA, sid, chunk))
                     await self.send_bytes(frame(END, sid))

@@ -139,7 +139,7 @@ async def main():
     # --- the access records (as appctl would write them) --------------------
     LIVE = {"id": "live0001", "instance": "kunde-orders", "tenant": "t1",
             "shape": "forward", "target": {"service": "db", "port": eport,
-                                           "container": "127.0.0.1"},
+                                           "container": "127.0.0", "net": "1"},   # <container>.<net>, seit 0.1.556
             "holder": "karin", "opened_by": "karin", "opened": iso(-1),
             "expires": iso(7), "hours": 8, "state": "open"}
     EXPIRED = {**LIVE, "id": "expired1", "expires": iso(-1)}

@@ -15,6 +15,8 @@ import shutil
 
 import yaml
 
+import safeyaml
+
 FORMAT = "0.1"
 TEMPLATE_FILE = "cohort.yaml"
 
@@ -142,7 +144,7 @@ def load(directory):
     path = os.path.join(directory, TEMPLATE_FILE)
     try:
         with open(path, encoding="utf-8") as f:
-            raw = yaml.safe_load(f)
+            raw = safeyaml.load(f)
     except OSError:
         raise TemplateError([f"{TEMPLATE_FILE} nicht gefunden in {directory}"])
     except yaml.YAMLError as e:

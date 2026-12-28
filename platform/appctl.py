@@ -113,6 +113,7 @@ import docs_publish  # noqa: E402
 # RFC-0119: the assistant templates an app brings -- pure rules, tested on paper.
 import app_content  # noqa: E402 -- manifest 0.38 content (RFC-0161)
 import own_content  # noqa: E402 -- a tenant's own content (RFC-0161 stage 2)
+import safeyaml  # noqa: E402 -- a few aliases must not fill the memory (CS 1369)
 import registry_merge  # noqa: E402 -- two writers, one registry (0.1.577)
 import app_templates  # noqa: E402
 import app_apis  # noqa: E402 -- manifest 0.30 apis (RFC-0147 §11)
@@ -20674,8 +20675,8 @@ def cmd_data_model(args):
             die(f"unknown tenant '{tenant_id}' — 'oaap tenant list' shows the IDs")
         try:
             with open(path, encoding="utf-8") as f:
-                entry = yaml.safe_load(f) or {}
-        except OSError as e:
+                entry = safeyaml.load(f) or {}
+        except (OSError, yaml.YAMLError) as e:
             die(f"cannot read '{path}': {e}")
         kind = entry.pop("kind", None)
         if kind not in MODEL_KINDS:
@@ -39137,8 +39138,8 @@ def cmd_install(args):
                 extract_artifact(args.package, probe)
                 with open(os.path.join(package_root(probe, args.path),
                                        "oaap-app.yaml"), encoding="utf-8") as f:
-                    name = (yaml.safe_load(f) or {})["app"]["id"]
-            except (ArtifactRejected, KeyError, TypeError) as e:
+                    name = (safeyaml.load(f) or {})["app"]["id"]
+            except (ArtifactRejected, KeyError, TypeError, yaml.YAMLError) as e:
                 shutil.rmtree(probe, ignore_errors=True)
                 die(str(e) if isinstance(e, ArtifactRejected)
                     else "the archive has no usable oaap-app.yaml")
@@ -39191,8 +39192,8 @@ def cmd_install(args):
                 extract_artifact(args.package, probe)
                 with open(os.path.join(package_root(probe, args.path),
                                        "oaap-app.yaml"), encoding="utf-8") as f:
-                    probed = yaml.safe_load(f)
-            except ArtifactRejected as e:
+                    probed = safeyaml.load(f)
+            except (ArtifactRejected, yaml.YAMLError) as e:
                 shutil.rmtree(probe, ignore_errors=True)
                 die(str(e))
             finally:
@@ -39280,7 +39281,10 @@ def _install_from_dir(pkg, args, source):
     except ArtifactRejected as e:
         die(str(e))
     with open(mf_path, encoding="utf-8") as f:
-        m = yaml.safe_load(f)
+        try:
+            m = safeyaml.load(f)
+        except yaml.YAMLError as e:
+            die(f"oaap-app.yaml is not valid YAML: {e}")
     validate_manifest(m)
     for svc in (m.get("services") or {}).values():
         if svc.get("build"):            # before anything is registered or built
@@ -44959,7 +44963,10 @@ def _container_port(svc, warns):
 
 def cmd_convert(args):
     with open(args.compose, encoding="utf-8") as f:
-        compose = yaml.safe_load(f)
+        try:
+            compose = safeyaml.load(f)
+        except yaml.YAMLError as e:
+            die(f"'{args.compose}' is not valid YAML: {e}")
     services = compose.get("services") or {}
     out_root = os.path.abspath(args.out)
     os.makedirs(out_root, exist_ok=True)
@@ -48773,7 +48780,7 @@ def announce_artifact(name, manifest_text, artifact_sha, artifact_bytes,
     if not re.fullmatch(r"[0-9a-f]{64}", (artifact_sha or "").lower()):
         raise ArtifactRejected("artifact_sha256 must be a hex SHA-256 digest")
     try:
-        m = yaml.safe_load(manifest_text)
+        m = safeyaml.load(manifest_text)
     except yaml.YAMLError as e:
         raise ArtifactRejected(f"the announced manifest is not valid YAML: {e}")
     if not isinstance(m, dict):
@@ -48907,7 +48914,10 @@ def install_artifact(name, zip_path, grant, channel="test", path="", origin="",
                 raise ArtifactRejected(
                     "the manifest inside the archive differs from the "
                     "announced one — announce the manifest you are shipping")
-        m = yaml.safe_load(manifest_bytes.decode("utf-8"))
+        try:
+            m = safeyaml.load(manifest_bytes.decode("utf-8"))
+        except (yaml.YAMLError, UnicodeDecodeError) as e:
+            raise ArtifactRejected(f"the manifest is not valid YAML: {e}")
         version = m["app"]["version"]
         expect = _staged_expect(zip_path)
         if expect and (m["app"]["id"] != expect.get("app_id")
@@ -49131,7 +49141,9 @@ def promotion_review(reg, source, target_name):
         if not os.path.isfile(mf):
             raise PromotionRefused("the retained package has no oaap-app.yaml")
         with open(mf, encoding="utf-8") as f:
-            m = yaml.safe_load(f)
+            m = safeyaml.load(f)
+    except yaml.YAMLError as e:
+        raise PromotionRefused(f"the retained package's manifest is not valid YAML: {e}")
     finally:
         shutil.rmtree(unpacked, ignore_errors=True)
 
@@ -49432,8 +49444,8 @@ def sideload_review(reg, zip_path, tenant, target_name, path=""):
             raise SideloadRefused(
                 f"no oaap-app.yaml in {path or 'the archive'}")
         with open(mf, encoding="utf-8") as f:
-            m = yaml.safe_load(f)
-    except ArtifactRejected as e:
+            m = safeyaml.load(f)
+    except (ArtifactRejected, yaml.YAMLError) as e:
         raise SideloadRefused(str(e))
     finally:
         shutil.rmtree(unpacked, ignore_errors=True)
