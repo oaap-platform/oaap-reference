@@ -119,6 +119,18 @@ def checked_attributes(conn, origin, attrs):
     return out
 
 
+def checked_date(origin, raw, name, read=tv.day):
+    """A date beside a value, checked like the value: refused, or (the
+    platform's own writers) left out and logged."""
+    try:
+        return read(raw, name)
+    except tv.Wrong as e:
+        if not origin.startswith("platform:"):
+            raise Refused(str(e), 400)
+        log.warning("%s: %s -- left out", origin, e)
+        return None
+
+
 def relation_annotations(conn, rel_key):
     """The annotation keys the relation type `rel_key` declares (RFC-0125
     §8), [] when it declares none or is not registered."""
@@ -172,6 +184,7 @@ def write_group_content(conn, obj_id, group_key, origin, recorded_by, payload):
     that writes once, a row a minute for the fleet (found 2026-11-14)."""
     n = 0
     attrs = checked_attributes(conn, origin, payload.get("attributes") or {})
+    since, until = (checked_date(origin, payload.get(k), k) for k in ("valid_from", "valid_to"))
     with conn.cursor() as cur:
         for key, value in attrs.items():
             cur.execute(
@@ -186,7 +199,7 @@ def write_group_content(conn, obj_id, group_key, origin, recorded_by, payload):
                 "value, valid_from, valid_to, recorded_by) "
                 "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
                 (obj_id, group_key, key, json.dumps(value),
-                 payload.get("valid_from"), payload.get("valid_to"), recorded_by))
+                 since, until, recorded_by))
             new_id = cur.fetchone()["id"]
             n += 1
             if current:
@@ -200,13 +213,14 @@ def write_group_content(conn, obj_id, group_key, origin, recorded_by, payload):
                 continue
             target_id = canonical_of(conn, m.group(1))
             ann = checked_annotations(conn, rel_key, rel.get("annotations"))
+            frm, to = (checked_date(origin, rel.get(k), k) for k in ("valid_from", "valid_to"))
             cur.execute(
                 "SELECT id, valid_from, valid_to, annotations FROM current_relations "
                 "WHERE object_id = %s AND group_key = %s AND rel_key = %s AND target_id = %s",
                 (obj_id, group_key, rel_key, target_id))
             current = cur.fetchone()
-            if current and _same(current["valid_from"], rel.get("valid_from")) \
-                    and _same(current["valid_to"], rel.get("valid_to")) \
+            if current and _same(current["valid_from"], frm) \
+                    and _same(current["valid_to"], to) \
                     and _same(current.get("annotations") or None, ann):
                 continue
             cur.execute(
@@ -214,7 +228,7 @@ def write_group_content(conn, obj_id, group_key, origin, recorded_by, payload):
                 "target_id, valid_from, valid_to, recorded_by, annotations) "
                 "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
                 (obj_id, group_key, rel_key, target_id,
-                 rel.get("valid_from"), rel.get("valid_to"), recorded_by,
+                 frm, to, recorded_by,
                  json.dumps(ann) if ann else None))
             new_id = cur.fetchone()["id"]
             n += 1
@@ -234,9 +248,10 @@ def write_group_content(conn, obj_id, group_key, origin, recorded_by, payload):
                 "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (obj_id, group_key, activity_key,
                  canonical_of(conn, m.group(1)) if m else None,
-                 act.get("status", "open"), act.get("planned_start"),
-                 act.get("planned_end"), act.get("started_at"),
-                 act.get("finished_at"), recorded_by))
+                 act.get("status", "open"),
+                 *(checked_date(origin, act.get(k), k, tv.instant)
+                   for k in ("planned_start", "planned_end", "started_at", "finished_at")),
+                 recorded_by))
             n += 1
     return n
 

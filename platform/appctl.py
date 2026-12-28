@@ -44389,6 +44389,19 @@ def _cohort_standby_cmd(args):
     print("The idle sweep decides when an instance sleeps; nothing was put to sleep now.")
 
 
+def cohort_copy(stored, dest, uid):
+    """`material update` of one folder -> what could not be put there."""
+    skipped = []
+    cohort.copy_material(stored, dest, uid, replace=True, skipped=skipped)
+    return skipped
+
+
+def _material_left_out(where, skipped):
+    if skipped:
+        print(f"NOTE: {where}: {len(skipped)} entries not copied, something else stood in "
+              f"their place all the time: {', '.join(skipped[:5])}")
+
+
 def _cohort_material(args):
     if args.target != "update" or not args.second or not args.third:
         die("usage: oaap cohort material update <cohort> <directory>")
@@ -44413,7 +44426,7 @@ def _cohort_material(args):
                 continue
             uid = image_uid(instance_services(inst)[0]["image"])
             dest = os.path.join(instance_dir(key, inst), "storage", "material")
-            cohort.copy_material(stored, dest, uid, replace=True)
+            _material_left_out(key, cohort_copy(stored, dest, uid))
             done += 1
     # RFC-0058: a shared folder with a `source` is replaced IN PLACE (content,
     # never the directory: running containers keep their bind mount). Not
@@ -44433,7 +44446,7 @@ def _cohort_material(args):
             if inst:
                 uid = image_uid(instance_services(inst)[0]["image"])
                 break
-        cohort.copy_material(stored, host, uid, replace=True)
+        _material_left_out(x["name"], cohort_copy(stored, host, uid))
         folders += 1
     if not done and not folders:
         die("no app of this cohort has a material directory")
@@ -57217,7 +57230,10 @@ def _cmd_disk(args):
             rel = os.path.normpath(ref.lstrip("/"))
             if rel.startswith(".."):
                 die("the path must lie on the disk")
-        full = os.path.join(mnt, rel)
+        try:
+            full = disks.on_disk(mnt, rel)
+        except disks.DiskRefused as e:
+            die(str(e))
         src = {"kind": a, "disk": rec["name"], "path": rel,
                "added": _iso_now(), "by": _dest_who()}
         if a == "archive":
@@ -57304,7 +57320,7 @@ def _cmd_disk(args):
             uid = args.owner if args.owner is not None else image_uid(
                 instance_services(inst)[0]["image"])
             if uid is not None:
-                os.chown(disks.source_path(dreg, s), uid, uid)
+                disks.give_folder(dreg, s, uid)
                 print(f"  folder of '{s}' given to uid {uid}"
                       + ("" if args.owner is not None else
                          " (the image's user; --owner UID if the app drops to another)"))
@@ -57338,7 +57354,7 @@ def _cmd_disk(args):
         if s not in dreg["sources"]:
             die(f"no source '{s}'")
         work = _work_disk(dreg, args.to)
-        out_dir = os.path.join(disks.disk_mount(work["name"]), "integritaet")
+        out_dir = disks.on_disk(disks.disk_mount(work["name"]), "integritaet")
         unit = f"oaap-disk-verify-{s}"
         if args.status:
             _verify_status(out_dir, s, unit)
@@ -57347,9 +57363,10 @@ def _cmd_disk(args):
             die(f"source '{s}' is not there")
         os.makedirs(out_dir, mode=0o700, exist_ok=True)
         out = os.path.join(out_dir, f"{s}-{time.strftime('%Y%m%d-%H%M%S')}.sha256")
-        script = (f"cd '{disks.source_path(dreg, s)}' && find . -type f -print0 "
-                  f"| sort -z | xargs -0 -r sha256sum > '{out}.part' "
-                  f"&& mv '{out}.part' '{out}'")
+        q = shlex.quote
+        script = (f"cd {q(disks.source_path(dreg, s))} && find . -type f -print0 "
+                  f"| sort -z | xargs -0 -r sha256sum > {q(out + '.part')} "
+                  f"&& mv {q(out + '.part')} {q(out)}")
         run(["systemd-run", f"--unit={unit}", "--collect", "--nice=10",
              "-p", "IOSchedulingClass=idle", "/bin/sh", "-c", script])
         _disk_audit("verify", s, detail=f"to {work['name']}")
@@ -57559,11 +57576,10 @@ def _disk_view_build(dreg, reg, devs, mounts, scans, old):
                "added": src.get("added", ""), "index_size": None,
                "grants": granted.get(s, []), "verify": {}}
         if src["kind"] == "archive":
-            idx = disks.index_file(dreg, s)
             if not src.get("index_on") or src["index_on"] in work_open:
                 try:
-                    row["index_size"] = os.path.getsize(idx)
-                except OSError:
+                    row["index_size"] = os.path.getsize(disks.index_file(dreg, s))
+                except (OSError, disks.DiskRefused):
                     pass
         # the latest list of each open work disk; the counts are read
         # again only when a new list has appeared since the last view

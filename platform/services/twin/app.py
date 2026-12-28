@@ -101,6 +101,7 @@ import assets_twin
 import client_usage as cu
 import fleet_affected
 import mcp_door
+import pgdates
 import semantic
 import timeseries as ts
 import twin_inbound as tsi
@@ -426,6 +427,7 @@ def get_conn(tenant_id):
     creds = load_secrets().get(schema)
     if creds is None:
         return None
+    pgdates.register()
     return psycopg2.connect(
         host=STORE_HOST, port=STORE_PORT, dbname="postgres",
         user=creds["role"], password=creds["password"],

@@ -140,8 +140,11 @@ check("ro-Freigabe in EINEM Aufruf: mount -o bind,ro (M13)",
                     os.path.join(base, "rohdaten")]], ro_calls)
 check("niemals bind und danach remount,bind,ro (M13 A)",
       not any("remount,bind,ro" in " ".join(c) for c in SH))
-check("rw-Freigabe nur als bind", ["mount", "-o", "bind", disks.source_path(dreg, "projekt"),
-                                   os.path.join(base, "arbeit")] in SH)
+# ein Ordner geht als geoeffneter Ordner hinein, nicht als Pfad (CS 1374; unter Windows der Pfad)
+rw_calls = [c for c in SH if c[:3] == ["mount", "-o", "bind"]]
+check("rw-Freigabe nur als bind", len(rw_calls) == 1 and rw_calls[0][-1] == os.path.join(base, "arbeit")
+      and (rw_calls[0][3] == disks.source_path(dreg, "projekt")
+           or rw_calls[0][3] == "--no-canonicalize" and rw_calls[0][4].startswith("/proc/")), rw_calls)
 check("Platzhalter: tmpfs danach wieder ro",
       [c for c in SH if c[:3] == ["mount", "-o", "remount,ro"]] != [])
 check("beide gemeldet", rep == {"rohdaten": "mounted", "arbeit": "mounted"}, rep)

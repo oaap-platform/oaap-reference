@@ -136,13 +136,51 @@ def periodic(adef):
     return bool(adef and adef.get("periodic"))
 
 
+# ------------------------------------------- the dates beside a value
+# PostgreSQL keeps dates Python has none for (before year 1, after 9999). One
+# such row ended every later read of its type for the whole tenant (CS 1374):
+# so what is written is checked here, and pgdates.py reads what is there.
+def day(raw, name):
+    """`valid_from`/`valid_to` of a relation or a group: a date or None. A
+    date-time counts as its day."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    if isinstance(raw, datetime.datetime):
+        return raw.date()
+    if isinstance(raw, datetime.date):
+        return raw
+    try:
+        if not isinstance(raw, str):
+            raise ValueError
+        raw = raw.strip()
+        if len(raw) == 10:
+            return datetime.date.fromisoformat(raw)
+        return datetime.datetime.fromisoformat(raw.replace("Z", "+00:00")).date()
+    except ValueError:
+        raise Wrong(f"'{name}' is a date (2025-01-01)")
+
+
+def instant(raw, name):
+    """A point in time of an activity: None, or like `moment`."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    return moment(raw, name)
+
+
+def _utc(t, name):
+    try:
+        return t.astimezone(UTC) if t.tzinfo else t.replace(tzinfo=UTC)
+    except OverflowError:
+        raise Wrong(f"'{name}' lies outside the years 1 to 9999")
+
+
 # ------------------------------------------------------------------ periods
 def moment(raw, name, end=False):
     """A period bound: a date (00:00 UTC of that day; with `end`, the next
     day's 00:00 -- a period 'until 2025-12-31' ends when 2026 begins) or a
     date-time with a zone."""
     if isinstance(raw, datetime.datetime):
-        return raw if raw.tzinfo else raw.replace(tzinfo=UTC)
+        return _utc(raw, name)
     raw = (raw or "").strip() if isinstance(raw, str) else ""
     if not raw:
         raise Wrong(f"'{name}' is needed (2025-01-01 or 2025-01-01T00:00:00Z)")
@@ -153,9 +191,11 @@ def moment(raw, name, end=False):
                 d = d + datetime.timedelta(days=1)
             return datetime.datetime.combine(d, datetime.time(0), UTC)
         t = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except OverflowError:
+        raise Wrong(f"'{name}' lies outside the years 1 to 9999")
     except ValueError:
         raise Wrong(f"'{name}' is a date (2025-01-01) or a date-time (2025-01-01T00:00:00Z)")
-    return t if t.tzinfo else t.replace(tzinfo=UTC)
+    return _utc(t, name)
 
 
 def period_body(body):

@@ -9,9 +9,11 @@ $APP_DIR after an update.
 """
 import csv
 import datetime
+import errno
 import os
 import re
 import shutil
+import stat
 
 import yaml
 
@@ -539,7 +541,9 @@ def write_seed(root, rel, data, uid=None, overwrite=False):
         raise ValueError(f"Saat-Pfad '{rel}' führt aus der Ablage hinaus")
     if os.path.islink(dest) or (os.path.exists(dest) and not overwrite):
         return False
-    # create missing directories one by one so each gets the owner
+    if os.open in os.supports_dir_fd:
+        return _seed_at(root, rel, data, uid, overwrite)
+    # not a node (tests on Windows): the same by path
     missing, walk = [], parent
     while not os.path.isdir(walk):
         missing.append(walk)
@@ -563,14 +567,124 @@ def read_seed(template_dir, src, ctx):
         return raw
 
 
-def copy_material(src, dest, uid=None, replace=False):
+def _seed_at(root, rel, data, uid, overwrite):
+    """write_seed's writing, folder by folder like copy_material: a link put
+    there after the checks leads nowhere either (CS 1374)."""
+    *folders, name = rel.split("/")
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in folders:
+            try:
+                os.lstat(part, dir_fd=fd)
+                new = False
+            except FileNotFoundError:
+                new = True
+            nxt = _make(fd, part, False, True)
+            if nxt is None:
+                raise ValueError(f"Saat-Pfad '{rel}' führt über einen Link oder eine Datei")
+            os.close(fd)
+            fd = nxt
+            if new and uid is not None:
+                os.fchown(fd, uid, uid)
+        out = _make(fd, name, overwrite, False)
+        if out is None:
+            return False
+        with os.fdopen(out, "wb") as f:
+            if uid is not None:
+                os.fchown(out, uid, uid)
+            f.write(data)
+        return True
+    finally:
+        os.close(fd)
+
+
+def copy_material(src, dest, uid=None, replace=False, skipped=None):
     """Copy the course directory into a seat's `material` storage.
 
     `replace` empties the destination first (`material update`); without it
     files are only added. Links in the source are skipped, never followed.
+
+    The destination belongs to a participant whose container runs while this
+    copies, as root. So nothing in it is reached by its path: every folder is
+    opened relative to the one before it and never through a link, every file
+    is created new (CS 1374 -- a link placed there in time had the node write
+    and change owners wherever it pointed). What stands in the way and cannot
+    be taken away is left out and named in `skipped`.
     """
     os.makedirs(dest, exist_ok=True)
     _chown_tree(dest, uid)
+    skipped = [] if skipped is None else skipped
+    if os.open not in os.supports_dir_fd:       # not a node (tests on Windows)
+        return _copy_by_path(src, dest, uid, replace)
+    fd = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if replace:
+            for entry in os.listdir(fd):
+                _take_away(fd, entry)
+        return _copy_into(src, fd, uid, replace, skipped, "")
+    finally:
+        os.close(fd)
+
+
+def _take_away(fd, name):
+    """Remove `name` below the open folder `fd`, a link as a link."""
+    try:
+        if stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+            shutil.rmtree(name, ignore_errors=True, dir_fd=fd)
+        else:
+            os.unlink(name, dir_fd=fd)
+    except OSError:
+        pass                    # gone already, or it stays and is `skipped`
+
+
+def _make(fd, name, replace, folder):
+    """A new file, or the folder `name`, below `fd` -> its descriptor, None
+    when something else is there. Never through a link."""
+    for _try in range(5 if replace else 1):
+        try:
+            if not folder:
+                return os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                               0o666, dir_fd=fd)
+            try:
+                os.mkdir(name, dir_fd=fd)
+            except FileExistsError:
+                pass
+            return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        except OSError as e:
+            if e.errno not in (errno.EEXIST, errno.ELOOP, errno.ENOTDIR, errno.ENOENT):
+                raise
+            if replace:
+                _take_away(fd, name)
+    return None
+
+
+def _copy_into(src, fd, uid, replace, skipped, rel):
+    count = 0
+    for name in sorted(os.listdir(src)):
+        path = os.path.join(src, name)
+        mode = os.lstat(path).st_mode
+        if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            continue
+        new = _make(fd, name, replace, stat.S_ISDIR(mode))
+        if new is None:
+            if replace or stat.S_ISDIR(mode):
+                skipped.append(rel + name)
+            continue
+        try:
+            if uid is not None:
+                os.fchown(new, uid, uid)
+            if stat.S_ISDIR(mode):
+                count += _copy_into(path, new, uid, replace, skipped, rel + name + "/")
+            else:
+                with open(path, "rb") as f, os.fdopen(new, "wb", closefd=False) as out:
+                    shutil.copyfileobj(f, out)
+                count += 1
+        finally:
+            os.close(new)
+    return count
+
+
+def _copy_by_path(src, dest, uid, replace):
     if replace:
         for entry in os.listdir(dest):
             p = os.path.join(dest, entry)

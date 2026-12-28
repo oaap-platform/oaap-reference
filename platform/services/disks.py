@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import time
 
@@ -125,6 +126,70 @@ def key_path(name):
 
 def archive_unit(source):
     return f"oaap-archive@{source}.service"
+
+
+# ------------------------------------------- a disk's content is foreign
+#
+# What lies on a disk was written elsewhere, or by an app that holds a
+# writable grant on a folder above. A link there would make the node, as
+# root, hand out a folder of its own (CS 1374): no path of a source goes
+# through one.
+
+def on_disk(root, rel):
+    """`root/rel`, or DiskRefused when a part of `rel` is a link or leaves."""
+    cur = root
+    for part in [p for p in (rel or "").replace("\\", "/").split("/") if p not in ("", ".")]:
+        cur = os.path.join(cur, part)
+        if part == ".." or os.path.islink(cur):
+            raise DiskRefused("the path goes through a link; a source lies on the disk itself.")
+    return cur
+
+
+def hold_folder(root, rel):
+    """An open descriptor of the folder `root/rel`, reached without a link:
+    what is mounted or given away is then this folder, whatever an app puts
+    in its place meanwhile. None where the system has no such call (tests)."""
+    on_disk(root, rel)
+    if os.open not in os.supports_dir_fd:
+        return None
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(root, flags)
+    try:
+        for part in [p for p in (rel or "").split("/") if p not in ("", ".")]:
+            nxt = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        return fd
+    except OSError:
+        os.close(fd)
+        raise DiskRefused("the folder is not there, or a link stands in its place.")
+
+
+def give_folder(reg, name, uid):
+    """The folder of a path source to the user `uid`."""
+    s = reg["sources"][name]
+    fd = hold_folder(disk_mount(s["disk"]), s["path"])
+    if fd is None:
+        os.chown(source_path(reg, name), uid, uid)
+        return
+    try:
+        os.fchown(fd, uid, uid)
+    finally:
+        os.close(fd)
+
+
+def bind_source(reg, name, target, opt):
+    """Mount a source at `target` in ONE call (M13). A folder goes in by its
+    descriptor; `--no-canonicalize`, or mount would turn it into a path again."""
+    s = reg["sources"][name]
+    fd = None if s["kind"] == "archive" else hold_folder(disk_mount(s["disk"]), s["path"])
+    if fd is None:
+        sh(["mount", "-o", opt, source_path(reg, name), target])
+        return
+    try:
+        sh(["mount", "-o", opt, "--no-canonicalize", f"/proc/{os.getpid()}/fd/{fd}", target])
+    finally:
+        os.close(fd)
 
 
 # ----------------------------------------------------------- inventory
@@ -261,7 +326,10 @@ def scan(root, min_size=1):
         for f in sorted(fs):
             p = os.path.join(d, f)
             try:
-                size = os.path.getsize(p)
+                st = os.lstat(p)
+                if not stat.S_ISREG(st.st_mode):
+                    continue        # a link leads elsewhere, a pipe never ends
+                size = st.st_size
             except OSError:
                 continue
             if size < min_size:
@@ -353,13 +421,19 @@ def source_available(reg, name):
         return False
     if s["kind"] == "archive":
         return ismount(archive_mount(name))
-    return ismount(disk_mount(s["disk"])) and os.path.isdir(source_path(reg, name))
+    if not ismount(disk_mount(s["disk"])):
+        return False
+    try:
+        return os.path.isdir(on_disk(disk_mount(s["disk"]), s["path"]))
+    except DiskRefused:
+        return False
 
 
 def index_file(reg, name):
     s = reg["sources"][name]
     if s.get("index_on"):
-        return os.path.join(disk_mount(s["index_on"]), "index", f"{name}.index.sqlite")
+        return os.path.join(on_disk(disk_mount(s["index_on"]), "index"),
+                            f"{name}.index.sqlite")
     return os.path.join(ROOT, "archive-index", f"{name}.index.sqlite")
 
 
@@ -374,7 +448,7 @@ def archive_argv(reg, name):
     the archive, which is ratarmount's default and would write to a raw
     disk."""
     s = reg["sources"][name]
-    arch = os.path.join(disk_mount(s["disk"]), s["path"].lstrip("/"))
+    arch = on_disk(disk_mount(s["disk"]), s["path"])
     # `-d 0`: at its default level ratarmount writes the archive's path
     # into the journal when it builds an index ("Creating offset
     # dictionary for <path>") -- a file name, and a name may be content
@@ -390,6 +464,8 @@ def archive_argv(reg, name):
 def start_archive(reg, name, wait=60.0):
     """Start the archive's unit and wait for the mount. Raises DiskRefused
     with the unit's last log lines when it does not come up."""
+    s = reg["sources"][name]
+    on_disk(disk_mount(s["disk"]), s["path"])
     os.makedirs(archive_mount(name), exist_ok=True)
     idx = index_file(reg, name)
     os.makedirs(os.path.dirname(idx), mode=0o700, exist_ok=True)
@@ -504,7 +580,11 @@ def open_grants(reg, iid, grants, pid=None):
             continue
         # M13: ONE call. Never bind and remount ro afterwards.
         opt = "bind" if g.get("rw") else "bind,ro"
-        sh(["mount", "-o", opt, source_path(reg, g["source"]), p])
+        try:
+            bind_source(reg, g["source"], p, opt)
+        except DiskRefused:
+            report.append((name, "absent"))     # replaced by a link just now
+            continue
         report.append((name, "mounted"))
     if pid:
         report = verify_inside(base, wanted, pid, report)
