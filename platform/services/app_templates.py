@@ -48,6 +48,8 @@ MODELS_KINDS = ("client",)
 PROMPTS_GATEWAY = "0.42.0"
 # RFC-0164: the first MCP gateway whose setup door takes `context` at an assistant
 CONTEXT_GATEWAY = "0.64.0"
+# RFC-0165: the first one that takes `board`
+BOARD_GATEWAY = "0.65.0"
 # RFC-0119 3b: the first MCP gateway that takes `writes` in a view
 WRITES_GATEWAY = "0.43.0"
 _PH = re.compile(r"^\{([a-z][a-z0-9_]*)\}$")
@@ -231,6 +233,12 @@ def template_problems(doc, app_id):
                 if it.get("support_queue"):
                     out.append(f"step '{_sid}': the assistant of an app's template has one "
                                "view and no queue of another app (support_queue)")
+                if "board" in it:
+                    mv = str((needs.get(_placeholder(st.get("name"))) or {}).get("min_version") or "")
+                    if not (tb.VERSION_RE.match(mv)
+                            and tb.version_key(mv) >= tb.version_key(BOARD_GATEWAY)):
+                        out.append(f"step '{_sid}': an assistant with values beside a label (board) needs "
+                                   f"the MCP gateway {BOARD_GATEWAY} or newer in min_version")
                 if "context" in it:
                     mv = str((needs.get(_placeholder(st.get("name"))) or {}).get("min_version") or "")
                     if not (tb.VERSION_RE.match(mv)

@@ -157,12 +157,18 @@ ok("das zweite Rezept der Halle ist gültig", tr.recipe_problems(KARTEN) == [] a
    tr.recipe_problems(KARTEN) + at.setup_recipe_problems(KARTEN, "halle"))
 ort = KARTEN["steps"][0]["items"][4]
 ok("context geht unverändert durch", tb.render_items([ort], {k: "x" for k in ("tools_key", "model")}, "s")[0]["context"] == ort["context"])
+ok("board (RFC-0165) geht unverändert durch", "board" in ort and tb.render_items([ort], {k: "x" for k in ("tools_key", "model")}, "s")[0]["board"] == ort["board"])
 alt = copy.deepcopy(KARTEN)
+alt["needs"]["tools"]["min_version"] = "0.64.0"
+ok("KÖDER ein Gateway, das board nicht kennt: abgelehnt", any("needs the MCP gateway 0.65.0" in x for x in at.setup_recipe_problems(alt, "halle")))
 alt["needs"]["tools"]["min_version"] = "0.63.0"
 ok("KÖDER ein Gateway, das context nicht kennt: abgelehnt", any("needs the MCP gateway 0.64.0" in x for x in at.setup_recipe_problems(alt, "halle")))
 ok("KÖDER Geheimnis oder Übergröße im context", any("context.token" in x for x in tb._setup_items_problems(
     "step 1", "s", [dict(ort, context={"bind": {"x": {"token": "a"}}})], {"tools_key": {}, "model": {}}))
    and tb._panel_problems("x", {"t": "x" * 20000}, "context") != [])
+ok("KÖDER Geheimnis in board, board nur am Assistenten", tb._panel_problems("x", {"key": "a"}, "context") != [] and any("board.token" in x for x in tb._setup_items_problems(
+    "step 1", "s", [dict(ort, board={"token": "a"})], {"tools_key": {}, "model": {}}))
+   and tb._setup_items_problems("step 1", "s", [{"kind": "view", "id": "v", "board": {"a": {"b": "c"}}}], {}) != [])
 ok("KÖDER context nur am Assistenten", tb._setup_items_problems("step 1", "s", [{"kind": "view", "id": "v", "context": {"a": {"b": "c"}}}], {}) != [])
 
 print("=== der Knoten kopiert je Mandant ===")
@@ -187,7 +193,7 @@ G = {"mqtt": [], "reads": [], "writes": [], "groups": {}, "publishes": [], "subs
 REG = {"instances": {
     "kunde-halle": {"tenant": "t-kunde", "id": "i-h1", "app_id": "halle", "app_name": "Workshop-Halle", "name": "halle",
                     "version": "0.6.0", "content": "content", "setup_recipes": "setup", "mqtt": True, "port": 8101,
-                    "config": [{"key": "HALLE_ANZEIGE", "label": "x"}]},
+                    "config": [{"key": "HALLE_ANZEIGE", "label": "x"}, {"key": "HALLE_ASSISTENT", "label": "y"}]},
     "kunde-flows": {"tenant": "t-kunde", "id": "i-f1", "app_id": "node-red", "name": "flows", "version": "0.7.0", "port": 8102,
                     "setup": {"path": "/oaap/setup"}, "instance_rights": ["mqtt"], "granted": copy.deepcopy(G),
                     "content_types": ac.types_of(NR)},
@@ -286,7 +292,7 @@ ok("der Betreiber gibt frei; jetzt sieht es der tenant_admin", good and row["rel
 print("=== ein ganzer Lauf ===")
 P = a.tenant_recipe_preview("halle-einrichten", "kunde", GIVEN, "kim", "tenant_admin", actor_tid="t-kunde")
 ok("die Vorschau tut nichts und hält nirgends an",
-   [x["verdict"] for x in P["rows"]] == ["present"] * 3 + ["absent"] * 4 and not door and not wert
+   [x["verdict"] for x in P["rows"]] == ["present"] * 3 + ["absent"] * 5 and not door and not wert
    and all((c_[2] or {}).get("dry", True) for c_ in calls), P["rows"])
 r = lauf()
 ok("durchgelaufen", isinstance(r, dict) and r["state"] == "done", r if isinstance(r, str) else [(x["id"], x["state"], x.get("note")) for x in r["steps"]])
@@ -305,7 +311,7 @@ sicht = next(it for (k, kind, _i), it in door.items() if kind == "view")
 ok("nur das angehakte Werkzeug schreibt", [k for k, x in sicht["writes"].items() if x == "true"] == ["maschine_starten"], sicht)
 ok("der Lauf merkt sich App und Instanz", r["app"]["id"] == "halle" and r["app"]["origin"] == {"id": "i-h1", "key": "kunde-halle"}, r["app"])
 P = a.tenant_recipe_preview("halle-einrichten", "kunde", GIVEN, "kim", "tenant_admin", actor_tid="t-kunde")
-ok("zweiter Lauf: alles vorhanden", [x["verdict"] for x in P["rows"]] == ["present"] * 7, P["rows"])
+ok("zweiter Lauf: alles vorhanden", [x["verdict"] for x in P["rows"]] == ["present"] * 8, P["rows"])
 
 print("=== neuer Stand, geänderter Reiter ===")
 key = ("kunde-flows", "content", "halle-boden@i-h1")

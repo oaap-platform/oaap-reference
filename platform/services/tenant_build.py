@@ -804,8 +804,9 @@ def rights_of_text(text):
 
 PANEL_MAX = 16 * 1024
 # fields of an `assistant` item that pass as they are, judged by the gateway:
-# `panel` (RFC-0160) and `context`, the place it wants to know (RFC-0164)
-ASSISTANT_TREES = ("panel", "context")
+# `panel` (RFC-0160) and `context`, the place it wants to know (RFC-0164),
+# `board`, the values beside a label (RFC-0165)
+ASSISTANT_TREES = ("panel", "context", "board")
 
 
 def _panel_problems(at, v, name="panel"):
@@ -815,7 +816,8 @@ def _panel_problems(at, v, name="panel"):
     def leaves(x):
         if isinstance(x, dict):
             for k, y in x.items():
-                if str(k).lower() in SECRET_WORDS:
+                # a board's `key` names a field of the tool's answer (RFC-0165 §3)
+                if str(k).lower() in SECRET_WORDS and not (name == "board" and k == "key"):
                     yield k
                 yield from leaves(y)
         elif isinstance(x, list):
