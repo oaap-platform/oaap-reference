@@ -549,7 +549,7 @@ def links_section(p):
                 + " | ".join(CHANNEL_WORDS[c] for c in chs) + " |",
                 "|---|---|---|" + ("---|---|" if arr else "") + "---|" * len(chs)]
         for k in p["campaigns"]:
-            pad = "\u00a0\u00a0" * (k["depth"] - 1)
+            pad = "\u00a0\u00a0" * (min(k["depth"], 16) - 1)
             out.append(f"| {pad}{_cell(k['title'])} | {k['calls']} | {k['prev']} | "
                        + (f"{k.get('arrived', 0)} | {k.get('stayed', 0)} | " if arr else "")
                        + " | ".join(str((k["by_channel"] or {}).get(c, 0)) for c in chs) + " |")

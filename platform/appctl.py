@@ -55,6 +55,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -4558,14 +4559,16 @@ def notify_minute(facts=None):
     except Exception as e:                          # noqa: BLE001
         print(f"report: {type(e).__name__}: {e}", file=sys.stderr)
     try:
+        done = notify_deliver()
+    except Exception as e:                          # noqa: BLE001
+        print(f"notify: delivery: {type(e).__name__}: {e}", file=sys.stderr)
+        done = {}
+    try:
+        # last: it asks every app, and no app may hold back the messages
         guard_minute()
     except Exception as e:                          # noqa: BLE001
         print(f"guard: {type(e).__name__}: {e}", file=sys.stderr)
-    try:
-        return notify_deliver()
-    except Exception as e:                          # noqa: BLE001
-        print(f"notify: delivery: {type(e).__name__}: {e}", file=sys.stderr)
-        return {}
+    return done
 
 
 # ------------------------------------------------- the weekly report (RFC-0083)
@@ -5029,7 +5032,11 @@ def report_minute(now=None, force=False):
             continue
         if not force and report_read(tid, week) is not None:
             continue
-        week, _path = report_write(tid, last_week_day)
+        try:
+            week, _path = report_write(tid, last_week_day)
+        except Exception as e:                      # noqa: BLE001 -- the next tenant's report goes on
+            print(f"report {tid[:8]}: {type(e).__name__}: {e}", file=sys.stderr)
+            continue
         notify_event("report.weekly", tid, kurz=week)
         done.append((tid, week))
     return done
@@ -5847,6 +5854,16 @@ def _epoch_of_iso(s):
 
 
 def couple_redeem_call(tk, timeout=15):
+    """`_couple_redeem_call` with one time for the whole call: the issuer is
+    another node, and the worker waits for it (CS 1379)."""
+    try:
+        with _linetime().bounded(2 * timeout) as line:
+            return _couple_redeem_call(tk, line.hold, timeout)
+    except TimeoutError as e:
+        return 502, {"error": f"the issuer did not answer ({e})"}
+
+
+def _couple_redeem_call(tk, hold, timeout):
     """POST the ticket's code to its door -> (status, answer). D13: a ticket
     for a non-public address carries the certificate (`ca`) and its key pin;
     then that certificate is the only one trusted and the key it presents
@@ -5866,7 +5883,7 @@ def couple_redeem_call(tk, timeout=15):
     last = None
     for addr in addrs:
         try:
-            raw = socket.create_connection((addr, port), timeout=timeout)
+            raw = hold(socket.create_connection((addr, port), timeout=timeout))
         except OSError as e:
             last = e
             continue
@@ -23192,26 +23209,48 @@ def shortlinks_target(insts, scope, tenants=None):
     return f"{p['container']}:{p['svc_port']}" if key else ""
 
 
-def shortlinks_ask(inst, path, timeout=8):
-    """GET a contract path at a provider instance, as the platform (the
-    gateway reaches every app network). Returns (status, json-or-None).
-    Busybox wget: GET with headers only -- enough for `about`."""
-    target = f"{inst.get('container')}:{inst.get('svc_port')}"
-    cmd = ["docker", "exec", GATEWAY_CONTAINER, "wget", "-q", "-S", "-O", "-", "-T", str(timeout),
-           "--header", f"X-OAAP-User: {SHORTLINKS_PRINCIPAL}",
-           "--header", f"X-OAAP-User-Id: {SHORTLINKS_PRINCIPAL}",
-           "--header", "X-OAAP-Roles: user",
-           f"http://{target}/api/v1/{path.lstrip('/')}"]
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 10)
-    except (OSError, subprocess.SubprocessError):
-        return None, None
-    m = re.search(r"HTTP/\S+ (\d{3})", r.stderr or "")
-    try:
-        body = json.loads(r.stdout) if r.stdout.strip() else None
-    except ValueError:
-        body = None
+def _gateway_wget(url, timeout, limit, headers=()):
+    """GET from inside the gateway, which sits on every app network ->
+    (status or None, at most `limit` bytes). `timeout` bounds the whole call
+    -- inside the container too, or wget reads on after the docker client is
+    gone -- and what it reads: the other side is an app (CS 1379).
+    Busybox wget: GET with headers only."""
+    cmd = ["docker", "exec", GATEWAY_CONTAINER, "timeout", str(int(timeout) + 1),
+           "wget", "-q", "-S", "-O", "-", "-T", str(int(timeout))]
+    for h in headers:
+        cmd += ["--header", h]
+    with tempfile.TemporaryFile() as err:
+        try:
+            p = subprocess.Popen(cmd + [url], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=err)
+        except OSError:
+            return None, b""
+        late = threading.Timer(timeout + 5, p.kill)
+        late.start()
+        try:
+            with p.stdout:
+                body = p.stdout.read(limit)
+            p.wait()
+        finally:
+            late.cancel()
+        err.seek(0)
+        m = re.search(rb"HTTP/\S+ (\d{3})", err.read(65536))
     return (int(m.group(1)) if m else None), body
+
+
+def shortlinks_ask(inst, path, timeout=8):
+    """GET a contract path at a provider instance, as the platform. Returns
+    (status, json-or-None) -- enough for `about`."""
+    code, raw = _gateway_wget(
+        f"http://{inst.get('container')}:{inst.get('svc_port')}/api/v1/{path.lstrip('/')}",
+        timeout, 1024 * 1024,
+        (f"X-OAAP-User: {SHORTLINKS_PRINCIPAL}", f"X-OAAP-User-Id: {SHORTLINKS_PRINCIPAL}",
+         "X-OAAP-Roles: user"))
+    try:
+        body = json.loads(raw) if raw.strip() else None
+    except (ValueError, RecursionError):
+        body = None
+    return code, body
 
 
 def tenant_shortlinks_apply(label, instance, who="root", role="root", ask=None):
@@ -23602,6 +23641,7 @@ def _tenant_org_cli(args):
 # own tenant, `acting_tenant`).
 SHORTLINKS_VIEW = os.path.join(APPS_DIR, "shortlinks-view.json")
 SHORTLINKS_CHANNELS = ("web", "social", "print", "mail", "chat", "other")
+SHORTLINKS_META_MAX = 5000      # links whose titles a tenant's store keeps
 SHORTLINKS_OPS = ("create", "pause", "resume", "retarget", "refresh")
 # What the view keeps of a link -- no pin, no creator id, nothing the
 # provider keeps for itself
@@ -23641,17 +23681,15 @@ def shortlinks_http(key, prov, method, path, body=None, source="", timeout=8):
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
     try:
-        c = http.client.HTTPConnection(ip, int(prov.get("svc_port")), timeout=timeout)
-        c.request(method, "/api/v1/" + path.lstrip("/"), body=data, headers=headers)
-        r = c.getresponse()
-        raw = r.read(8 * 1024 * 1024)
-        c.close()
+        status, raw = app_http(ip, int(prov.get("svc_port")), method,
+                               "/api/v1/" + path.lstrip("/"), 8 * 1024 * 1024, timeout,
+                               body=data, headers=headers)
     except (OSError, http.client.HTTPException, ValueError, TypeError):
         return None, None
     try:
-        return r.status, (json.loads(raw) if raw.strip() else None)
-    except ValueError:
-        return r.status, None
+        return status, (json.loads(raw) if raw.strip() else None)
+    except (ValueError, RecursionError):
+        return status, None
 
 
 def _shortlinks_said(code, body):
@@ -23698,16 +23736,20 @@ def _shortlinks_tenant_view(insts, tid, sl, tenants):
     code, stats = shortlinks_http(key, prov, "GET", f"stats?day={today}")
     per = {str(x.get("id")): x for x in ((stats or {}).get("links") or [])
            if isinstance(x, dict)} if code == 200 and isinstance(stats, dict) else {}
-    for link in body.get("links") or []:
+    for link in (body.get("links") or [])[:SHORTLINKS_META_MAX]:
         if not isinstance(link, dict):
             continue
-        row = {k: link.get(k) for k in SHORTLINKS_VIEW_FIELDS}
+        # texts, numbers and flags only, each to a bound: the portal reads this
+        row = {k: v[:2048] if isinstance(v, str) else
+               v if v is None or isinstance(v, (bool, float)) or
+               isinstance(v, int) and abs(v) < 1 << 53 else ""
+               for k, v in ((k, link.get(k)) for k in SHORTLINKS_VIEW_FIELDS)}
         row["disabled"] = bool(link.get("disabled"))
         camp = link.get("campaign") if isinstance(link.get("campaign"), dict) else {}
         row["campaign"] = camp.get("title") or camp.get("key") or ""
         today_row = per.get(str(link.get("id"))) or {}
-        row["today_calls"] = int(today_row.get("calls") or 0)
-        row["today_visitors"] = int(today_row.get("visitors") or 0)
+        row["today_calls"] = shortlinks_stats.count(today_row.get("calls"))
+        row["today_visitors"] = shortlinks_stats.count(today_row.get("visitors"))
         # stage 2: the series up to yesterday, from the daily pull
         row["history"] = hist_links.get(str(link.get("id")))
         rec["links"].append(row)
@@ -23788,7 +23830,17 @@ def shortlinks_view_write(reg=None, only=""):
             if only and tid != only and tid in old:
                 out[tid] = old[tid]
             else:
-                out[tid] = _shortlinks_tenant_view(insts, tid, sl, tenants)
+                # each tenant for itself: what one service answers may cost
+                # its own tenant the view, never the others (CS 1379)
+                try:
+                    out[tid] = _shortlinks_tenant_view(insts, tid, sl, tenants)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"shortlinks view {tid[:8]}: {type(exc).__name__}: {exc}",
+                          file=sys.stderr)
+                    out[tid] = {"instance": str(sl.get("instance") or ""),
+                                "since": str(sl.get("since") or ""), "by": str(sl.get("by") or ""),
+                                "usable": True, "read": _iso_now(), "links": [],
+                                "error": "answer: not in the contract's form"}
         os.makedirs(APPS_DIR, exist_ok=True)
         tmp = _tmp(SHORTLINKS_VIEW)
         # 0600: the targets and titles are the tenant's; the portal reads as root
@@ -23872,18 +23924,19 @@ def shortlinks_pull(tid, now=None, force=False):
         code, body = shortlinks_http(key, prov, "GET", "links")
         if code == 200 and isinstance(body, dict):
             # the links the provider names now -- the twin mirror's (§11)
-            st["listed"] = sorted({str(x["id"]) for x in body.get("links") or []
-                                   if isinstance(x, dict) and x.get("id")})
-            for link in body.get("links") or []:
-                if isinstance(link, dict) and link.get("id"):
-                    camp = link.get("campaign") if isinstance(link.get("campaign"), dict) else {}
-                    st["meta"][str(link["id"])] = {
-                        "key": str(link.get("key") or ""),
-                        "title": str(link.get("title") or "")[:200],
-                        "owner": str(link.get("owner") or ""),
-                        "channel": str(link.get("channel") or ""),
-                        "campaign": str(camp.get("key") or ""),
-                        "disabled": bool(link.get("disabled"))}
+            word = shortlinks_stats._word
+            links = [x for x in (body["links"] if isinstance(body.get("links"), list) else [])
+                     if isinstance(x, dict) and x.get("id")][:SHORTLINKS_META_MAX]
+            st["listed"] = sorted({word(x["id"]) for x in links})
+            for link in links:
+                camp = link.get("campaign") if isinstance(link.get("campaign"), dict) else {}
+                st["meta"][word(link["id"])] = {
+                    "key": word(link.get("key")), "title": word(link.get("title"), 200),
+                    "owner": word(link.get("owner")), "channel": word(link.get("channel")),
+                    "campaign": word(camp.get("key")), "disabled": bool(link.get("disabled"))}
+            if len(st["meta"]) > SHORTLINKS_META_MAX:     # links that are gone leave first
+                live = set(st["listed"])
+                st["meta"] = {k: v for k, v in st["meta"].items() if k in live}
     for day in want:
         code, body = shortlinks_http(key, prov, "GET", f"stats?day={day}")
         if code != 200 or not isinstance(body, dict):
@@ -28612,6 +28665,7 @@ GUARD_EXPOSURE_SCOPE = "exposures"     # the counting name of the exposure zone
 GUARD_SCAN_FILE = os.path.join(APPS_DIR, "guard-scan.json")
 GUARD_SCAN_EVERY = 24 * 3600
 GUARD_PROBE_TIMEOUT = 3
+GUARD_INSTANCE_SECONDS = 60     # one instance's share of the daily scan
 GUARD_DENIED_FILE = os.path.join(DATA_DIR, "data", "identity", "guard-denied.json")
 
 
@@ -28683,16 +28737,47 @@ def guard_allow_set(name, category, allow, reason="", who="root"):
             else f"'{name}': {guard.CATEGORIES[category][1]} refused again at the gateway.")
 
 
+_LINETIME = None
+
+
+def _linetime():
+    """linetime from the twin's own directory -- one source for "a whole call
+    has one time", loaded by path as `_shortlinks_model` does."""
+    global _LINETIME
+    if _LINETIME is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("linetime", os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "services", "twin", "linetime.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _LINETIME = mod
+    return _LINETIME
+
+
+def app_http(ip, port, method, path, limit, timeout, body=None, headers=None):
+    """One call at an app's container -> (status, at most `limit` bytes).
+    `timeout` is the time of the WHOLE call: a socket's timeout counts from
+    byte to byte, and an app that answers in drops held the minute job
+    (CS 1379). Raises OSError/HTTPException like http.client."""
+    import http.client
+    with _linetime().bounded(timeout) as line:
+        c = http.client.HTTPConnection(ip, port, timeout=timeout)
+        try:
+            c.connect()
+            line.hold(c.sock)
+            c.request(method, path, body=body, headers=headers or {})
+            r = c.getresponse()
+            return r.status, r.read(limit)
+        finally:
+            c.close()
+
+
 def _guard_fetch(ip, port, path):
     import http.client
     try:
-        c = http.client.HTTPConnection(ip, port, timeout=GUARD_PROBE_TIMEOUT)
-        c.request("GET", path, headers={"User-Agent": "oaap-guard/1 (RFC-0084 self-check)",
-                                        "Accept": "*/*"})
-        r = c.getresponse()
-        body = r.read(guard.MAX_BODY)
-        c.close()
-        return r.status, body
+        return app_http(ip, port, "GET", path, guard.MAX_BODY, GUARD_PROBE_TIMEOUT,
+                        headers={"User-Agent": "oaap-guard/1 (RFC-0084 self-check)",
+                                 "Accept": "*/*"})
     except (OSError, http.client.HTTPException, ValueError):
         return None, b""
 
@@ -28700,16 +28785,8 @@ def _guard_fetch(ip, port, path):
 def _guard_fetch_via_gateway(container, port, path):
     """For an instance the host cannot reach (a closed network, RFC-0068):
     ask from inside the gateway, which sits on every app network."""
-    try:
-        r = subprocess.run(["docker", "exec", GATEWAY_CONTAINER, "wget", "-q", "-S", "-O", "-",
-                            "-T", str(GUARD_PROBE_TIMEOUT), f"http://{container}:{port}{path}"],
-                           capture_output=True, timeout=GUARD_PROBE_TIMEOUT + 5)
-    except (OSError, subprocess.TimeoutExpired):
-        return None, b""
-    m = re.search(rb"HTTP/\d\.\d (\d{3})", r.stderr or b"")
-    if not m:
-        return None, b""
-    return int(m.group(1)), (r.stdout or b"")[:guard.MAX_BODY]
+    st, body = _gateway_wget(f"http://{container}:{port}{path}", GUARD_PROBE_TIMEOUT, guard.MAX_BODY)
+    return st, body if st else b""
 
 
 def guard_scan_instance(name, inst):
@@ -28742,7 +28819,11 @@ def guard_scan_instance(name, inst):
     fallback = guard.signature(st, body)
     allowed = guard_allowed(name)
     paths = guard.probes_for([r.get("path") for r in inst.get("routes") or []])
+    end = time.monotonic() + GUARD_INSTANCE_SECONDS
     for path, cat, check in paths:
+        if time.monotonic() > end:
+            rec["error"] = "answers too slowly -- not every path was checked"
+            break
         st, body = fetch(path)
         why = guard.judge(path, check, st, body, fallback)
         if why:
@@ -42343,10 +42424,7 @@ def gate_issue_access(tid, name, label, days, who, secret_hash=None):
         "import json, os, sys, app as m\n"
         "a = json.loads(os.environ['OAAP_G_ARGS'])\n"
         "with m.users_rw() as users:\n"
-        "    n = 1\n"
-        "    while m.find_user(users, f\"gate-{a['name']}-{n}\"):\n"
-        "        n += 1\n"
-        "    p = f\"gate-{a['name']}-{n}\"[:40]\n"
+        "    p = m._gate_principal_name(users, a['name'])\n"
         "    users.append({'username': p, 'display_name': a['label'], 'password_hash': '',\n"
         "                  'kind': 'machine', 'roles': ['user'], 'groups': [],\n"
         "                  'tenant': a['tenant'], 'active': True})\n"

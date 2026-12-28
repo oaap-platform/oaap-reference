@@ -211,7 +211,7 @@ ok("off: Einstellung weg, Log, Sites folgen", okk and "shortlinks" not in saved[
 csrc = inspect.getsource(a._tenant_shortlinks_cli)
 ok("die Kommandozeile: show fuer alle, setzen nur als root", "geteuid() != 0" in csrc and 'want == "show"' in csrc)
 ok("die Kommandozeile kennt das Verb", '"shortlinks"])' in src_all and 'args.action == "shortlinks"' in src_all)
-asrc = inspect.getsource(a.shortlinks_ask)
+asrc = inspect.getsource(a.shortlinks_ask) + inspect.getsource(a._gateway_wget)
 ok("about fragt als Plattform, durch das Gateway, mit Frist",
    "X-OAAP-User: {SHORTLINKS_PRINCIPAL}" in asrc and "GATEWAY_CONTAINER" in asrc and '"-T"' in asrc)
 

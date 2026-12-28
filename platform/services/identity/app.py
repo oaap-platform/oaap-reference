@@ -3459,10 +3459,14 @@ def load_couplings():
 
 
 def _gate_principal_name(users, gate):
-    n = 1
-    while find_user(users, f"gate-{gate}-{n}"[:40]):
-        n += 1
-    return f"gate-{gate}-{n}"[:40]
+    """`gate-<gate>-<n>`, 40 characters at most: a long gate name is cut, never
+    the number -- a cut number gave the same name for every n, and the search
+    ended never, under the lock on all users (CS 1379)."""
+    for n in range(1, 10000):
+        name = f"gate-{gate}"[:40 - len(str(n)) - 1] + f"-{n}"
+        if not find_user(users, name):
+            return name
+    raise ValueError("this gate has too many accesses -- remove old ones first")
 
 
 def coupling_create(tid, gate, address, user, label, key_days, window_min, issuer,

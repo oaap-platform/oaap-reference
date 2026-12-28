@@ -456,7 +456,10 @@ def build(inp):
     for tid, summ in sorted((inp.get("campaigns") or {}).items()):
         if tid not in tenants:
             continue
-        nums, devs = campaigns_of(tid, summ, now)
+        try:
+            nums, devs = campaigns_of(tid, summ, now)
+        except (ValueError, TypeError, ArithmeticError, AttributeError):
+            continue       # one tenant's numbers never cost the others the picture
         deviations += devs
         if nums:
             camp_nums[tid] = dict(nums, label=tenants.get(tid, tid))

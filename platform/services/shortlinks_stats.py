@@ -33,6 +33,9 @@ DAYS = 90                 # D4: per day for 90 days ...
 WEEKS = 53                # ... then per week for a year
 SERIES = 30               # the chart in the portal: the last 30 days
 MAX_LINKS = 500           # links kept per day; beyond, not counted (a tenant's area)
+MAX_COUNT = 10 ** 12      # calls of one link and day
+MAX_TREE = 2000           # campaigns of one tenant
+MAX_DEPTH = 16            # levels of campaigns
 MAX_KEYS = 8              # referrer hosts / device classes kept per link and day
 TOP_LINKS = 5             # the weekly report's top links
 QUIET_MIN = 5             # a campaign with >= 5 calls the week before and none now is "quiet"
@@ -42,6 +45,20 @@ def empty(tid=""):
     return {"schema": SCHEMA, "tenant": tid, "days": {}, "weeks": {}, "tree": {},
             "meta": {}, "arrivals": {}, "pulled_through": "", "pulled_at": "", "tried_at": "",
             "error": ""}
+
+
+def count(value):
+    """A number the provider sent: 0 .. MAX_COUNT. Anything else is 0 -- the
+    provider is an app, and what it sends goes into sums, means and pages of
+    the whole node (CS 1379)."""
+    try:
+        return min(max(int(value or 0), 0), MAX_COUNT)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _word(value, n=120):
+    return str(value or "")[:n]
 
 
 def _arr_day(store, day):
@@ -100,7 +117,7 @@ def days_to_pull(pulled_through, yesterday, backfill):
 def _top(d):
     if not isinstance(d, dict):
         return {}
-    items = sorted(((str(k)[:120], int(v or 0)) for k, v in d.items() if str(k)),
+    items = sorted(((str(k)[:120], count(v)) for k, v in d.items() if str(k)),
                    key=lambda kv: (-kv[1], kv[0]))
     return dict(items[:MAX_KEYS])
 
@@ -108,12 +125,12 @@ def _top(d):
 def day_entry(stats_links, pulled_at=""):
     """One day from the provider's answer `links` -> {pulled, links}."""
     links = {}
-    for x in stats_links or []:
+    for x in stats_links if isinstance(stats_links, list) else []:
         if not isinstance(x, dict) or not x.get("id") or len(links) >= MAX_LINKS:
             continue
-        links[str(x["id"])] = {"c": int(x.get("calls") or 0), "v": int(x.get("visitors") or 0),
-                               "k": str(x.get("campaign") or ""),
-                               "ch": str(x.get("channel") or ""), "o": str(x.get("owner") or ""),
+        links[_word(x["id"])] = {"c": count(x.get("calls")), "v": count(x.get("visitors")),
+                               "k": _word(x.get("campaign")),
+                               "ch": _word(x.get("channel")), "o": _word(x.get("owner")),
                                "ref": _top(x.get("by_referer")), "dev": _top(x.get("by_class"))}
     return {"pulled": pulled_at, "links": links}
 
@@ -122,23 +139,24 @@ def tree_of(campaigns):
     """The provider's `GET campaigns` -> {key: {parent, title, ...}}; the
     parent is the key before the own one in `key_path`."""
     out = {}
-    for c in campaigns or []:
-        if not isinstance(c, dict) or not c.get("key"):
+    for c in campaigns if isinstance(campaigns, list) else []:
+        if not isinstance(c, dict) or not c.get("key") or len(out) >= MAX_TREE:
             continue
-        path = [str(k) for k in (c.get("key_path") or [c["key"]])]
-        out[str(c["key"])] = {"parent": path[-2] if len(path) > 1 else "",
+        path = c.get("key_path")
+        path = [_word(k) for k in (path if isinstance(path, list) and path else [c["key"]])[-MAX_DEPTH:]]
+        out[_word(c["key"])] = {"parent": path[-2] if len(path) > 1 else "",
                               "title": str(c.get("title") or c["key"])[:200],
                               "archived": bool(c.get("archived")),
-                              "starts_on": str(c.get("starts_on") or ""),
-                              "ends_on": str(c.get("ends_on") or ""),
-                              "depth": int(c.get("depth") or len(path))}
+                              "starts_on": _word(c.get("starts_on"), 40),
+                              "ends_on": _word(c.get("ends_on"), 40),
+                              "depth": min(max(count(c.get("depth")) or len(path), 1), MAX_DEPTH)}
     return out
 
 
 def ancestors(key, tree):
     """key and every campaign above it, nearest first; a loop ends it."""
     out, seen = [], set()
-    while key and key not in seen:
+    while key and key not in seen and len(out) < MAX_DEPTH:
         out.append(key)
         seen.add(key)
         key = (tree.get(key) or {}).get("parent") or ""
