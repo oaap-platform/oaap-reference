@@ -769,6 +769,10 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
+# The worker reads what tenants upload. Whatever one request makes it
+# take, half of the machine stays with everybody else (CS 1363).
+MemoryMax=50%
+MemorySwapMax=0
 Environment=OAAP_DATA_DIR=$OAAP_DATA_DIR
 # git needs HOME for root's .gitconfig/.git-credentials (private
 # package sources); systemd services get none by default

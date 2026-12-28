@@ -87,6 +87,41 @@ ok("es fasst nichts an, was es nicht vorfindet",
 ok("und es bricht den Update-Lauf nicht ab, wenn ein Schritt scheitert",
    "|| say" in update[update.find("run_migrations()"):][:600], "")
 
+print("\n=== die Speichergrenze des Arbeiters erreicht auch alte Knoten ===")
+# install.sh schreibt die Unit nur bei der Installation. Eine Zeile, die
+# nur dort steht, bekommt kein Knoten der Flotte (CS 1363).
+with open(os.path.join(HERE, "..", "install.sh"), encoding="utf-8") as f:
+    install = f.read()
+LIMIT = ["MemoryMax=50%", "MemorySwapMax=0"]
+ok("install.sh setzt sie für neue Knoten",
+   all(f"\n{line}\n" in install for line in LIMIT))
+start = migrate.index("# --- the deploy worker's memory limit")
+step = migrate[start:migrate.index("\n# --- ", start + 1)]
+if os.name == "posix":
+    import subprocess
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        unit = os.path.join(tmp, "oaap-deployd.service")
+        with open(unit, "w", encoding="utf-8") as f:
+            f.write("[Unit]\nDescription=x\n\n[Service]\nType=oneshot\n"
+                    "Environment=HOME=/root\nExecStart=/bin/true\n")
+        script = ("set -euo pipefail\nsay() { printf '%s\\n' \"$*\"; }\n"
+                  "systemctl() { echo \"RUF $*\"; }\nUNIT=" + unit + "\n" + step)
+        runs = [subprocess.run(["bash", "-c", script], capture_output=True,
+                               text=True) for _ in range(2)]
+        with open(unit, encoding="utf-8") as f:
+            lines = f.read().split("\n")
+    ok("der Schritt läuft durch", runs[0].returncode == 0, runs[0].stderr)
+    ok("beide Zeilen stehen im Abschnitt [Service]",
+       lines[lines.index("Type=oneshot") + 1:][:2] == LIMIT, str(lines))
+    ok("systemd liest die Unit neu", "RUF daemon-reload" in runs[0].stdout)
+    ok("der zweite Lauf ändert nichts und sagt nichts",
+       runs[1].returncode == 0 and runs[1].stdout == ""
+       and sum(line.startswith("Memory") for line in lines) == 2,
+       runs[1].stdout)
+else:
+    ok("der Schritt nennt beide Zeilen", all(line in step for line in LIMIT))
+
 print("\n=== was ein Container beim Neuerzeugen verliert, muss zurückkommen ===")
 # Derselbe Fehlertyp wie oben, gefunden auf oaapx01 am 2026-08-24:
 # `oaap app link add ai-gateway ollama` legte das Netz an und hängte

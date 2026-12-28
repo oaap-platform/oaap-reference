@@ -77,6 +77,11 @@ for label, data in (
         ("ohne cohort.yaml", build_zip([("seeds/a", "x")])),
         ("kein ZIP", b"das ist kein zip")):
     ok(f"abgelehnt: {label}", m.archive_problem(data)[0] == "bad", m.archive_problem(data))
+for method in (zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", method) as z:
+        z.writestr("cohort.yaml", "x")
+    ok(f"abgelehnt: Verfahren {method}", "compression" in m.archive_problem(buf.getvalue())[1])
 if os.sep == "/":   # zipfile turns a backslash into "/" on Windows, on read and on write
     ok("abgelehnt: Backslash", m.archive_problem(
         build_zip([("cohort.yaml", "x"), ("a\\b", "x")]))[0] == "bad")

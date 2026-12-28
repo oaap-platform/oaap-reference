@@ -93,6 +93,9 @@ def archive_problem(data):
             return "bad", f"entry '{n}' is a link or a special file"
         if i.flag_bits & 0x1:
             return "bad", f"entry '{n}' is encrypted"
+        # the same two as own_content.ZIP_METHODS (CS 1363)
+        if i.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            return "bad", f"entry '{n}' uses a compression this node does not read (use deflate)"
         total += i.file_size
         if total > MAX_UNPACKED:
             return "too_large", "more than 512 MiB when unpacked"

@@ -285,11 +285,23 @@ good, msg, _ = lade(zipped())
 ok("KÖDER die Kennung trägt schon ein eigener Inhalt: nichts vom Paket bleibt", not good and "p-boden" in msg
    and {c["id"] for c in oc.listing(a.own_content_root("t-zwei"))} == {"p-boden"} and not oc.packages(a.own_content_root("t-zwei")), msg)
 job("content-delete", id="p-boden", **Z)
+
+
+def other_method(method):
+    """CS 1363: diese Verfahren entpackt Python bis 3.13.17 ohne Grenze in den Speicher."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(zipped())) as src, zipfile.ZipFile(buf, "w", method) as z:
+        for n in src.namelist():
+            z.writestr(n, src.read(n))
+    return buf.getvalue()
+
+
 LINK = zipfile.ZipInfo("content/09.json")
 LINK.external_attr = 0o120777 << 16
 for label, raw, want in (
         ("mit eigenem Rezept", zipped({"setup/x.json": "{}"}), "gehört nicht"), ("Pfad nach außen", zipped({"content/../../x.json": "{}"}), "gehört nicht"),
         ("Rückstrich", zipped({"content/..\\x.json": "{}"}), "gehört nicht"), ("Verknüpfung", zipped(raw=[(LINK, "/etc/passwd")]), "Verknüpfung"),
+        ("mit bzip2 gepackt", other_method(zipfile.ZIP_BZIP2), "Verfahren"), ("mit LZMA gepackt", other_method(zipfile.ZIP_LZMA), "Verfahren"),
         ("ohne Kopf", zipped({"oaap-content.json": None}), "fehlt"), ("kaputt", b"PK\x03\x04" + b"x" * 40, "nicht lesbar"),
         ("Bombe", zipped({"content/03.json": "0" * (30 * 1024 * 1024)}), "größer"), ("kein Inhalt", zipped({"content/01-flow.json": None, "content/02-prozess.json": None}), "keinen Inhalt"),
         ("Kennwort", zipped({"content/01-flow.json": json.dumps(PFLOW).replace("return null;", f"password='{KENNWORT}'")}), "Rechnen"),

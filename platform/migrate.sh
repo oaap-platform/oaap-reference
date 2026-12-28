@@ -51,6 +51,21 @@ if [ -f "$UNIT" ] && ! grep -q '^StartLimitIntervalSec=' "$UNIT"; then
   fi
 fi
 
+# --- the deploy worker's memory limit (CS 1363) ---
+# The worker reads what tenants upload, and it does so as root on the
+# host. Without a limit one request can take the memory of the whole
+# node. Same two lines as in install.sh.
+if [ -f "$UNIT" ] && ! grep -q '^MemoryMax=' "$UNIT"; then
+  say ""
+  say "Limiting the deploy worker to half of the memory ..."
+  if sed -i '/^Type=oneshot/a MemoryMax=50%\nMemorySwapMax=0' "$UNIT"; then
+    systemctl daemon-reload || true
+    say "  Done."
+  else
+    say "  WARNING: could not update $UNIT."
+  fi
+fi
+
 # --- key for identity's internal API (RFC-0015 addendum A4) ---
 # Existing installations have no INTERNAL_API_KEY in their .env, and
 # identity fails closed without one — so this step must run, and it must

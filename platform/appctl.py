@@ -48150,6 +48150,10 @@ def extract_artifact(zip_path, dest):
             target = os.path.abspath(os.path.join(dest, entry))
             if target != dest and not target.startswith(dest + os.sep):
                 raise ArtifactRejected(f"path escapes the package root: {entry}")
+            if zi.compress_type not in own_content.ZIP_METHODS:
+                raise ArtifactRejected(
+                    f"entry uses a compression this node does not read: {entry} "
+                    "-- pack the archive with deflate")
             if zi.is_dir():
                 os.makedirs(target, exist_ok=True)
                 continue

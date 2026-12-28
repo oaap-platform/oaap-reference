@@ -300,6 +300,11 @@ def _member(z, info, limit):
     return data if len(data) <= limit else None
 
 
+# Python bounds one read of a member for deflate only (before 3.13.18 and 3.12.16):
+# 374 bytes of bzip2 took 600 MB of the worker's memory (CS 1363).
+ZIP_METHODS = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+
+
 def _pack_names(z):
     """-> ({name inside the package: entry}, sentence)."""
     infos = [i for i in z.infolist() if not i.is_dir()]
@@ -311,6 +316,8 @@ def _pack_names(z):
     out = {}
     for i in infos:
         n = i.filename[len(root):]
+        if i.compress_type not in ZIP_METHODS:
+            return None, "Das ZIP ist mit einem Verfahren gepackt, das hier nicht geht. Bitte normal packen (Deflate)."
         if i.flag_bits & 1 or (i.external_attr >> 28) == 0xA:
             return None, "Verschlüsselte Dateien und Verknüpfungen nimmt ein Inhaltspaket nicht an."
         if n in out:

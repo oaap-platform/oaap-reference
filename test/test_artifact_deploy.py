@@ -111,6 +111,18 @@ try:
 except m.ArtifactRejected as e:
     check("decompression bomb refused", "expands" in str(e), e)
 
+for method, name in ((zipfile.ZIP_BZIP2, "bzip2"), (zipfile.ZIP_LZMA, "lzma")):
+    p = os.path.join(tmp, name + ".zip")
+    with zipfile.ZipFile(p, "w", method) as z:
+        z.writestr("big", b"\0" * 1024)
+    out = tempfile.mkdtemp()
+    try:
+        m.extract_artifact(p, out)
+        check(f"{name} refused before it is unpacked (CS 1363)", False, "was accepted")
+    except m.ArtifactRejected as e:
+        check(f"{name} refused before it is unpacked (CS 1363)",
+              "deflate" in str(e) and not os.path.exists(os.path.join(out, "big")), e)
+
 print("\n-- package root")
 d = tempfile.mkdtemp()
 m.extract_artifact(zip_with({"proj/oaap-app.yaml": MANIFEST},
