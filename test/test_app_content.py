@@ -315,7 +315,7 @@ ok("zweiter Lauf: alles vorhanden", [x["verdict"] for x in P["rows"]] == ["prese
 
 print("=== neuer Stand, geänderter Reiter ===")
 key = ("kunde-flows", "content", "halle-boden@i-h1")
-put("content", "halle-boden.json", dict(BODEN, version="1.1.0"))
+put("content", "halle-boden.json", dict(BODEN, version="99.0.0"))
 a.app_content_publish_instance("kunde-halle", a.load_registry()["instances"]["kunde-halle"], pkg)
 P = a.tenant_recipe_preview("halle-einrichten", "kunde", GIVEN, "kim", "tenant_admin", actor_tid="t-kunde")
 ok("nach einem Update der App ist der Flow „noch einzurichten“, von selbst geschah nichts",
