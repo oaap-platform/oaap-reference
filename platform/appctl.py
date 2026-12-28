@@ -7702,6 +7702,46 @@ def _state_save(path, mine, pick=lambda d: d, wrap=lambda d: d, depth=1,
             mine.text = text
 
 
+_WORK_LOCKS = {}
+
+
+@contextlib.contextmanager
+def _work_lock(name, wait=None):
+    """One at a time for an ACT that takes seconds (docker, identity) -- the
+    registry's lock is for files and held for milliseconds. Taken before
+    that one, never inside it. `wait`: give up after so many seconds and
+    yield False; without it, wait."""
+    held = _WORK_LOCKS.get(name, 0)
+    fd, got = None, True
+    if not held:
+        os.makedirs(APPS_DIR, exist_ok=True)
+        try:
+            import fcntl
+            fd = os.open(os.path.join(APPS_DIR, "work-" + hashlib.sha256(
+                name.encode()).hexdigest()[:12] + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+            until = time.monotonic() + (wait or 0)
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait is None else fcntl.LOCK_NB))
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= until:
+                        got = False
+                        break
+                    time.sleep(0.2)
+        except ImportError:               # a desk without fcntl (the tests)
+            pass
+    if got:
+        _WORK_LOCKS[name] = held + 1
+    try:
+        yield got
+    finally:
+        if got:
+            _WORK_LOCKS[name] = held
+        if fd is not None:
+            os.close(fd)
+
+
 def _process_mark(pid):
     """When this process started, '' when there is none: a pid alone is reused."""
     try:
@@ -31502,14 +31542,20 @@ def stack_expose(project, name, service, port, access="tenant", roles=(),
     if why:
         raise stacks.StackRefused("Nicht freigegeben: Ein Container in diesem Netz trägt den vollen Namen eines "
                                   f"Dienstes aus einem anderen Netz ({why})")
-    connect_gateway(net)
     exp = {"name": name, "service": service, "container": fs["services"][service]["container"],
            "port": port, "network": net, "access": access, "roles": roles,
            "identity": bool(identity), "made": _iso_now(), "by": who}
     if own:
         exp["addresses"] = own
-    rec.setdefault("exposures", []).append(exp)
-    save_stacks(st)
+    with _work_lock("stacks"):
+        now = load_stacks()
+        if project not in now:
+            raise stacks.StackRefused(f"'{project}' ist nicht übernommen")
+        if stack_name_taken(tid, name):
+            raise stacks.StackRefused(name_taken_msg(name))
+        connect_gateway(net)
+        rec.setdefault("exposures", []).append(exp)
+        save_stacks(st)
     write_stacks_caddy()
     reload_gateway()
     write_stacks_view()
@@ -31532,9 +31578,10 @@ def stack_unexpose(project, name, who="root", role="root"):
     if not gone:
         raise stacks.StackRefused(f"'{project}' hat keine Freigabe '{name}'")
     rec["exposures"] = keep
-    save_stacks(st)
-    for e in gone:
-        _gateway_leave(e.get("network"), st)
+    with _work_lock("stacks"):      # the minute's healing must not join it again
+        save_stacks(st)
+        for e in gone:
+            _gateway_leave(e.get("network"), st)
     write_stacks_caddy()
     reload_gateway()
     write_stacks_view()
@@ -31550,9 +31597,10 @@ def stack_retire(project, who="root", role="root"):
     rec = st.pop(project, None)
     if rec is None:
         raise stacks.StackRefused(f"'{project}' ist nicht übernommen")
-    save_stacks(st)
-    for e in rec.get("exposures") or []:
-        _gateway_leave(e.get("network"), st)
+    with _work_lock("stacks"):
+        save_stacks(st)
+        for e in rec.get("exposures") or []:
+            _gateway_leave(e.get("network"), st)
     # stage 5: a stack no longer adopted keeps no way into its network
     for aid, a_ in list(load_access().items()):
         if a_.get("instance") == stacks.access_key(project):
@@ -31587,8 +31635,13 @@ def stacks_heal():
             net = stacks.stack_network(fs, e["service"])
             cont = fs["services"][e["service"]]["container"]
             if net and GATEWAY_CONTAINER not in network_members(net):
-                if not connect_gateway(net):
-                    joined.append((key, e["name"], net))
+                with _work_lock("stacks"):
+                    # closed since this run read the file: no way in any more
+                    if not any(x.get("name") == e["name"] for x in
+                               (load_stacks().get(key) or {}).get("exposures") or []):
+                        continue
+                    if not connect_gateway(net):
+                        joined.append((key, e["name"], net))
             elif net and forged_in(net, allc):
                 # 0.1.556: a container that came later may carry such a name too
                 subprocess.run(["docker", "network", "disconnect", net, GATEWAY_CONTAINER],
@@ -42892,13 +42945,19 @@ def identity_user_create(body):
         body, _operator_name())
 
 
-def identity_user_delete(username):
+def identity_user_delete(username, due=""):
+    """Delete a person. With `due` (the sweep) only while their deletion
+    date is still at or before it, judged under identity's own lock."""
     return _identity_user_call(
         "with m.users_rw() as users:\n"
-        "    res = m._delete_user(a['username'], users,\n"
-        "                         os.environ['OAAP_U_ACTOR'], 'server_admin', '')\n"
+        "    u = m.find_user(users, a['username'])\n"
+        "    if a['due'] and u and not (u.get('delete_at') and u['delete_at'] <= a['due']):\n"
+        "        res = {'error': 'the date was moved meanwhile'}, 412\n"
+        "    else:\n"
+        "        res = m._delete_user(a['username'], users,\n"
+        "                             os.environ['OAAP_U_ACTOR'], 'server_admin', '')\n"
         "body, code = res if isinstance(res, tuple) else (res, 200)",
-        {"username": username}, _operator_name())
+        {"username": username, "due": due}, _operator_name())
 
 
 def identity_user_schedule(username, dates):
@@ -43005,14 +43064,18 @@ def identity_user_dates(usernames):
     return {k: tuple(v) for k, v in json.loads(out.strip().splitlines()[-1]).items()}
 
 
-def identity_user_deactivate(username):
+def identity_user_deactivate(username, due):
     """Deactivate a person and clear the date that did it: it fired, and a
-    trainer who reactivates them by hand must not be overruled tomorrow."""
+    trainer who reactivates them by hand must not be overruled tomorrow.
+    Judged at the record itself: a date moved past `due` since the sweep
+    read it answers 412 and nothing happens."""
     return _identity_user_call(
         "with m.users_rw() as users:\n"
         "    u = m.find_user(users, a['username'])\n"
         "    if not u:\n"
         "        body, code = {'error': 'Benutzer nicht gefunden.'}, 404\n"
+        "    elif not (u.get('deactivate_at') and u['deactivate_at'] <= a['due']):\n"
+        "        body, code = {'error': 'the date was moved meanwhile'}, 412\n"
         "    else:\n"
         "        b = {'roles': u['roles'], 'groups': u['groups'],\n"
         "             'email': u.get('email', ''), 'active': False,\n"
@@ -43022,7 +43085,7 @@ def identity_user_deactivate(username):
         "        res = m._update_user(a['username'], b, users,\n"
         "                             os.environ['OAAP_U_ACTOR'], 'server_admin', '')\n"
         "        body, code = res if isinstance(res, tuple) else (res, 200)",
-        {"username": username}, "cohort sweep")
+        {"username": username, "due": due}, "cohort sweep")
 
 
 def identity_user_set_active(username, active):
@@ -43487,6 +43550,29 @@ def find_cohort(name, tenant_label=""):
     if len(hits) > 1:
         die(f"more than one tenant has a cohort '{name}' -- add --tenant")
     return hits[0]
+
+
+COHORT_SWEEP_WAIT = 60
+COHORT_CMD_WAIT = 30
+
+
+def _cohort_lock(tid, name, wait=None):
+    """One act on a cohort at a time: extending moves the template, the
+    people's dates and the record, and the daily sweep reads all three."""
+    return _work_lock(f"cohort:{tid}:{name}", wait)
+
+
+def _cohort_alone(fn):
+    """The command, alone on its cohort; it reads the record itself."""
+    def alone(args, *a, **k):
+        rec = find_cohort(args.target, args.tenant)
+        with _cohort_lock(rec["tenant"], rec["name"], COHORT_CMD_WAIT) as mine:
+            if not mine:             # said, not waited for: the job worker is one
+                die(f"cohort '{rec['name']}' is being changed right now -- "
+                    "nothing was done, try again when that is finished")
+            return fn(args, *a, **k)
+    alone.__name__, alone.__doc__ = fn.__name__, fn.__doc__
+    return alone
 
 
 def _cohort_template(rec):
@@ -43973,6 +44059,7 @@ def _cohort_create(args):
           "a new password.")
 
 
+@_cohort_alone
 def _cohort_add(args):
     rec = find_cohort(args.target, args.tenant)
     if not rec.get("complete"):
@@ -44029,6 +44116,7 @@ def _confirm_word(word, args, what):
         die("not confirmed -- nothing was changed")
 
 
+@_cohort_alone
 def _cohort_reset(args):
     rec = find_cohort(args.target, args.tenant)
     if not args.seat or args.seat not in (rec.get("seats") or {}):
@@ -44125,6 +44213,7 @@ def _cohort_list(args):
     _cohort_table(rec)
 
 
+@_cohort_alone
 def _cohort_power(args, start):
     rec = find_cohort(args.target, args.tenant)
     reg = load_registry()
@@ -44141,6 +44230,7 @@ def _cohort_power(args, start):
     _cohort_table(rec)
 
 
+@_cohort_alone
 def _cohort_extend(args):
     """Move `lifetime.ends` later (RFC-0046 5): the course overran.
 
@@ -44408,6 +44498,7 @@ def _cohort_purge_left_behind(rec, key):
     print(f"  {key}: no data left behind to delete")
 
 
+@_cohort_alone
 def _cohort_remove(args):
     rec = find_cohort(args.target, args.tenant)
     if args.seat and args.seat not in (rec.get("seats") or {}):
@@ -44568,11 +44659,20 @@ def cohort_sweep(now=None, dry=False):
         ends = tpl["lifetime"]["ends"]
         if ends and cohort.parse_date(ends) < today and not rec.get("ended"):
             if not dry:
-                if not rec.get("stopped"):
-                    _cohort_stop_containers(rec)
-                rec["stopped"] = True
-                rec["ended"] = ends
-                save_cohort(rec)
+                with _cohort_lock(rec["tenant"], rec["name"], COHORT_SWEEP_WAIT) as alone:
+                    if not alone:
+                        out.append((rec["name"], "somebody is working on it -- tomorrow"))
+                        continue
+                    # read again, alone: extended or removed in the meantime?
+                    rec = load_cohort(rec["tenant"], rec["name"])
+                    if not rec or rec.get("ended") or \
+                            _cohort_template(rec)[0]["lifetime"]["ends"] != ends:
+                        continue
+                    if not rec.get("stopped"):
+                        _cohort_stop_containers(rec)
+                    rec["stopped"] = True
+                    rec["ended"] = ends
+                    save_cohort(rec)
             note("cohort.end", rec["tenant"], rec["name"],
                  f"cohort '{rec['name']}' ended {ends}: instances stopped, "
                  "nothing deleted")
@@ -44580,10 +44680,13 @@ def cohort_sweep(now=None, dry=False):
     seat_of = {}
     for rec in recs:
         for sid, seat in (rec.get("seats") or {}).items():
-            seat_of[seat["user"]] = (rec, sid)
-    for u in identity_users_due(now_iso):
+            seat_of[seat["user"]] = (rec["tenant"], rec["name"], sid)
+
+    def moved(subject, name):
+        out.append((subject, f"user {name}: the date was moved meanwhile -- left alone"))
+
+    def person(u, rec, sid):
         name = u["username"]
-        rec, sid = seat_of.get(name, (None, None))
         subject = f"{rec['name']}/{sid}" if rec else name
         deleting = bool(u["delete_at"] and u["delete_at"] <= now_iso)
         # A deactivation that has come is carried out even when the
@@ -44593,7 +44696,9 @@ def cohort_sweep(now=None, dry=False):
                 note("cohort.sweep", u["tenant"], subject,
                      f"user {name} would be deactivated ({u['deactivate_at'][:10]})")
             else:
-                code, res = identity_user_deactivate(name)
+                code, res = identity_user_deactivate(name, now_iso)
+                if code == 412:
+                    return moved(subject, name)
                 note("cohort.sweep", u["tenant"], subject,
                      f"user {name} deactivated (date {u['deactivate_at'][:10]})"
                      if code == 200 else
@@ -44615,12 +44720,14 @@ def cohort_sweep(now=None, dry=False):
                 else:
                     out.append((subject, f"user {name}: deletion waits for "
                                 f"removal of {len(alive)} instance(s)"))
-                continue
+                return
             if dry:
                 note("cohort.sweep", u["tenant"], subject,
                      f"user {name} would be deleted ({u['delete_at'][:10]})")
-                continue
-            code, res = identity_user_delete(name)
+                return
+            code, res = identity_user_delete(name, now_iso)
+            if code == 412:
+                return moved(subject, name)
             if code == 200:
                 notes = _sweep_notes()
                 if notes.pop(name, None) is not None:
@@ -44640,6 +44747,22 @@ def cohort_sweep(now=None, dry=False):
                          f"user {name} NOT deleted -- {why}")
                 else:
                     out.append((subject, f"user {name} NOT deleted -- {why}"))
+
+    busy = set()                   # waited for once, not once per seat
+    for u in identity_users_due(now_iso):
+        tid, cname, sid = seat_of.get(u["username"], ("", "", ""))
+        if not cname:
+            person(u, None, None)
+            continue
+        wait = 0 if dry or (tid, cname) in busy else COHORT_SWEEP_WAIT
+        with _cohort_lock(tid, cname, wait) as alone:
+            if not alone:
+                busy.add((tid, cname))
+                out.append((f"{cname}/{sid}", "somebody is working on it -- tomorrow"))
+                continue
+            rec = load_cohort(tid, cname)      # as it is now, not as the run began
+            seat = ((rec or {}).get("seats") or {}).get(sid) or {}
+            person(u, *((rec, sid) if seat.get("user") == u["username"] else (None, None)))
     return out
 
 

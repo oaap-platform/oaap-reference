@@ -307,7 +307,7 @@ def fake_create_user(body):
 
 
 a.identity_user_create = fake_create_user
-a.identity_user_delete = lambda username: (DELETED.append(username), (200, {}))[1]
+a.identity_user_delete = lambda username, due="": (DELETED.append(username), (200, {}))[1]
 
 MANIFEST = {"app": {"id": "code-server"},
             "config": [{"key": "IDE_EXTENSIONS", "multiline": True},
@@ -705,13 +705,17 @@ def due(now_iso):
             or (u["deactivate_at"] and u["deactivate_at"] <= now_iso and u["active"])]
 
 
-def sweep_deactivate(username):
+def sweep_deactivate(username, due):
+    if not USERDB[username]["deactivate_at"] or USERDB[username]["deactivate_at"] > due:
+        return 412, {"error": "the date was moved meanwhile"}
     USERDB[username]["active"] = False
     USERDB[username]["deactivate_at"] = ""
     return 200, {"ok": True}
 
 
-def sweep_delete(username):
+def sweep_delete(username, due=""):
+    if due and not (USERDB[username]["delete_at"] and USERDB[username]["delete_at"] <= due):
+        return 412, {"error": "the date was moved meanwhile"}
     if username in REFUSE:
         return 409, {"error": "der letzte tenant_admin"}
     DELETED.append(username)
@@ -827,6 +831,48 @@ USERDB["solo2"] = {"tenant": TID, "active": True, "deactivate_at": "",
 sw = sweep(3000, 2, 1)
 ok("Termine auch ausserhalb einer Kohorte: der Lauf handelt (deaktivieren, loeschen)",
    USERDB["solo"]["active"] is False and "solo2" not in USERDB, sw)
+
+print("")
+print("Waehrend der Lauf laeuft, verlaengert jemand den Kurs (0.1.580)")
+USERDB["spaet"] = {"tenant": TID, "active": True, "deactivate_at": "",
+                   "delete_at": "2999-01-01T00:00:00Z", "reason": ""}
+USERDB["spaet2"] = dict(USERDB["spaet"], deactivate_at="2999-01-01T00:00:00Z", delete_at="")
+
+
+def due_then_moved(now_iso):
+    got = due(now_iso)
+    USERDB["spaet"]["delete_at"] = USERDB["spaet2"]["deactivate_at"] = "3999-01-01T00:00:00Z"
+    return got
+
+
+a.identity_users_due = due_then_moved
+sw = sweep(3000, 2, 2)
+a.identity_users_due = due
+ok("ein inzwischen verschobener Termin loescht und sperrt niemanden",
+   "spaet" in USERDB and USERDB["spaet2"]["active"]
+   and sum("moved meanwhile" in t for _s, t in sw) == 2, sw)
+_tpl, _calls = a._cohort_template, []
+
+
+def tpl_extended(rec):
+    """The first look finds the old end, the one alone on the cohort the new."""
+    t, d_ = _tpl(rec)
+    if rec["name"] == "kurs-sweep":
+        _calls.append(1)
+        t = dict(t, lifetime=dict(t["lifetime"], ends="2999-10-24" if len(_calls) == 1 else "3500-01-01"))
+    return t, d_
+
+
+_r = a.load_cohort(TID, "kurs-sweep")
+_r.pop("ended", None); _r["stopped"] = False; a.save_cohort(_r)
+a._cohort_template = tpl_extended
+sw = sweep(3000, 2, 3)
+a._cohort_template = _tpl
+ok("ein inzwischen verlaengerter Kurs wird nicht gestoppt",
+   not stops() and not a.load_cohort(TID, "kurs-sweep").get("ended")
+   and not any("ended" in t for _s, t in sw), sw)
+_r = a.load_cohort(TID, "kurs-sweep"); _r["ended"] = "2999-10-24"; a.save_cohort(_r)
+USERDB.pop("spaet"); USERDB.pop("spaet2")
 
 # ------------------------------------------------ das Ende verschieben (extend)
 print("")
@@ -1118,7 +1164,7 @@ ok("einen Platz entfernen: ein Satz, der Platz ist weg, die anderen bleiben",
    and seats_[0] not in a.load_cohort(TID, "kurs-api")["seats"]
    and seats_[1] in a.load_cohort(TID, "kurs-api")["seats"], msg)
 _del = a.identity_user_delete
-a.identity_user_delete = lambda u: (409, {"error": "last tenant admin"})
+a.identity_user_delete = lambda u, due="": (409, {"error": "last tenant admin"})
 ok_, msg, _r = job("remove-seat", {"cohort": "kurs-api", "seat": seats_[1], "confirm": "kurs-api",
                                    "users": True})
 a.identity_user_delete = _del

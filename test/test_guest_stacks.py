@@ -220,6 +220,25 @@ ok("das Gateway tritt dem NEUEN Netz bei, der Eintrag folgt",
    ("gast", "gastweb", "gast_new") in joined
    and a.load_stacks()["gast"]["exposures"][0]["network"] == "gast_new", joined)
 ok("ohne Änderung tut die nächste Minute nichts", a.stacks_heal() == [])
+_all, _keep = a.docker_inspect_all, [dict(x) for x in a.load_stacks()["gast"]["exposures"]]
+DOCKER["members"]["gast_new"].discard(a.GATEWAY_CONTAINER)
+
+
+def closed_meanwhile():
+    """Everything is closed after the healing read its file."""
+    s_ = a.load_stacks()
+    s_["gast"]["exposures"] = []
+    a.save_stacks(s_)
+    return _all()
+
+
+a.docker_inspect_all = closed_meanwhile
+joined = a.stacks_heal()
+a.docker_inspect_all = _all
+ok("im selben Moment zurückgenommen: das Gateway kehrt nicht zurück (0.1.580)",
+   joined == [] and a.GATEWAY_CONTAINER not in DOCKER["members"]["gast_new"]
+   and a.load_stacks()["gast"]["exposures"] == [], (joined, DOCKER["members"]))
+_s = a.load_stacks(); _s["gast"]["exposures"] = _keep; a.save_stacks(_s); a.stacks_heal()
 
 print("\n--- Zurücknehmen")
 a.stack_unexpose("gast", "offen", who="anna", role="server_admin")

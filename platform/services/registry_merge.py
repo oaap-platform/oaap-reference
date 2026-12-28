@@ -43,6 +43,26 @@ def loaded(doc):
     return reg
 
 
+# Lists that are switches: every act puts one entry in or takes one out, so
+# two acts at once are both meant (0.1.580: a right taken from an app came
+# back because another one was given in the same moment). Everything under
+# `granted` is one too. Any other list is ONE decision -- the groups an app
+# is shown to -- and a union of two would be nobody's.
+SWITCHES = {"tenant_admin_may", "app_templates_blocked", "aliases", "instance_rights",
+            "links", "disk_grants"}
+
+
+def _switches(base, mine, now):
+    """My entries put in and taken out, on top of what is there now."""
+    b = [] if base is _NO else base
+    out = [x for x in now if x in mine or x not in b]
+    out += [x for x in mine if x not in b and x not in now]
+    if all(isinstance(x, str) for x in [*mine, *now]) \
+            and mine == sorted(mine) and now == sorted(now):
+        out.sort()
+    return out
+
+
 def _ident(rows):
     """{identity: row} of a list of records, or None when it is not one."""
     for f in ("id", "slug", "host", "name", "label"):
@@ -53,7 +73,7 @@ def _ident(rows):
     return None
 
 
-def three(base, mine, now, rows=False):
+def three(base, mine, now, rows=False, switch=False):
     """One value. _NO stands for 'not there'. `rows`: a list of records
     (each with an id, slug, name ...) is merged record by record, and a
     part somebody else took away stays away. Not for the registry, where
@@ -62,11 +82,15 @@ def three(base, mine, now, rows=False):
         return now
     if mine is not _NO and base is not _NO and mine == base:
         return now
+    if switch and isinstance(mine, list) and isinstance(now, list) \
+            and (base is _NO or isinstance(base, list)):
+        return _switches(base, mine, now)
     if isinstance(mine, dict) and isinstance(now, dict):
         b = base if isinstance(base, dict) else {}
         out = {}
         for k in [*now, *(k for k in mine if k not in now)]:
-            v = three(b.get(k, _NO), mine.get(k, _NO), now.get(k, _NO), rows)
+            v = three(b.get(k, _NO), mine.get(k, _NO), now.get(k, _NO), rows,
+                      "granted" if "granted" in (switch, k) else k in SWITCHES)
             if v is not _NO:
                 out[k] = v
         return out

@@ -427,7 +427,12 @@ ok("eine Deaktivierung zaehlt nur fuer jemanden, der noch aktiv ist",
    "lauf-c" not in due, sorted(due))
 ok("die Antwort nennt den Mandanten (fuers Protokoll)",
    due["lauf-a"]["tenant"] == "t-schule", due["lauf-a"])
-code, res = appctl.identity_user_deactivate("lauf-a")
+code, res = appctl.identity_user_deactivate("lauf-a", "2020-01-01T00:00:00Z")
+ok("ist der Termin inzwischen verschoben, passiert nichts (412)",
+   code == 412 and users_of()["lauf-a"]["active"], (code, res))
+code, res = appctl.identity_user_delete("lauf-b", "2020-04-01T00:00:00Z")
+ok("... auch keine Loeschung", code == 412 and "lauf-b" in users_of(), (code, res))
+code, res = appctl.identity_user_deactivate("lauf-a", "2020-02-01T00:00:00Z")
 u = users_of()["lauf-a"]
 ok("deaktivieren: aus, Datum weg, Loeschtermin und Gruppen bleiben",
    code == 200 and u["active"] is False and u["deactivate_at"] == ""
@@ -439,7 +444,7 @@ ok("das Protokoll nennt den Lauf als Handelnden",
 due = {x["username"] for x in appctl.identity_users_due("2020-04-01T00:00:00Z")}
 ok("die Loeschung ist danach noch faellig, die Deaktivierung nicht",
    "lauf-a" in due and "lauf-c" not in due, sorted(due))
-code, res = appctl.identity_user_deactivate("gibt-es-nicht")
+code, res = appctl.identity_user_deactivate("gibt-es-nicht", "2020-04-01T00:00:00Z")
 ok("ein unbekannter Benutzer ist ein 404", code == 404, (code, res))
 dates = appctl.identity_user_dates(["lauf-a", "lauf-b", "gibt-es-nicht"])
 ok("die Termine lesen: nur wer es gibt, mit beiden Terminen",

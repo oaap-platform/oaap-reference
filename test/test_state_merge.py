@@ -44,6 +44,16 @@ T = lambda *s: {"o": {"teams": [{"slug": x, "n": n} for x, n in s]}}  # noqa: E7
 ok("lists of records: two teams at once", [x["slug"] for x in rm.store(T(("a", 1)), T(("a", 1), ("b", 1)), T(("a", 2), ("c", 1)), 1)["o"]["teams"]] == ["a", "c", "b"])
 ok("lists of words: the later one, never a mixture", rm.store({"a": {"g": []}}, {"a": {"g": ["x"]}}, {"a": {"g": ["y"]}}, 1) == {"a": {"g": ["x"]}})
 
+W = lambda k, *w: {"t": {k: list(w)}}  # noqa: E731
+ok("a list of switches: one right taken, another given at once",
+   rm.store(W("tenant_admin_may", "a", "b"), W("tenant_admin_may", "b"), W("tenant_admin_may", "a", "b", "c"), 1) == W("tenant_admin_may", "b", "c")
+   and rm.store(W("tenant_admin_may", "a", "b"), W("tenant_admin_may", "a", "b", "c"), W("tenant_admin_may", "b"), 1) == W("tenant_admin_may", "b", "c"))
+G = lambda *w: {"instances": {"x": {"granted": {"mcp": {"reads": list(w)}}, "visibility": {"groups": list(w)}}}}  # noqa: E731
+g = rm.merge(G("a", "b"), G("a"), G("a", "b", "c"))["instances"]["x"]
+ok("an app's rights are switches, the groups it is shown to are one decision",
+   g["granted"]["mcp"]["reads"] == ["a", "c"] and g["visibility"]["groups"] == ["a"], g)
+ok("the first switch thrown by both", rm.store({"t": {}}, W("tenant_admin_may", "a"), W("tenant_admin_may", "b"), 1) == W("tenant_admin_may", "a", "b"))
+
 TMP = tempfile.mkdtemp(); os.environ["OAAP_DATA_DIR"] = TMP
 spec = importlib.util.spec_from_file_location("appctl_state", os.path.join(PLAT, "appctl.py"))
 a = importlib.util.module_from_spec(spec); spec.loader.exec_module(a); os.makedirs(a.APPS_DIR, exist_ok=True)
@@ -155,6 +165,21 @@ if hasattr(os, "fork"):
     ok("a single-use grant is spent once", all(x + y == 1 for x, y in zip(*g)), sum(x + y == 2 for x, y in zip(*g)))
     par(*[lambda: quiet(a.tenant_create, "twice")] * 4)
     ok("one label at once: one tenant", sum(x["label"] == "twice" for x in a.load_tenants().values()) == 1)
+    a.TENANT_ADMIN_MAY = {"one": "x", "two": "y"}; may = ["one", "two"]; keep = a.default_tenant_id; a.default_tenant_id = lambda *x: IDS[7]
+    lost, bar = 0, ctx.Barrier(2)
+    def flip(what, on):
+        bar.wait(); a.tenant_set_admin_may(IDS[0], what, on)
+    for n in range(60):
+        t = a.load_tenants(); t[IDS[0]]["tenant_admin_may"] = [may[0]]; a.save_tenants(t)
+        par(lambda: flip(may[0], False), lambda: flip(may[1], True))
+        lost += a.load_tenants()[IDS[0]]["tenant_admin_may"] != [may[1]]
+    ok("one right taken, another given at once, 60 times", lost == 0, lost)
+    a.default_tenant_id = keep
+    a.find_cohort = lambda *x: {"tenant": "t", "name": "kurs"}; a.COHORT_CMD_WAIT = .1
+    act = a._cohort_alone(lambda args: (time.sleep(.8), open(os.path.join(TMP, args.w), "w").close()))
+    par(lambda: act(types.SimpleNamespace(target="k", tenant="", w="first")), later(lambda: act(types.SimpleNamespace(target="k", tenant="", w="second"))))
+    ok("two at one cohort: the second is told, and does nothing", os.path.exists(os.path.join(TMP, "first")) and not os.path.exists(os.path.join(TMP, "second")))
+    act(types.SimpleNamespace(target="k", tenant="", w="third")); ok("and free again afterwards", os.path.exists(os.path.join(TMP, "third")))
     os.remove(a.TENANTS_FILE); par(*[lambda: quiet(a.ensure_default_tenant)] * 4); ok("one default tenant", len(a.load_tenants()) == 1)
 else:
     print("  (no fork here: the process cases run on Linux)")
