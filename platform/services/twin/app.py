@@ -2047,12 +2047,27 @@ def v1_inbound(label, name):
             with conn:
                 tsi.note(conn, rec["id"], refused=True)
             return jsonify({"error": "the signature does not fit"}), 401
+        # The client's calls a minute hold here too (CS 1357), in a budget of
+        # their own: a sender that hammers does not lock the client out. Only
+        # signed deliveries count, or a stranger could use the minute up.
+        # Every event of a delivery counts, as an app's do at its bus.
+        budget = principal + ":inbound"
+        wait = cu.over_limit(client["tenant"], budget, client["rate"], connect=get_conn)
+        if wait:
+            msg = (f"more than {client['rate']} deliveries or events in this minute -- the limit "
+                   f"of this client (RFC-0147 D7); again in {wait} s")
+            with conn:
+                tsi.note(conn, rec["id"], error=msg)
+            return jsonify({"error": msg}), 429, {"Retry-After": str(wait)}
         if rec.get("events") and (rec.get("mapping") in (None, {}) or
                                   request.headers.get("ce-specversion") or "cloudevents" in
                                   (request.headers.get("Content-Type") or "")):
             # 0.9 (RFC-0127 D8): CloudEvents in -- every event of the delivery
             # maps to a declared type, or none is taken
             evs, why = bm.parse_cloudevents(raw, request.headers)
+            if len(evs or []) > 1:         # this delivery is taken, the next one waits
+                cu.over_limit(client["tenant"], budget, client["rate"], connect=get_conn,
+                              cost=len(evs) - 1)
             accepted, later = [], []        # the patterns of the whole delivery together
             for ev in evs or []:
                 a, why = bm.map_cloudevent(ev, (rec["events"] or {}).get("types") or [], later)

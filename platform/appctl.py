@@ -14691,10 +14691,8 @@ def _own_content_view(tenants, dflt):
             "assistant_map": {}, "tick_map": {}, "shipped": False,
             "steps": [{"id": s["id"], "type": s["type"]} for s in rdoc["steps"]], "released_for": [], "releases": {}})
         return True
-    for tid, t in sorted(tenants.items()):
-        label = t.get("label", "")
-        if not label or t.get("former"):
-            continue
+
+    def one(tid, t, label):
         types = own_content_types(tid)
         if tid != dflt:
             for typ, k in types.items():
@@ -14723,6 +14721,16 @@ def _own_content_view(tenants, dflt):
             row = _own_package_row(tid, t, pkg, docs, types)
             row["recipe"] = rdoc["id"] if offer(label, rdoc, row, row["contents"]) and row["receivers"] else ""
             packs.setdefault(label, []).append(row)
+
+    for tid, t in sorted(tenants.items()):
+        label = t.get("label", "")
+        if not label or t.get("former"):
+            continue
+        try:
+            one(tid, t, label)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as e:
+            # one tenant's damaged content never holds up the page of the others
+            print(f"WARNING: own content of tenant '{label}' not shown: {type(e).__name__}: {e}", flush=True)
     return recipes, contents, programs, packs
 
 

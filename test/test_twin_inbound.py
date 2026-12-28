@@ -384,6 +384,69 @@ save()
 big = b"{" + b" " * (1024 * 1024 + 10) + b"}"
 st, b = post(big, {"X-Token": TOK}, name="tok")
 ok("28 KÖDER über 1 MB: 413", st == 413, (st, b))
+
+# ------------------------------------------------ the calls a minute (CS 1357)
+RATE = 10
+CLIENTS["sap"] = {"tenant": "s1", "events": True, "rate": RATE}
+CLIENTS["nachbar"] = {"tenant": "s1", "events": True, "rate": RATE}
+save()
+EV = "ext.%s.probe.changed.v1"
+KEYS = {}
+for who in ("sap", "nachbar"):
+    st, b = call("POST", "/twin/v1/receivers", who=who, data={
+        "name": "ev", "signature": {"scheme": "token", "header": "X-Token"},
+        "events": {"types": [{"type": EV % who, "title": "Probe"}]}})
+    KEYS[who] = b.get("secret") if isinstance(b, dict) else ""
+    ok(f"30 Empfänger für Ereignisse ({who})", st == 201, (st, b))
+RUN = [0]
+
+
+def events(n, who="sap", token=None, same=None):
+    RUN[0] += 1
+    evs = [{"specversion": "1.0", "id": same or f"e-{RUN[0]}-{i}", "source": "/probe",
+            "type": EV % who, "data": {"n": i}} for i in range(n)]
+    rv = c.post(f"/twin/v1/inbound/{who}/ev", data=json.dumps(evs),
+                headers={"X-Token": KEYS[who] if token is None else token},
+                content_type="application/cloudevents-batch+json")
+    return rv.status_code, body(rv), rv.headers.get("Retry-After")
+
+
+def fresh_minute():
+    """The budget is per minute of the clock: start clear of its end."""
+    s = time.time() % 60
+    if s > 45:
+        time.sleep(61 - s)
+    q("DELETE FROM twin_s1.client_rate")
+
+
+fresh_minute()
+got = [events(1)[0] for _ in range(RATE + 3)]
+ok("31 KÖDER mehr Lieferungen als die Grenze des Clients: 429", got == [202] * RATE + [429] * 3, got)
+st, b, wait = events(1)
+ok("32 429 mit Satz und Retry-After", st == 429 and "RFC-0147 D7" in err(b)
+   and 1 <= int(wait or 0) <= 60, (st, b, wait))
+ok("33 nichts davon ist gespeichert, der Empfänger nennt den Grund", count("bus_events") == RATE
+   and "in this minute" in q("SELECT last_error FROM twin_s1.receivers r WHERE principal = 'client:sap'")[0]["last_error"])
+ok("34 der Nachbar im selben Mandanten ist nicht betroffen", events(1, "nachbar")[0] == 202)
+ok("35 der eigene Schlüssel des Clients auch nicht", call("GET", "/twin/v1/receivers", who="sap")[0] == 200)
+fresh_minute()
+got = [events(1, token="falsch")[0] for _ in range(RATE + 3)]
+ok("36 KÖDER ein Fremder ohne Signatur verbraucht die Minute nicht", got == [401] * (RATE + 3)
+   and events(1)[0] == 202, got)
+fresh_minute()
+n = count("bus_events")
+got = [events(k)[0] for k in (4, 4, 4, 1)]
+ok("37 jedes Ereignis einer Lieferung zählt, die angefangene geht noch durch", got == [202, 202, 202, 429]
+   and count("bus_events") == n + 12, got)
+fresh_minute()
+got = [events(50)[0], events(1)[0]]
+ok("38 eine Lieferung über der Grenze geht durch, die nächste wartet", got == [202, 429], got)
+fresh_minute()
+a1, a2, a3 = events(1, same="immer"), events(1, same="immer"), events(3, same="immer")
+ok("39 dieselbe id noch einmal, auch dreimal in einer Lieferung: angenommen, nicht gespeichert",
+   a1[1].get("stored") == 1 and (a2[1].get("stored"), a2[1].get("replayed")) == (0, 1)
+   and (a3[1].get("stored"), a3[1].get("replayed")) == (0, 3), (a1, a2, a3))
+
 rv = c.get("/twin/v1/openapi.json", headers=H("ea"))
 doc = rv.get_data(as_text=True)
 ok("29 OpenAPI beschreibt Empfänger und Eingang", "/receivers" in doc

@@ -48,6 +48,9 @@ PACK_PREFIX = "eigenpaket-"
 PACK_ID_MAX = 41 - len(PACK_PREFIX)
 PACK_MAX_BYTES = 4 * 1024 * 1024
 PACK_ALLOWED = ("README.md", "LICENSE")
+# a content is stored as <id>.json beside these two lists: with one of their
+# names it would be written over them (CS 1357)
+RESERVED = frozenset(n[:-len(".json")] for n in (INDEX, PACK_INDEX))
 _AT = re.compile(r"^body(?:\.nodes|\.configs|\.assistants)?\[([^\]]*)\]\.?(.*)$")
 
 
@@ -73,6 +76,8 @@ def judge(doc):
     bad = ac.problems(doc, None)
     if bad:
         return "Die Datei ist kein gültiger Inhalt: " + "; ".join(bad[:3])
+    if doc["id"] in RESERVED:
+        return f"Die Kennung {doc['id']} braucht die Plattform selbst. Bitte eine andere wählen."
     if len(doc["id"]) > ID_MAX:
         return f"Die Kennung hat höchstens {ID_MAX} Zeichen."
     size = len(encode(doc))
@@ -120,13 +125,19 @@ def from_piece(piece, typ, cid, title, summary=""):
     return (None, why) if why else (doc, "")
 
 
-def _index(root):
+def _list_file(path):
+    """{key: record}; anything in the file that is no record is left out, so
+    a damaged list costs its own entries and not the page (CS 1357)."""
     try:
-        with open(os.path.join(root, INDEX), encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
+    return {k: v for k, v in d.items() if isinstance(v, dict)} if isinstance(d, dict) else {}
+
+
+def _index(root):
+    return _list_file(os.path.join(root, INDEX))
 
 
 def _write(path, raw):
@@ -370,12 +381,8 @@ def read_package(raw):
 
 
 def _packs(root):
-    try:
-        with open(os.path.join(root, PACK_INDEX), encoding="utf-8") as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return {k: p for k, p in _list_file(os.path.join(root, PACK_INDEX)).items()
+            if isinstance(p.get("contents"), list)}
 
 
 def packages(root):

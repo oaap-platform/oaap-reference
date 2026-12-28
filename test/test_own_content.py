@@ -309,6 +309,37 @@ voll = tempfile.mkdtemp()
 got = [oc.put(voll, dict(klein, id=f"k{n}"), "kim", "jetzt")[0] is not None for n in range(oc.MAX_OWN + 1)]
 ok("höchstens 50 je Mandant", got == [True] * oc.MAX_OWN + [False])
 ok("die Kennung trägt nur eine Art", oc.put(voll, dict(klein, id="k1", type="case-process", version="2.0.0"), "kim", "jetzt")[0] is None)
+
+print("=== Die Namen der beiden Listen (CS 1357) ===")
+P7 = dict(klein, title="Störer")
+for cid in ("packages", "index"):
+    good, msg, _ = job("content-upload", file=json.dumps(dict(P7, id=cid)), **Z)
+    ok(f"KÖDER die Kennung {cid} gehört der Plattform", not good and cid in msg, msg)
+    ok(f"KÖDER {cid} beim Speichern aus einer App", oc.from_piece({"body": {"label": "k"}}, "nodered-flow", cid, "x")[0] is None)
+    good, msg, _ = lade(zipped({"content/03.json": json.dumps(dict(P7, id=cid))}))
+    ok(f"KÖDER {cid} in einem Paket", not good and cid in msg, msg)
+# ein Knoten, auf dem es vor der Prüfung geschah
+job("content-upload", file=json.dumps(PFLOW), **Z)
+liste = os.path.join(a.own_content_root("t-zwei"), "packages.json")
+oc._write(liste, oc.encode(dict(P7, id="packages")))
+ok("eine überschriebene Paketliste kostet nur sich selbst", oc.packages(a.own_content_root("t-zwei")) == []
+   and a.tenant_recipe_view_write() and "p-boden" in json.dumps(sicht()["own_contents"]["zwei"]))
+os.remove(liste)
+echt = oc.listing
+
+
+def kaputt(root):
+    if root == a.own_content_root("t-eins"):
+        raise ValueError("beschädigt")
+    return echt(root)
+
+
+oc.listing = kaputt
+ok("KÖDER ein beschädigter Mandant hält die Seite der anderen nicht auf", a.tenant_recipe_view_write()
+   and "p-boden" in json.dumps(sicht()["own_contents"].get("zwei")))
+oc.listing = echt
+job("content-delete", id="p-boden", **Z)
+
 ok("Speichern und Löschen stehen im Log des Mandanten", {("tenant.content.save", "t-eins"), ("tenant.content.delete", "t-zwei"),
    ("tenant.content.allow", "t-zwei")} <= {(w, t) for w, t, _k in LOG})
 

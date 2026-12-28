@@ -447,13 +447,17 @@ def store_events(conn, rec, label, accepted):
     src = f"receiver:{label}/{rec['name']}"
     stored = replayed = 0
     with conn.cursor() as cur:
+        # one question for the whole delivery, on the index (source_instance, ext->>'id')
+        cur.execute("SELECT ext->>'source' AS source, ext->>'id' AS id FROM bus_events "
+                    "WHERE source_instance = %s AND ext IS NOT NULL AND ext->>'id' = ANY(%s)",
+                    (src, [str(a["ext"]["id"]) for a in accepted]))
+        have = {(r["source"], r["id"]) for r in cur.fetchall()}
         for a in accepted:
-            cur.execute("SELECT 1 FROM bus_events WHERE source_instance = %s AND "
-                        "ext->>'source' = %s AND ext->>'id' = %s",
-                        (src, a["ext"]["source"], a["ext"]["id"]))
-            if cur.fetchone() is not None:
+            key = (str(a["ext"]["source"]), str(a["ext"]["id"]))
+            if key in have:
                 replayed += 1
                 continue
+            have.add(key)
             cur.execute("INSERT INTO bus_events (id, type, source_instance, source_app, subject, "
                         "data, semantic, ext) VALUES (%s, %s, %s, %s, %s, %s, NULL, %s)",
                         (bm.ulid(), a["type"], src, f"client:{label}", a["subject"],

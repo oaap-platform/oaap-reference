@@ -146,9 +146,9 @@ if tsi is not None:
                 Cur.ins.append(args)
                 Cur.seen.add((args[2], json.loads(args[6])["source"], json.loads(args[6])["id"]))
 
-        def fetchone(self):
-            sql, args = self.last
-            return {"x": 1} if tuple(args) in Cur.seen else None
+        def fetchall(self):
+            _sql, (src, ids) = self.last
+            return [{"source": s, "id": i} for x, s, i in Cur.seen if x == src and i in ids]
 
     class Conn:
         def cursor(self):
@@ -160,6 +160,11 @@ if tsi is not None:
        and Cur.ins[0][3] == "client:s4-erp", (st, Cur.ins[:1]))
     st = tsi.store_events(Conn(), {"name": "bp"}, "s4-erp", acc)
     ok("dieselben noch einmal -> angenommen, nicht wieder gespeichert", st == (0, 2))
+    neu = dict(a, ext=dict(a["ext"], id="3"))
+    ok("dieselbe id zweimal in EINER Lieferung -> einmal gespeichert",
+       tsi.store_events(Conn(), {"name": "bp"}, "s4-erp", [neu, neu]) == (1, 1))
+    ok("dieselbe id aus einer anderen Quelle ist ein anderes Ereignis", tsi.store_events(
+        Conn(), {"name": "bp"}, "s4-erp", [dict(neu, ext=dict(neu["ext"], source="/x"))]) == (1, 0))
     try:
         tsi._events("client:s4-erp", {"name": "x"})
         ok("ohne mapping und ohne events -> abgelehnt", False)

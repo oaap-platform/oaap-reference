@@ -198,13 +198,15 @@ def summary(conn, days=30, principals=None):
 _rate_pruned = {}   # tenant -> the minute its old rate rows were deleted
 
 
-def over_limit(tenant, principal, limit, connect):
+def over_limit(tenant, principal, limit, connect, cost=1):
     """0 when this call stays within `limit` calls of the current minute,
     else the seconds until the next minute (Retry-After). One budget for all
     workers: the counter is a row of the tenant's `client_rate`. A refused
     call counts too (a client that hammers stays refused). A store that
     does not answer, or a schema not yet migrated, lets the call through --
-    the limit protects, it never breaks the door (logged once)."""
+    the limit protects, it never breaks the door (logged once). `cost`: what
+    the call uses of the minute; it is refused when the calls before it had
+    used the minute up, so one that costs more than the limit still passes."""
     try:
         conn = connect(tenant)
         if conn is None:
@@ -213,11 +215,11 @@ def over_limit(tenant, principal, limit, connect):
             with conn, conn.cursor() as cur:
                 cur.execute(
                     "INSERT INTO client_rate (principal, minute, calls) "
-                    "VALUES (%s, date_trunc('minute', now()), 1) "
+                    "VALUES (%s, date_trunc('minute', now()), %s) "
                     "ON CONFLICT (principal, minute) DO UPDATE "
-                    "SET calls = client_rate.calls + 1 "
+                    "SET calls = client_rate.calls + EXCLUDED.calls "
                     "RETURNING calls, ceil(extract(epoch FROM date_trunc('minute', now()) "
-                    "+ interval '1 minute' - now()))::int AS wait", (principal,))
+                    "+ interval '1 minute' - now()))::int AS wait", (principal, cost))
                 row = cur.fetchone()
                 minute = int(time.time() // 60)
                 if _rate_pruned.get(tenant) != minute:
@@ -234,4 +236,4 @@ def over_limit(tenant, principal, limit, connect):
     if row is None:
         return 0
     calls, wait = (row["calls"], row["wait"]) if isinstance(row, dict) else (row[0], row[1])
-    return 0 if calls <= limit else max(1, int(wait or 1))
+    return 0 if calls - cost < limit else max(1, int(wait or 1))
