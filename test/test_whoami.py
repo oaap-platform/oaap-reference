@@ -227,5 +227,58 @@ rb = m.app.test_client().get("/auth/whoami",
 ok("401 statt 303", rb.status_code == 401, rb.status_code)
 
 print("")
+print("Gesperrt ist etwas anderes als abgemeldet (0.6.41)")
+
+
+def change(name, **kw):
+    us = m.load_users()
+    m.find_user(us, name).update(kw)
+    m.save_users(us)
+
+
+def why(client, **kw):
+    r = client.get("/auth/whoami", **kw)
+    return r.status_code, (r.get_json() or {}).get("reason")
+
+
+b = signed_in("bernd")
+fremd = m.app.test_client()
+change("bernd", active=False)
+v = b.get("/verify")
+ok("die Sperre weist ab wie bisher", v.status_code == 303, v.status_code)
+ok("danach nennt whoami den Grund", why(b) == (401, "locked"), why(b))
+ok("auch bei der naechsten Frage noch", why(b) == (401, "locked"), why(b))
+ok("die Antwort wird nicht zwischengespeichert",
+   b.get("/auth/whoami").headers.get("Cache-Control") == "no-store")
+ok("sie nennt keinen Namen",
+   "bernd" not in b.get("/auth/whoami").get_data(as_text=True))
+ok("ein fremder Browser erfaehrt es nicht",
+   why(fremd) == (401, "signed-out"), why(fremd))
+ok("auch nicht mit einem Namen in der Frage",
+   why(fremd, query_string={"username": "bernd"}) == (401, "signed-out"))
+ok("am eigenen Ort schon",
+   why(b, headers={m.SITE_TENANT_HEADER: "t-cls"}) == (401, "locked"))
+ok("am Ort eines anderen Mandanten auch der eigene nicht",
+   why(b, headers={m.SITE_TENANT_HEADER: "t-default"}) == (401, "signed-out"),
+   why(b, headers={m.SITE_TENANT_HEADER: "t-default"}))
+change("bernd", active=True)
+ok("nach dem Entsperren heisst es abgemeldet",
+   why(b) == (401, "signed-out"), why(b))
+b = signed_in("bernd")
+ok("und eine neue Anmeldung gilt", b.get("/verify").status_code == 204)
+change("bernd", active=False)
+ok("whoami als erste Frage nach der Sperre weiss es auch",
+   why(b) == (401, "locked"), why(b))
+aus = b.post("/auth/logout")
+ok("Abmelden geht aus der Sperre heraus", aus.status_code == 303)
+ok("und raeumt den Vermerk weg", why(b) == (401, "signed-out"), why(b))
+change("bernd", active=True)
+b = signed_in("bernd")
+change("bernd", session_epoch=99)
+b.get("/verify")
+ok("eine abgelaufene Anmeldung ist keine Sperre",
+   why(b) == (401, "signed-out"), why(b))
+
+print("")
 print(f"{'ALLE PRUEFUNGEN BESTANDEN' if not fails else str(fails) + ' FEHLGESCHLAGEN'}")
 sys.exit(1 if fails else 0)

@@ -923,6 +923,29 @@ def _drop_account(tid):
     _put_accounts(acc)
 
 
+def _remember_locked(tid, entry):
+    """A sign-in that drops out because its account was locked leaves a note
+    in this browser's own signed cookie (0.6.41). The refusal that drops it
+    is a redirect a script cannot read, and the question that follows
+    (whoami) would only find "nobody" -- the person would never learn why."""
+    session["locked"] = {"tid": tid, "user": entry.get("user", ""),
+                         "idp_out": dict(entry.get("idp_out") or {})}
+
+
+def _locked_here():
+    """The note of _remember_locked, while it is still true and about THIS
+    place, else None. Read again on every question: an account unlocked
+    meanwhile is not called locked."""
+    note = session.get("locked")
+    if not isinstance(note, dict):
+        return None
+    tid, known = _context_tenant()
+    if known and tid is not None and tid != note.get("tid"):
+        return None
+    u = find_user(load_users(), note.get("user", ""))
+    return note if u and not u["active"] else None
+
+
 def session_username():
     """The person of the sign-in this request uses (RFC-0137 _pick)."""
     if session.get("terminal_key"):
@@ -2224,6 +2247,8 @@ def _by_session():
         if (not user or not user["active"]
                 or entry.get("epoch") != user.get("session_epoch", 0)
                 or resolve_tenant(user.get("tenant")) != tid):
+            if user and not user["active"]:
+                _remember_locked(tid, entry)
             _drop_account(tid)
             return None, "session", login_redirect()
     # RFC-0046 §6.2: a session whose password somebody else chose reaches
@@ -5195,6 +5220,10 @@ def logout():
             print(f"logout: {username}", flush=True)
             away = away or _provider_logout_url(acc[tid].get("idp_out") or {})
         acc.pop(tid, None)
+    # a locked account's sign-in is gone already, its provider's may not be
+    note = session.pop("locked", None)
+    if not targets and isinstance(note, dict):
+        away = _provider_logout_url(note.get("idp_out") or {})
     if acc:
         _put_accounts(acc)
     else:
@@ -5321,9 +5350,13 @@ def whoami():
     if refusal is not None:
         # A key refusal is already a proper machine answer; a failed
         # session is a redirect, which has to be turned into one.
+        # `reason` (0.6.41): only the browser that held the sign-in of a
+        # locked account learns that it is locked -- from its own cookie.
         return refusal if method == "key" else (
-            {"error": "not signed in"}, 401,
-            {"WWW-Authenticate": 'Bearer error="invalid_token", '
+            {"error": "not signed in",
+             "reason": "locked" if _locked_here() else "signed-out"}, 401,
+            {"Cache-Control": "no-store",
+             "WWW-Authenticate": 'Bearer error="invalid_token", '
                                  'error_description="not signed in"'})
     # A machine principal has no password, so it is not offered the
     # page for changing one -- an app rendering this menu would show a
