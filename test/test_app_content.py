@@ -335,7 +335,7 @@ def mit(change):
     change(reg["instances"])
     a.save_registry(reg)
     p_ = a.tenant_recipe_preview("halle-einrichten", "kunde", GIVEN, "kim", "tenant_admin", actor_tid="t-kunde")
-    a.save_registry(keep)
+    a.save_registry(dict(keep))      # a plain dict: put back whole, not merged (0.1.577)
     return p_["rows"][3:]
 
 

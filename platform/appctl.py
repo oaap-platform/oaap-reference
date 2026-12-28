@@ -113,6 +113,7 @@ import docs_publish  # noqa: E402
 # RFC-0119: the assistant templates an app brings -- pure rules, tested on paper.
 import app_content  # noqa: E402 -- manifest 0.38 content (RFC-0161)
 import own_content  # noqa: E402 -- a tenant's own content (RFC-0161 stage 2)
+import registry_merge  # noqa: E402 -- two writers, one registry (0.1.577)
 import app_templates  # noqa: E402
 import app_apis  # noqa: E402 -- manifest 0.30 apis (RFC-0147 §11)
 import displays  # noqa: E402 -- manifest 0.36 display (RFC-0159 §14)
@@ -7605,7 +7606,7 @@ def run(cmd, **kw):
         raise DeployTimeout(TIMED_OUT) from None
 
 
-def load_registry():
+def _registry_read():
     try:
         with open(REGISTRY, encoding="utf-8") as f:
             return json.load(f)
@@ -7613,7 +7614,85 @@ def load_registry():
         return {"instances": {}, "retained": {}}
 
 
-def save_registry(reg):
+def load_registry():
+    """The registry, remembering what it looked like now: save_registry()
+    writes the difference, not the copy (registry_merge)."""
+    return registry_merge.loaded(_registry_read())
+
+
+_REGISTRY_LOCK_DEPTH = 0
+
+
+@contextlib.contextmanager
+def _registry_lock():
+    """Read, merge, write -- milliseconds. Never held across a build."""
+    global _REGISTRY_LOCK_DEPTH
+    os.makedirs(APPS_DIR, exist_ok=True)
+    fd = None
+    if not _REGISTRY_LOCK_DEPTH:          # flock is per descriptor: once per process
+        try:
+            import fcntl
+            fd = os.open(os.path.join(APPS_DIR, "registry.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except ImportError:               # a desk without fcntl (the tests)
+            pass
+    _REGISTRY_LOCK_DEPTH += 1
+    try:
+        yield
+    finally:
+        _REGISTRY_LOCK_DEPTH -= 1
+        if fd is not None:
+            os.close(fd)
+
+
+def _process_mark(pid):
+    """When this process started, '' when there is none: a pid alone is reused."""
+    try:
+        with open(f"/proc/{int(pid)}/stat", encoding="utf-8") as f:
+            return f.read().rsplit(")", 1)[1].split()[19]
+    except (OSError, ValueError, IndexError):
+        return ""
+
+
+def reserve_port(reg, name):
+    """A free gateway port for a NEW instance, kept for it until it has a
+    record. Two installs at the same time read the same registry and took
+    the same port (0.1.577). A reservation ends with its process."""
+    path = os.path.join(APPS_DIR, "port-reservations.json")
+    with _registry_lock():
+        kept = {p: r for p, r in (_read_json_file(path) or {}).items()
+                if r.get("name") != name and r.get("mark") and _process_mark(r.get("pid")) == r["mark"]}
+        used = {i.get("port") for d in (reg, _registry_read()) for i in d["instances"].values()}
+        used |= {int(p) for p in kept}
+        port = next((p for p in PORT_RANGE if p not in used), None)
+        if port is None:
+            die("no free port available on this node for another app")
+        kept[str(port)] = {"name": name, "pid": os.getpid(), "mark": _process_mark(os.getpid())}
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(kept, f)
+        os.replace(tmp, path)
+    return port
+
+
+def save_registry(reg, owner=None):
+    """Write what this process changed since it read `reg`; what others
+    saved meanwhile stays, and `reg` knows it afterwards. `owner`: the
+    instance this process just installed -- its record stands even if
+    somebody removed the old one during the build."""
+    with _registry_lock():
+        base = getattr(reg, "base", None)
+        if base is not None:
+            now = _registry_read()
+            if now != base:
+                registry_merge.into(reg, registry_merge.merge(
+                    base, json.loads(json.dumps(reg)), now, owner))
+        _registry_write(reg)
+        if base is not None:
+            reg.base = json.loads(json.dumps(reg))
+
+
+def _registry_write(reg):
     # A "left behind" note about data an INSTALLED instance is using is
     # not stale, it is false -- and it is the dangerous kind of false,
     # because `oaap app purge` deletes by the instance id in that note
@@ -39537,8 +39616,7 @@ def _install_from_dir(pkg, args, source):
     container, image = primary["container"], primary["image"]
 
     # port: keep existing assignment (RFC-0005), else allocate
-    used = {i["port"] for i in reg["instances"].values()}
-    port = inst["port"] if inst else next(p for p in PORT_RANGE if p not in used)
+    port = inst["port"] if inst else reserve_port(reg, name)
 
     # The identity BEFORE any path is touched (RFC-0026 3.1): the
     # directory hangs off it, so it has to be settled first. Handed in
@@ -40198,7 +40276,13 @@ def _install_from_dir(pkg, args, source):
     # by gateway config.
     if rehearsal:
         reg["instances"][name]["rehearsal"] = rehearsal
-    save_registry(reg)
+    mine = json.dumps(reg["instances"][name], sort_keys=True)
+    save_registry(reg, owner=name)
+    if json.dumps(reg["instances"][name], sort_keys=True) != mine:
+        # Somebody changed THIS instance during the build (0.1.577). Its
+        # site was written above from the older record: a restriction to a
+        # group has to stand at the door too, not only in the list.
+        write_app_caddy(name, reg["instances"][name])
     if (inst or {}).get("mqtt") or any(mqtt_apps.rights_of(reg["instances"][name])) \
             or mqtt_apps.grants_of((inst or {}).get("granted")):
         mqtt_apply(reg)
