@@ -42,6 +42,7 @@ import re
 import socket
 import ssl
 import struct
+import sys
 import time
 
 import fleet_cmd
@@ -63,6 +64,7 @@ STATUS_OUT = "status-out.json"       # written by the host, published once
 BROKER_OUT = "broker-watch.json"     # written by the host's broker watch
 EVENTS_OUT = "events-out"            # one file per notification
 EVENTS_KEEP = 500
+MESSAGE_MAX = 250_000        # bytes; the broker ends a connection above 262144 (its template)
 BROKER_FRESH = 180           # an older broker-watch.json is not sent
 SECRET_FILE = "sender.secret"
 # RFC-0089: commands from the hub -- the node's own decision (§2.4)
@@ -987,6 +989,42 @@ def _tenant_instances(actions, have):
     return got if isinstance(got, dict) else {}
 
 
+def _send(client, name, payload, retain=True):
+    """Publish, unless the broker would refuse the size. A message above its
+    limit ends the CONNECTION, so one oversized text held back everything
+    behind it on every run (CS 1377): it is left out and said instead."""
+    if len(payload) > MESSAGE_MAX:
+        print(f"metrics: {name}: {len(payload)} bytes, not sent (at most {MESSAGE_MAX})",
+              file=sys.stderr)
+        return False
+    client.publish(name, payload, retain=retain)
+    return True
+
+
+def _compact(doc, ascii_=False):
+    return json.dumps(doc, ensure_ascii=ascii_, separators=(",", ":")).encode("utf-8", "replace")
+
+
+def status_payload(doc):
+    """The status document within MESSAGE_MAX. Too large, the apps' own lists
+    go first, the largest one first, each row then saying `unknown`: what
+    the apps report must not cost the hub the node's status."""
+    out = _compact(doc)
+    if len(out) <= MESSAGE_MAX or not isinstance(doc, dict):
+        return out
+    links = [dict(r) if isinstance(r, dict) else r for r in doc.get("links") or []]
+    big = sorted((r for r in links if isinstance(r, dict) and r.get("kind") == "app"
+                  and r.get("assets")), key=lambda r: -len(_compact(r["assets"])))
+    size = len(out)
+    for r in big:
+        size -= len(_compact(r["assets"]))
+        r.pop("assets")
+        r["state"] = "unknown"
+        if size <= MESSAGE_MAX - 1000:
+            break
+    return _compact({**doc, "links": links})
+
+
 def _publish_classes(client, cfg, metrics_dir, st, now, version, accept=None, tenants=None,
                      instances=None):
     """alive, then events, status and broker. Updates `st` in place;
@@ -1012,8 +1050,11 @@ def _publish_classes(client, cfg, metrics_dir, st, now, version, accept=None, te
                 alive["command_instances"] = {
                     k: [str(n) for n in (instances.get(k) or [])][:200]
                     for k in tenants if tenants.get(k) and k in instances}
-    client.publish(class_topic(cfg, "alive"),
-                   json.dumps(alive, separators=(",", ":")).encode("utf-8"))
+    payload = _compact(alive, True)
+    if len(payload) > MESSAGE_MAX:      # the names are a convenience, `alive` is not
+        alive.pop("command_instances", None)
+        payload = _compact(alive, True)
+    _send(client, class_topic(cfg, "alive"), payload)
     st["alive_seq"] = seq
     n += 1
     for path in events_pending(metrics_dir):
@@ -1021,24 +1062,17 @@ def _publish_classes(client, cfg, metrics_dir, st, now, version, accept=None, te
         if not sends(cfg, "events"):
             item = None                 # not offered: it does not leave the node
         if isinstance(item, dict) and re.match(r"^[a-z][a-z0-9.]{0,40}$", str(item.get("type", ""))):
-            client.publish(class_topic(cfg, "events", item["type"]),
-                           json.dumps(item, ensure_ascii=False, separators=(",", ":"))
-                           .encode("utf-8"), retain=False)
-            n += 1
+            n += _send(client, class_topic(cfg, "events", item["type"]), _compact(item),
+                       retain=False)
         os.remove(path)             # sent, or unreadable: either way done
     doc = _read_json(_path(metrics_dir, STATUS_OUT))
     if isinstance(doc, dict) and doc.get("digest") and sends(cfg, "status") and \
             doc["digest"] != st.get("status_sent"):
-        client.publish(class_topic(cfg, "status"),
-                       json.dumps(doc.get("document"), ensure_ascii=False,
-                                  separators=(",", ":")).encode("utf-8"))
+        n += _send(client, class_topic(cfg, "status"), status_payload(doc.get("document")))
         st["status_sent"] = doc["digest"]
-        n += 1
     bw = _read_json(_path(metrics_dir, BROKER_OUT))
     if isinstance(bw, dict) and now - int(bw.get("at", 0)) <= BROKER_FRESH:
-        client.publish(class_topic(cfg, "broker"),
-                       json.dumps(bw, separators=(",", ":")).encode("utf-8"))
-        n += 1
+        n += _send(client, class_topic(cfg, "broker"), _compact(bw, True))
     return n
 
 
@@ -1095,9 +1129,7 @@ def run(metrics_dir, cfg_dir, now=None, client_factory=Client, version="", audit
                 done = e["q"]           # not offered: taken off the queue unsent
                 continue
             for line in metrics.sample_lines(cfg["node"], e):
-                client.publish(topic(cfg, line["m"]),
-                               json.dumps(line, separators=(",", ":"))
-                               .encode("utf-8"))
+                _send(client, topic(cfg, line["m"]), _compact(line, True))
             done = e["q"]
             sent += 1
             if sent % ACK_EVERY == 0:

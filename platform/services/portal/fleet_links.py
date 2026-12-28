@@ -191,6 +191,8 @@ def through_state(report, target):
 ASSET_KINDS = ("model", "source")      # grows by the spec, never by an app
 ASSET_STATES = ("ok", "down", "idle")
 ASSETS_MAX = 200
+USES_MAX = 20                  # sources one model may name
+USES_TOTAL = 400               # ... and all models of one app together (CS 1377)
 _ASSET_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 
 
@@ -207,7 +209,9 @@ def read_assets_answer(doc):
     Whitelist (oaap.fleet.status rule 1): exactly these fields; a kind
     outside ASSET_KINDS, a name outside the name rule, a state outside
     ASSET_STATES are dropped; `uses` keeps only sources of this answer,
-    `destination` only on a source. At most ASSETS_MAX assets."""
+    `destination` only on a source. At most ASSETS_MAX assets, USES_MAX
+    sources per model and USES_TOTAL in the answer: the whole node's status
+    travels in one message the broker bounds."""
     if not isinstance(doc, dict) or doc.get("v") != 1 or not isinstance(doc.get("assets"), list):
         return None
     raw = [a for a in doc["assets"] if isinstance(a, dict)][:ASSETS_MAX]
@@ -226,12 +230,13 @@ def read_assets_answer(doc):
             row["destination"] = a["destination"]
         out.append((row, a.get("uses") if kind == "model" else None))
     sources = {r["name"] for r, _u in out if r["kind"] == "source"}
-    result = []
+    result, left = [], USES_TOTAL
     for row, uses in out:
         if isinstance(uses, list):
-            u = sorted({x for x in uses if isinstance(x, str) and x in sources})
+            u = sorted({x for x in uses if isinstance(x, str) and x in sources})[:min(USES_MAX, left)]
             if u:
                 row["uses"] = u
+                left -= len(u)
         result.append(row)
     return result
 

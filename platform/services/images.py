@@ -36,6 +36,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -50,13 +51,47 @@ ORDER = {"fresh": 0, "behind": 1, "stale": 2, "unknown": 3, "open": 4}
 DPKG_FORMAT = "${source:Package}\t${source:Version}\t${Package}\t${Status}\n"
 
 
-def sh(cmd, timeout=60):
+OUT_MAX = 8 * 1024 * 1024   # bytes read from one command; a dpkg list has some 100 KB
+VERSIONS_MAX = 50           # versions of one source package an image may name
+
+
+def sh(cmd, timeout=60, limit=OUT_MAX):
+    """stdout of `cmd`, or None: failed, too slow, or more than `limit` bytes.
+    Reads no further than that -- inside an image the program is the image
+    author's, and one that never stops filled this process (CS 1377)."""
     env = dict(os.environ, LC_ALL="C", LANG="C")
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
-    except (OSError, subprocess.TimeoutExpired):
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, env=env)
+    except OSError:
         return None
-    return r.stdout if r.returncode == 0 else None
+    late = threading.Timer(timeout, p.kill)
+    late.start()
+    out = b""
+    try:
+        with p.stdout:
+            out = p.stdout.read(limit + 1)
+        if len(out) > limit:
+            p.kill()
+        code = p.wait()
+    finally:
+        late.cancel()
+    return out.decode("utf-8", "replace") if code == 0 and len(out) <= limit else None
+
+
+def probe(image_id, entry, args, run=None, timeout=60, extra=()):
+    """One program of an image, read from outside: no network, read-only, the
+    image's own user, bounded memory, processor and processes. The container
+    is gone afterwards, also when only the docker client was ended."""
+    run = run or sh
+    name = "oaap-probe-" + os.urandom(6).hex()
+    out = run(["docker", "run", "--rm", "--name", name, "--network", "none", "--read-only",
+               "--log-driver", "none", "--memory", "256m", "--memory-swap", "256m",
+               "--cpus", "1", "--pids-limit", "64", *extra,
+               "--entrypoint", entry, image_id, *args], timeout=timeout)
+    if out is None:
+        run(["docker", "rm", "-f", name], timeout=30)
+    return out
 
 
 def now_iso(now=None):
@@ -191,9 +226,7 @@ def build_dir_upgrades(build_dir):
 def package_list(image_id, run=sh):
     """The image's dpkg list, sorted -- '' when it cannot be read. Used to
     tell a no-cache rebuild that brought nothing new from one that did."""
-    out = run(["docker", "run", "--rm", "--network", "none", "--read-only",
-               "--pull", "never", "--log-driver", "none", "--entrypoint",
-               "dpkg-query", image_id, "-W", "-f", DPKG_FORMAT], timeout=60)
+    out = probe(image_id, "dpkg-query", ["-W", "-f", DPKG_FORMAT], run, extra=("--pull", "never"))
     return "\n".join(sorted((out or "").splitlines()))
 
 
@@ -227,18 +260,18 @@ def read_image(image_id, list_text, run=sh, older=advisories.dpkg_older):
 
     No network, read-only, no pull, the image's own user, removed after.
     No dpkg in the image -> `open: None` (unknown), never 0."""
-    base = ["docker", "run", "--rm", "--network", "none", "--read-only",
-            "--pull", "never", "--log-driver", "none"]
-    pk = run(base + ["--entrypoint", "dpkg-query", image_id, "-W", "-f", DPKG_FORMAT],
-             timeout=60)
+    never = ("--pull", "never")
+    pk = probe(image_id, "dpkg-query", ["-W", "-f", DPKG_FORMAT], run, extra=never)
     if not pk:
         return {"open": None, "why": "no dpkg in the image"}
-    suite = suite_from(run(base + ["--entrypoint", "cat", image_id, "/etc/os-release"],
-                           timeout=60))
+    suite = suite_from(probe(image_id, "cat", ["/etc/os-release"], run, extra=never))
     if not suite:
         return {"open": None, "why": "no release name in the image"}
     entries, _ = advisories.parse(list_text)
     inst = advisories.installed(pk)
+    # Each version costs a `dpkg --compare-versions` on the node.
+    if any(len(v["versions"]) > VERSIONS_MAX for v in inst.values()):
+        return {"open": None, "why": "the image's package list is not a plausible one"}
     # Inside an image the archives are not known (slim images carry no
     # package lists): every package is compared as the distribution's.
     kinds = {s: "debian" for s in inst}

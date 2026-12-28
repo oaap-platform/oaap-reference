@@ -8450,11 +8450,48 @@ def instance_name_taken(reg, tenant, local, key=None):
     # RFC-0122 §5.2 rule 3: one namespace per tenant with guest stacks
     if stack_name_taken(tenant, local):
         return True
+    # CS 1377: `r23-web` is also what service `web` of instance `r23` is
+    # called as a container -- the newcomer would replace it
+    if container_holder(reg, key, [f"oaap-app-{key}"])[0]:
+        return True
     # RFC-0115 §18: the tenant's portal names (current and former) are the
     # place's, `<portal name>.<label>.<node>` -- never an instance's
     if portal_name_taken(tenant, local):
         return True
     return label_taken_by_tenant(tenant, local)
+
+
+def container_name(key, service=""):
+    """`oaap-app-<key>[-<service>]`. Two pairs can give ONE name (`r23` with
+    service `web`, `r23-web` without): container_holder() asks for that."""
+    return f"oaap-app-{key}{('-' + service) if service else ''}"
+
+
+def container_holder(reg, key, names):
+    """(other instance's key, container name) when one of `names` already is
+    a container of an instance other than `key`, else ("", "").
+
+    CS 1377: measured on oaap-test -- installing `r23` with a service `web`
+    removed the container of `r23-web` and answered in its place, built over
+    its image tag, and the node still said HEALTHY. The image and the kept
+    predecessor are named by the same rule, so the container name answers
+    for all three."""
+    want = set(names)
+    for k, i in (reg.get("instances") or {}).items():
+        if k == key or not isinstance(i, dict):
+            continue
+        # the names alone: a record may lack everything else (half-installed)
+        for c in [s.get("container") for s in i.get("services") or []] + [i.get("container")]:
+            if c and c in want:
+                return k, c
+    return "", ""
+
+
+def container_taken_msg(name):
+    """Never by whom (`oaap.core.tenant` 2.4)."""
+    return (f"the container name '{name}' is already in use on this node: an instance name "
+            "and a service name together give the name of another app. Choose another "
+            "instance name (or another service name in the manifest). Nothing was replaced")
 
 
 def portal_name_taken(tenant, local):
@@ -28550,11 +28587,15 @@ def cmd_data_twin(args):
 
 
 def image_uid(image):
+    """The uid the image's own `id -u` names, or None. The image's program
+    runs bounded like every look into an image (images.probe, CS 1377)."""
+    if not images.inspect_image(image):
+        _docker_ok(["docker", "pull", "-q", image])
     try:
-        out = run(["docker", "run", "--rm", "--entrypoint", "id", image, "-u"]).stdout.strip()
-        return int(out)
-    except Exception:
+        uid = int((images.probe(image, "id", ["-u"], timeout=120) or "").strip())
+    except ValueError:
         return None
+    return uid if 0 <= uid < 2 ** 31 else None
 
 
 # --- secret files (RFC-0084) ----------------------------------------------
@@ -34314,6 +34355,10 @@ def recreate_instance_containers(name, services, storage, endpoints=None,
     the service named in `service`, defaulting to the primary (services
     are ordered primary-first). A granted non-HTTP endpoint (RFC-0015)
     publishes a raw host port on its service's container."""
+    # CS 1377: every door passes here -- the last look before `docker rm -f`
+    held = container_holder(load_registry(), name, [s["container"] for s in services])[1]
+    if held:
+        raise ContainerTaken(container_taken_msg(held))
     primary = services[0]["service"]
     # The operator's limits (RFC-0046 §7). The REGISTRY is asked, not
     # `inst`: callers pass an incomplete record (a config save and a
@@ -35476,6 +35521,10 @@ class DiagnoseRefused(Exception):
 class EgressRefused(DiagnoseRefused):
     """A closed instance must not start, or an act on the rule is refused
     (RFC-0068), with the sentence that says why."""
+
+
+class ContainerTaken(DiagnoseRefused):
+    """A container of this instance would replace another instance's (CS 1377)."""
 
 
 class DiskAbsent(DiagnoseRefused):
@@ -39623,9 +39672,16 @@ def _install_from_dir(pkg, args, source):
                     else service_names[0])
     ordered = sorted(svc_items, key=lambda kv: kv[0] != primary_name)
 
+    # CS 1377: asked before the first build -- a build already overwrites
+    # the other instance's image tag.
+    held = container_holder(load_registry(), name,
+                            [container_name(name, s if multi else "") for s in service_names])[1]
+    if held:
+        die(container_taken_msg(held))
+
     services = []
     for sname, svc in ordered:
-        cname = f"oaap-app-{name}" if not multi else f"oaap-app-{name}-{sname}"
+        cname = container_name(name, sname if multi else "")
         if app["type"] == "native" or svc.get("build"):
             img = instance_image(name, sname if multi else "", app["version"])
             print(f"Building {img} on this node ...")
@@ -40808,8 +40864,7 @@ def rekey_instance(reg, old_key, new_key, grace):
         # old key; they are rebuilt from the new one.
         services = instance_services(inst)
         for svc in services:
-            svc["container"] = (f"oaap-app-{new_key}" if len(services) == 1
-                                else f"oaap-app-{new_key}-{svc['service']}")
+            svc["container"] = container_name(new_key, svc["service"] if len(services) > 1 else "")
         recreate_instance_containers(new_key, services,
                                      inst.get("storage") or [],
                                      inst.get("endpoints") or [], inst=inst, cause="rename", detail=f"{old_key} -> {new_key}")
@@ -40860,6 +40915,11 @@ def rename_check(reg, given, new):
         # sibling instance, and -- in the default tenant -- a tenant
         # label. A rename is a door into the host namespace exactly
         # like a create, and was the easiest one to forget.
+        return "", name_taken_msg(new)
+    svcs = inst.get("services") or []
+    new_key = instance_key(tid, new)
+    if len(svcs) > 1 and container_holder(
+            reg, key, [container_name(new_key, s.get("service", "")) for s in svcs])[0]:
         return "", name_taken_msg(new)
     return key, ""
 
@@ -45408,6 +45468,9 @@ def _broker_max_queued():
     return bound
 
 
+ALIVE_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?(Z|[+-]\d\d:\d\d)", re.A)
+
+
 def broker_watch(now=None):
     """Read this broker's own counters and the hubs' bridge state, as
     'oaap.watch' -> metrics/broker-watch.json. Raises on failure (the
@@ -45461,7 +45524,9 @@ def broker_watch(now=None):
                 t = json.loads(rec[0].decode("utf-8", "replace")).get("t")
             except (ValueError, AttributeError):
                 t = None
-        nodes[n] = {"hub": hub, "t": t if isinstance(t, str) else None}
+        # CS 1377: the node writes this text itself and it is published on --
+        # a time or nothing, or one node's text stops this node's messages
+        nodes[n] = {"hub": hub, "t": t if isinstance(t, str) and ALIVE_TIME.fullmatch(t) else None}
     for topic, (payload, _r) in got.items():
         p = topic.split("/")
         # only a hub's bridge INTO this node: oaap-fleet/bridge/<me>/<hub>.
