@@ -12,6 +12,8 @@ import hmac
 import json
 import os
 import re
+import subprocess
+import sys
 import time
 
 SPECVERSION = "1.0"
@@ -25,7 +27,9 @@ RETENTION_DAYS = 30
 AUDIENCES = ("addressed", "tenant", "listed")
 # The push (0.3): one event per POST, in store order, at least once.
 PUSH_PER_PASS = 50
-PUSH_TIMEOUT_S = 5
+PUSH_TIMEOUT_S = 5            # seconds for one step of a delivery
+PUSH_TOTAL_S = 10             # ... and for the whole of it, however it trickles (CS 1354)
+PUSH_INSTANCE_S = 20          # after that the app's other events wait for the next pass
 PUSH_FAILURES_MAX = 10
 PUSH_BACKOFF_MAX_S = 3600
 ENDPOINT_RE = re.compile(r"^/[A-Za-z0-9._~/-]{0,199}$")
@@ -118,7 +122,7 @@ def schema_error(s, path="$"):
     if "pattern" in s:
         try:
             re.compile(s["pattern"])
-        except (re.error, TypeError):
+        except (re.error, TypeError, OverflowError, RecursionError):
             return f"{path}.pattern: not a regular expression"
     return ""
 
@@ -139,9 +143,54 @@ def _is(v, t):
     return v is None
 
 
-def validate(v, s, path="data"):
+# A schema's pattern is written by an app or an integration client, and Python's
+# `re` has no limit: `(a+)+$` on 40 characters runs for days and would hold the
+# service of every tenant (CS 1354). A pattern with at most one repetition and no
+# group is checked here, on a short text; every other one in a process of its
+# own that is ended after PATTERN_S.
+PATTERN_S = 2
+PATTERN_SHORT = 128
+_REPEATS = re.compile(r"[*+?]|\{[0-9]*,")
+_PATTERN_JOB = ("import json, re, sys\n"
+                "for i, (p, v) in enumerate(json.load(sys.stdin)):\n"
+                "    if not re.search(p, v):\n"
+                "        print(i)\n"
+                "        break\n"
+                "else:\n"
+                "    print(-1)\n")
+
+
+def _plain_pattern(p, v):
+    return len(v) <= PATTERN_SHORT and "(" not in p and len(_REPEATS.findall(p)) <= 1
+
+
+def patterns_error(checks):
+    """None when every text fits its pattern, else (path, sentence). `checks`
+    = [(path, pattern, text)] -- all of one request together, so that the
+    limit is the request's."""
+    if not checks:
+        return None
+    try:
+        r = subprocess.run([sys.executable, "-I", "-S", "-c", _PATTERN_JOB],
+                           input=json.dumps([c[1:] for c in checks]).encode(),
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=PATTERN_S)
+        bad = int(r.stdout)
+    except subprocess.TimeoutExpired:
+        return checks[0][0], f"the schema's pattern takes longer than {PATTERN_S} s to check"
+    except (OSError, ValueError):
+        return checks[0][0], "the schema's pattern could not be checked"
+    return None if bad < 0 else (checks[bad][0], f"does not match {checks[bad][1]}")
+
+
+def validate(v, s, path="data", later=None):
     """None when `v` fits schema `s` (the subset), else (path, sentence) of
-    the first place where it does not."""
+    the first place where it does not. With a list `later` the patterns that
+    need a process are put there for the caller's `patterns_error`."""
+    checks = [] if later is None else later
+    return _validate(v, s, path, checks) or (patterns_error(checks) if later is None else None)
+
+
+def _validate(v, s, path, checks):
     t = s.get("type")
     if t is not None:
         ts = t if isinstance(t, list) else [t]
@@ -156,8 +205,11 @@ def validate(v, s, path="data"):
             return path, f"at least {s['minLength']} characters"
         if "maxLength" in s and len(v) > s["maxLength"]:
             return path, f"at most {s['maxLength']} characters"
-        if "pattern" in s and not re.search(s["pattern"], v):
-            return path, f"does not match {s['pattern']}"
+        if "pattern" in s:
+            if not _plain_pattern(s["pattern"], v):
+                checks.append((path, s["pattern"], v))
+            elif not re.search(s["pattern"], v):
+                return path, f"does not match {s['pattern']}"
     if _is(v, "number"):
         if "minimum" in s and v < s["minimum"]:
             return path, f"at least {s['minimum']}"
@@ -168,7 +220,7 @@ def validate(v, s, path="data"):
             return path, f"at most {s['maxItems']} items"
         if "items" in s:
             for i, x in enumerate(v):
-                r = validate(x, s["items"], f"{path}[{i}]")
+                r = _validate(x, s["items"], f"{path}[{i}]", checks)
                 if r:
                     return r
     if isinstance(v, dict):
@@ -178,7 +230,7 @@ def validate(v, s, path="data"):
         props = s.get("properties") or {}
         for k, x in v.items():
             if k in props:
-                r = validate(x, props[k], f"{path}.{k}")
+                r = _validate(x, props[k], f"{path}.{k}", checks)
                 if r:
                     return r
             else:
@@ -186,7 +238,7 @@ def validate(v, s, path="data"):
                 if ap is False:
                     return f"{path}.{k}", "not allowed here"
                 if isinstance(ap, dict):
-                    r = validate(x, ap, f"{path}.{k}")
+                    r = _validate(x, ap, f"{path}.{k}", checks)
                     if r:
                         return r
     return None
@@ -826,9 +878,10 @@ def parse_cloudevents(raw, headers):
     return None, "not a CloudEvent: structured (specversion in the body), batched or binary (ce-* headers)"
 
 
-def map_cloudevent(ev, declared):
+def map_cloudevent(ev, declared, later=None):
     """(accepted, sentence) for one incoming CloudEvent against a receiver's
-    declared types. accepted = {type, subject, data, ext}."""
+    declared types. accepted = {type, subject, data, ext}. `later`: see
+    `validate`."""
     if not isinstance(ev, dict):
         return None, "a CloudEvent is a JSON object"
     if ev.get("specversion") != "1.0":
@@ -848,7 +901,7 @@ def map_cloudevent(ev, declared):
     if len(json.dumps(data, separators=(",", ":")).encode()) > MAX_DATA_BYTES:
         return None, f"data is larger than {MAX_DATA_BYTES // 1024} KB"
     if t.get("schema"):
-        bad = validate(data, t["schema"])
+        bad = validate(data, t["schema"], later=later)
         if bad:
             return None, f"{bad[0]}: {bad[1]}"
     subj = ev.get("subject") if isinstance(ev.get("subject"), str) and ev.get("subject") else ev["id"]

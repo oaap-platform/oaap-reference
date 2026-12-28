@@ -17,6 +17,10 @@ network; never the internet).
 - **Backoff, then stop:** a failure waits 2^n seconds (at most an hour);
   after PUSH_FAILURES_MAX in a row the push stops (`stopped_at`), says why,
   and waits for `oaap events resume <instance>`; the feed still serves.
+- **One app never holds the others** (CS 1354): one loop serves every tenant,
+  so a delivery has a time for the whole of it (PUSH_TOTAL_S), an instance one
+  for its share of a pass (PUSH_INSTANCE_S), and whatever goes wrong with one
+  instance ends its turn, not the service.
 - **Where it starts:** an instance seen for the first time starts at the
   store's newest event -- the past is the feed's (§2.8), not a flood.
 """
@@ -29,6 +33,7 @@ import psycopg2
 import psycopg2.extras
 
 import bus_model as bm
+from linetime import bounded
 
 APPS = "/platform-apps"
 SECRETS_FILE = os.path.join(APPS, "twin-secrets.json")
@@ -39,6 +44,7 @@ STORE_PORT = int(os.environ.get("STORE_PORT", "5432"))
 GATEWAY = os.environ.get("OAAP_BUS_GATEWAY", "gateway:8099")
 IDLE_S = 1
 RETENTION_EVERY_S = 3600
+HOLD_S = 60                   # an app whose delivery broke here is asked again after that
 USER_AGENT = "oaap-bus/1"
 
 
@@ -59,9 +65,13 @@ def post(instance, body, headers, gateway=GATEWAY):
     host, _, port = gateway.partition(":")
     c = http.client.HTTPConnection(host, int(port or 80), timeout=bm.PUSH_TIMEOUT_S)
     try:
-        c.request("POST", f"/e/{instance}", body=body, headers=headers)
-        r = c.getresponse()
-        text = r.read(300).decode("utf-8", "replace").strip().replace("\n", " ")
+        with bounded(bm.PUSH_TOTAL_S) as line:
+            c.connect()
+            line.hold(c.sock)
+            c.request("POST", f"/e/{instance}", body=body, headers=headers)
+            r = c.getresponse()
+            # NUL: PostgreSQL takes none, and the text is kept as last_error
+            text = r.read(300).decode("utf-8", "replace").replace("\x00", "").strip().replace("\n", " ")
         return r.status, text[:200]
     except (OSError, http.client.HTTPException) as e:
         return 0, f"{type(e).__name__}: {e}"[:200]
@@ -100,8 +110,10 @@ def push_instance(cur, tenant, instance, entry, secret, send=post, now=None):
     rows = cur.fetchall()
     if not rows:
         return "nothing"
-    n = 0
+    n, until = 0, time.monotonic() + bm.PUSH_INSTANCE_S
     for r in rows:
+        if time.monotonic() > until:
+            break
         body = json.dumps(bm.envelope(r, tenant, r["source_app"]), separators=(",", ":")).encode()
         ts = int(time.time())
         status, why = send(instance, body, {
@@ -135,9 +147,38 @@ def connect(schema, creds):
                             cursor_factory=psycopg2.extras.RealDictCursor, connect_timeout=5)
 
 
+def push_tenant(conn, tid, items, secrets, quiet, held):
+    """One pass over a tenant's instances, each in its own transaction. `held`
+    = {instance: monotonic time before which it is not asked again}."""
+    for name, e in items:
+        if not secrets.get(name):
+            if quiet.get(name) != "secret":
+                log(f"{name}: no OAAP_EVENTS_SECRET on the node yet -- waiting")
+                quiet[name] = "secret"
+            continue
+        if held.get(name, 0) > time.monotonic():
+            continue
+        try:
+            with conn, conn.cursor() as cur:
+                what = push_instance(cur, tid, name, e, secrets[name])
+        except psycopg2.errors.UndefinedTable:
+            raise
+        except Exception as x:       # noqa: BLE001 -- this instance's turn, nobody else's
+            held[name] = time.monotonic() + HOLD_S
+            log(f"{name}: not delivered, again in {HOLD_S} s: {type(x).__name__}: "
+                f"{str(x).strip()[:160]}")
+            if conn.closed:
+                return
+            continue
+        held.pop(name, None)
+        if what not in ("nothing", "waiting", "stopped"):
+            log(f"{name}: {what}")
+        quiet.pop(name, None)
+
+
 def main():
     log(f"started, through {GATEWAY}")
-    quiet, last_retention = {}, 0.0
+    quiet, held, last_retention = {}, {}, 0.0
     while True:
         cat = (_json(CATALOG_FILE, {}) or {}).get("instances") or {}
         secrets = _json(EVENT_SECRETS_FILE, {}) or {}
@@ -161,17 +202,7 @@ def main():
                     quiet[schema] = "connect"
                 continue
             try:
-                for name, e in by_tenant.get(tid, []):
-                    if not secrets.get(name):
-                        if quiet.get(name) != "secret":
-                            log(f"{name}: no OAAP_EVENTS_SECRET on the node yet -- waiting")
-                            quiet[name] = "secret"
-                        continue
-                    with conn, conn.cursor() as cur:
-                        what = push_instance(cur, tid, name, e, secrets[name])
-                    if what not in ("nothing", "waiting", "stopped"):
-                        log(f"{name}: {what}")
-                    quiet.pop(name, None)
+                push_tenant(conn, tid, by_tenant.get(tid, []), secrets, quiet, held)
                 if retention:
                     with conn, conn.cursor() as cur:
                         cur.execute("DELETE FROM bus_events WHERE time < now() - %s * interval '1 day'",

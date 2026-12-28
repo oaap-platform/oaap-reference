@@ -2053,12 +2053,15 @@ def v1_inbound(label, name):
             # 0.9 (RFC-0127 D8): CloudEvents in -- every event of the delivery
             # maps to a declared type, or none is taken
             evs, why = bm.parse_cloudevents(raw, request.headers)
-            accepted = []
+            accepted, later = [], []        # the patterns of the whole delivery together
             for ev in evs or []:
-                a, why = bm.map_cloudevent(ev, (rec["events"] or {}).get("types") or [])
+                a, why = bm.map_cloudevent(ev, (rec["events"] or {}).get("types") or [], later)
                 if a is None:
                     break
                 accepted.append(a)
+            if evs is not None and not why:
+                bad = bm.patterns_error(later)
+                why = f"{bad[0]}: {bad[1]}" if bad else ""
             if evs is None or why:
                 with conn:
                     tsi.note(conn, rec["id"], error=why)

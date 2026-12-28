@@ -2636,6 +2636,30 @@ def foreign_origin():
     return "" if origin.lower() == site_origin().lower() else origin
 
 
+def foreign_form():
+    """Was this sign-in sent by a page of another origin? Such a page could
+    sign the visitor in as somebody else -- with its own account -- without
+    their noticing (CS 1354).
+
+    `Sec-Fetch-Site` decides where the browser sends it (https, localhost);
+    `same-site` is refused too, since a neighbour under the node's name is
+    another tenant's app. On plain http only `Origin` is left, compared by
+    host: the scheme and the port may differ behind a proxy. No header at all
+    is no browser's cross-origin form, but a script or a test.
+    """
+    site = request.headers.get("Sec-Fetch-Site", "").strip().lower()
+    if site:
+        return site not in ("same-origin", "none")
+    origin = request.headers.get("Origin", "").strip()
+    if not origin:
+        return False
+    try:
+        own = urlsplit("//" + (_forwarded("X-Forwarded-Host") or request.host)).hostname
+        return not own or urlsplit(origin).hostname != own
+    except ValueError:
+        return True
+
+
 def is_navigation():
     """Is the browser NAVIGATING here, rather than a script calling?
 
@@ -4076,6 +4100,13 @@ def login():
     # travels through the visitor's browser, so what comes back is an
     # input like any other (RFC-0040 D5).
     target = _return_target(request.form.get("next", ""))
+    if foreign_form():
+        print(f"login refused: sent by another site, from {_client_ip()}", flush=True)
+        return render_template_string(
+            LOGIN_PAGE, error="Diese Anmeldung kam von einer anderen Seite und wurde nicht "
+                              "ausgeführt. Bitte hier anmelden.",
+            has_users=_has_people(users), provider=login_provider_label(),
+            next=target), 403
     throttle_key = f"{_client_ip()}|{username}"
     if not _login_attempt(throttle_key):
         return render_template_string(
@@ -4711,6 +4742,10 @@ def terminal_enrol():
     rendered exactly once, by the portal, for the administrator standing
     at the machine. It must never travel in a URL.
     """
+    if foreign_form():
+        print(f"terminal refused: sent by another site, from {_client_ip()}", flush=True)
+        return ("Diese Anmeldung kam von einer anderen Seite und wurde nicht ausgeführt. "
+                "Bitte das Terminal aus dem Portal anmelden."), 403
     token = (request.form.get("key") or "").strip()
     # RFC-0159 M1: a key limited to an instance is judged against its own
     # limit here; every request of the session then keeps to it. Only a key
