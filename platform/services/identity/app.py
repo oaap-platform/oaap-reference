@@ -2685,6 +2685,35 @@ def foreign_form():
         return True
 
 
+def foreign_socket():
+    """Does a page of another origin open a WebSocket here (0.1.592)? The
+    browser sends the session's cookie along to every address under the
+    node's name, and no CORS rule stops the page from reading what comes
+    back: a neighbour's page would see and steer a desktop or a dashboard as
+    the person looking at it.
+
+    Asked for a session only: a key is never sent by itself. The upgrade is
+    recognised by what is left of it here -- the gateway drops `Connection`
+    and `Upgrade` from this call, and HTTP/2 has no `Sec-WebSocket-Key`. The
+    judgement is foreign_form's; on plain http the port counts too, since
+    there every instance is a port of the same host. No header at all is a
+    script, which could write any."""
+    h = request.headers
+    if not (h.get("Sec-WebSocket-Key") or h.get("Sec-WebSocket-Version")
+            or h.get("Sec-Fetch-Mode", "").strip().lower() == "websocket"):
+        return False
+    if foreign_form():
+        return True
+    if h.get("Sec-Fetch-Site") or not h.get("Origin"):
+        return False
+    try:
+        own = urlsplit("//" + (_forwarded("X-Forwarded-Host") or request.host)).port
+        page = urlsplit(h["Origin"].strip())
+        return own is not None and own != (page.port or {"https": 443}.get(page.scheme, 80))
+    except ValueError:
+        return True
+
+
 def is_navigation():
     """Is the browser NAVIGATING here, rather than a script calling?
 
@@ -3175,6 +3204,8 @@ def verify():
         return maintenance_response(maint, screen=bool(session.get("display_key")))
     if refusal is not None:
         return refusal
+    if _method not in ("key", "device") and foreign_socket():
+        return "Forbidden: this connection was opened by a page of another site", 403
     required = request.args.get("roles", "")
     if required and not set(required.split(",")) & set(user["roles"]):
         return "Forbidden: missing role", 403

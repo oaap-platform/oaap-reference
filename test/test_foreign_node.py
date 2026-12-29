@@ -85,7 +85,7 @@ ok("die Herkunft steht an der Kopplung, öffentlich sichtbar",
    dev["home"] == HOME and devices.public(dev)["home"] == HOME and devices.public(dev_h)["home"] == "")
 ok("gekoppelte Herkünfte: nur die fremde", devices.home_origins(st) == {HOME})
 sub = {"endpoint": "https://fcm.googleapis.com/fcm/send/x",
-       "keys": {"p256dh": b64u(b"\x04" + bytes(64)), "auth": b64u(bytes(16))}}
+       "keys": {"p256dh": phone_key(), "auth": b64u(bytes(16))}}
 why = devices.set_push(st, dev, sub, None, ["instance.down"], NOW)
 ok("D11: kein Push-Abo für eine fremde Kopplung", why and not dev.get("push"), why)
 ok("... am eigenen Knoten schon", devices.set_push(st, dev_h, sub, None, ["instance.down"], NOW) == "")

@@ -20,8 +20,10 @@ subject line, never a detail.
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import os
+import re
 import struct
 import time
 import urllib.error
@@ -55,12 +57,15 @@ def endpoint_refusal(url):
     """'' when `url` is an https endpoint of a known push service."""
     try:
         u = urllib.parse.urlsplit(str(url or ""))
+        port = u.port
     except ValueError:
+        return "Die Push-Adresse ist keine Adresse."
+    if not re.fullmatch(r"[!-~]*", str(url or "")):     # what no request line carries
         return "Die Push-Adresse ist keine Adresse."
     host = (u.hostname or "").lower()
     if u.scheme != "https" or not host or u.username or u.password:
         return "Die Push-Adresse muss https sein."
-    if u.port not in (None, 443):
+    if port not in (None, 443):
         return "Die Push-Adresse nennt einen fremden Port."
     for h in PUSH_HOSTS:
         if (h.startswith(".") and host.endswith(h)) or host == h:
@@ -77,7 +82,8 @@ def subscription_refusal(sub):
         return why
     if len(str(sub.get("endpoint"))) > 1024:
         return "Die Push-Adresse ist zu lang."
-    keys = sub.get("keys") or {}
+    keys = sub.get("keys")
+    keys = keys if isinstance(keys, dict) else {}
     try:
         p256dh, auth = ub64u(keys.get("p256dh")), ub64u(keys.get("auth"))
     except (ValueError, TypeError):
@@ -86,6 +92,11 @@ def subscription_refusal(sub):
         return "Der Push-Schlüssel des Handys ist kein P-256-Punkt."
     if len(auth) != 16:
         return "Das Push-Geheimnis des Handys muss 16 Bytes lang sein."
+    from cryptography.hazmat.primitives.asymmetric import ec
+    try:
+        ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), p256dh)
+    except ValueError:
+        return "Der Push-Schlüssel des Handys ist kein P-256-Punkt."
     return ""
 
 
@@ -192,19 +203,24 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def send(sub, payload, priv_b64, subject, urgency="normal", ttl=TTL, opener=None):
     """POST one message -> (outcome, said): 'sent', 'gone' (404/410: the
-    phone dropped the subscription -- forget it), or 'failed'."""
+    phone dropped the subscription -- forget it), or 'failed'. Never raises:
+    one phone's broken subscription must not cost the others their message
+    (0.1.592)."""
     why = endpoint_refusal(sub.get("endpoint"))
     if why:
         return "failed", why
-    url, headers, body = request_for(sub, payload, priv_b64, subject, urgency, ttl)
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        url, headers, body = request_for(sub, payload, priv_b64, subject, urgency, ttl)
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    except (ValueError, TypeError, AttributeError, KeyError) as e:
+        return "failed", f"das Abo des Handys ist unbrauchbar ({type(e).__name__})"
     op = opener or urllib.request.build_opener(_NoRedirect)
     try:
         with op.open(req, timeout=TIMEOUT) as r:
             code = r.status
     except urllib.error.HTTPError as e:
         code = e.code
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:
         return "failed", f"{urllib.parse.urlsplit(url).hostname}: {getattr(e, 'reason', e)}"[:200]
     host = urllib.parse.urlsplit(url).hostname
     if 200 <= code < 300:
