@@ -192,7 +192,7 @@ put("setup", "fremd.json", dict(REZEPT, id="fremd"))
 G = {"mqtt": [], "reads": [], "writes": [], "groups": {}, "publishes": [], "subscribes": []}
 REG = {"instances": {
     "kunde-halle": {"tenant": "t-kunde", "id": "i-h1", "app_id": "halle", "app_name": "Workshop-Halle", "name": "halle",
-                    "version": "0.6.0", "content": "content", "setup_recipes": "setup", "mqtt": True, "port": 8101,
+                    "version": MAN["app"]["version"], "content": "content", "setup_recipes": "setup", "mqtt": True, "port": 8101,
                     "config": [{"key": "HALLE_ANZEIGE", "label": "x"}, {"key": "HALLE_ASSISTENT", "label": "y"}]},
     "kunde-flows": {"tenant": "t-kunde", "id": "i-f1", "app_id": "node-red", "name": "flows", "version": "0.7.0", "port": 8102,
                     "setup": {"path": "/oaap/setup"}, "instance_rights": ["mqtt"], "granted": copy.deepcopy(G),

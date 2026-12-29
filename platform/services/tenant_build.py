@@ -204,6 +204,19 @@ LOCK_STALE_SECONDS = 3600
 PRESENT, ABSENT, CONFLICT = "present", "absent", "conflict"
 
 
+def package_folder(pkg, folder):
+    """(path, "") of a folder inside an unpacked package, or ("", why).
+    No part of the path may be a link (CS 1404): "a/data" with "a" linked
+    elsewhere is a folder of this machine, not of the package."""
+    root = os.path.realpath(pkg)
+    src = os.path.join(root, *folder.split("/"))
+    if not os.path.lexists(src):
+        return "", "the folder is not in the package"
+    if os.path.realpath(src) != src or not os.path.isdir(src):
+        return "", "not a folder (a link is not followed)"
+    return src, ""
+
+
 def iso_now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 

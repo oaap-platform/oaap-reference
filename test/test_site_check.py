@@ -131,6 +131,50 @@ ok("Zahlen behalten, kein Text der Seite", res["n"]["requests"] == fp.requests
    and "Verein" not in json.dumps(res) and "body" not in json.dumps(obs), res["n"])
 ok("Ziel steht im Ergebnis", res["host"] == HOST)
 
+print("\nNur die Ports einer Webseite (CS 1404)")
+fremd = HOST + ":8123"
+t = good_table()
+t[f"https://{HOST}/"] = (302, {"location": f"http://{fremd}/intern"}, b"")
+fp = FakeProbe(t)
+o = sc.collect(HOST, [], probe=fp)
+ok("KÖDER Umleitung auf einen anderen Port: nicht gefolgt, als anderer Ort genannt",
+   not any(":8123" in u for _m, u in fp.asked) and o.get("offsite") == fremd, (fp.asked, o))
+t = good_table()
+t[f"https://{HOST}/"] = (200, GOOD_HDR, (
+    f'<html><title>x</title><img src="http://{fremd}/bild"><script src="//{fremd}/s.js"></script>'
+    f'<link rel="stylesheet" href="https://{HOST}:99999/x.css"><a href="//{fremd}/weg?id=1">x</a>'
+    f'<img src="https://{HOST}:443/logo.png"></html>').encode())
+t[f"https://{HOST}/robots.txt"] = (200, {}, f"Sitemap: http://{fremd}/sitemap.xml\n".encode())
+fp = FakeProbe(t)
+o = sc.collect(HOST, [], probe=fp)
+ok("KÖDER Bild, Skript, Verweis und Sitemap auf einem anderen Port: nichts abgerufen",
+   not any(":8123" in u or ":99999" in u for _m, u in fp.asked), fp.asked)
+ok("der übliche Port ausgeschrieben zählt als dieselbe Seite",
+   any(":443/logo.png" in u for _m, u in fp.asked), fp.asked)
+import socket                                                 # noqa: E402
+lauscher = socket.create_server(("127.0.0.1", 0))
+lauscher.settimeout(0.5)
+_echt, gebaut = sc.Probe, []
+
+
+class Gemerkt(_echt):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        gebaut.append(self)
+
+
+sc.Probe = Gemerkt
+sc.collect("localhost.invalid", [], edge=True)
+sc.Probe = _echt
+r = gebaut[0].get(f"http://127.0.0.1:{lauscher.getsockname()[1]}/")
+try:
+    lauscher.accept()
+    kam = True
+except TimeoutError:
+    kam = False
+lauscher.close()
+ok("KÖDER der eigene Prober verbindet nur zu 80 und 443", r["refused"] and not kam, r)
+
 print("\nSicherheit (§3.1)")
 
 

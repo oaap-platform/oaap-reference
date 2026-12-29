@@ -294,6 +294,21 @@ try:
     os.symlink(secret, os.path.join(pkg, "assistants", "vorgaenge-link.json"))
 except (OSError, NotImplementedError):
     linked = False
+if linked:                                       # CS 1404: a link above the folder
+    fremd = tempfile.mkdtemp(prefix="oaap-fremd-")
+    os.makedirs(os.path.join(fremd, "daten"))
+    json.dump({"kunde": 1}, open(os.path.join(fremd, "daten", "geheim.json"), "w", encoding="utf-8"))
+    os.symlink(fremd, os.path.join(pkg, "a"))
+    import app_content as _ac                                 # noqa: E402
+    import app_templates as _at                               # noqa: E402
+    _ziel = tempfile.mkdtemp()
+    for _was, _r in (("Vorlagen", _at.extract(pkg, "a/daten", "vorgaenge", _ziel)),
+                     ("Inhalte", _ac.extract(pkg, "a/daten", "vorgaenge", _ziel))):
+        ok(f"KÖDER {_was}: ein Verweis über dem Ordner führt nicht aus dem Paket",
+           _r[0] == [] and "link is not followed" in _r[1][0]["reason"]
+           and "geheim" not in json.dumps(_r) and "kunde" not in json.dumps(_r), _r)
+    os.makedirs(os.path.join(pkg, "tief", "daten"))
+    ok("ein echter Unterordner bleibt lesbar", _at.extract(pkg, "tief/daten", "vorgaenge", _ziel) == ([], []))
 INST = {"tenant": "t-kunde", "id": "i0001", "app_id": "vorgaenge", "app_name": "Vorgänge",
         "name": "vorgaenge", "version": "0.18.0", "assistant_templates": "assistants"}
 meta = a.app_templates_publish_instance("kunde-vorgaenge", INST, pkg)

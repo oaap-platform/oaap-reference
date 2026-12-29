@@ -199,12 +199,9 @@ def extract(pkg, folder, app_id, dest):
     (published [{id, type, version, title, summary}], dropped [{file, reason}]).
     The package is data: only `*.json` directly inside, no link is followed."""
     published, dropped = [], []
-    src = os.path.join(pkg, folder)
-    try:
-        if not stat.S_ISDIR(os.lstat(src).st_mode):
-            return [], [{"file": folder, "reason": "not a folder (a link is not followed)"}]
-    except OSError:
-        return [], [{"file": folder, "reason": "the folder is not in the package"}]
+    src, why = tb.package_folder(pkg, folder)
+    if why:
+        return [], [{"file": folder, "reason": why}]
     os.makedirs(dest, mode=0o755, exist_ok=True)
     seen = set()
     for n in sorted(x for x in os.listdir(src) if x.endswith(".json")):

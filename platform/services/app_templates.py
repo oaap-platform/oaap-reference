@@ -355,13 +355,9 @@ def extract(pkg, folder, app_id, dest, rules=None):
     """Copy the valid templates of `pkg/folder` into `dest` (created) ->
     (published [{id, version, title}], dropped [{file, reason}])."""
     published, dropped = [], []
-    src = os.path.join(pkg, folder)
-    try:
-        st = os.lstat(src)
-    except OSError:
-        return [], [{"file": folder, "reason": "the folder is not in the package"}]
-    if not stat.S_ISDIR(st.st_mode):
-        return [], [{"file": folder, "reason": "not a folder (a link is not followed)"}]
+    src, why = tb.package_folder(pkg, folder)
+    if why:
+        return [], [{"file": folder, "reason": why}]
     names = sorted(n for n in os.listdir(src) if n.endswith(".json"))
     os.makedirs(dest, mode=0o755, exist_ok=True)
     seen = set()

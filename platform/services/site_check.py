@@ -412,6 +412,27 @@ def tech_cookie(name):
     return bool(TECH_COOKIE.search(name or ""))
 
 
+WEB_PORTS = (80, 443)
+
+
+def web_port_only(_ip, port):
+    """The guard of a site check (CS 1404): a site lives on the web's own
+    ports. The page decides what is read, and the node asks from inside --
+    any other port would be a look at the services behind its firewall."""
+    return "" if port in WEB_PORTS else f"port {port} is not a web site's"
+
+
+def _place_of(base, ref):
+    """The host a reference leads to, with its port when that is no web
+    port ("verein.de:8080" is another place than verein.de), or ""."""
+    try:
+        u = urllib.parse.urlsplit(urllib.parse.urljoin(base, ref))
+        host, port = (u.hostname or "").lower(), u.port
+    except ValueError:
+        return ""
+    return host if not host or port is None or port in WEB_PORTS else f"{host}:{port}"
+
+
 def _host_of(base, ref):
     try:
         return (urllib.parse.urlsplit(urllib.parse.urljoin(base, ref)).hostname or "").lower()
@@ -445,7 +466,7 @@ def collect(canon, aliases=(), ua=None, edge=False, probe=None):
     """Read the site (§2) -> observations. `edge`: the node sits behind an
     edge, so IPv4 only and IPv6 is not judged from here (M2)."""
     canon = (canon or "").lower()
-    p = probe or Probe(ua or user_agent(), ipv4_only=edge)
+    p = probe or Probe(ua or user_agent(), ipv4_only=edge, guard=web_port_only)
     t0 = time.time()
     base = f"https://{canon}/"
     obs = {"canon": canon, "edge": bool(edge)}
@@ -456,7 +477,7 @@ def collect(canon, aliases=(), ua=None, edge=False, probe=None):
         loc = r["h"].get("location")
         if r["status"] in (301, 302, 303, 307, 308) and loc and hops < MAX_REDIRECTS:
             nxt = urllib.parse.urljoin(url, loc)
-            nhost = _host_of(url, loc)
+            nhost = _place_of(url, loc)
             if nhost != canon:
                 obs["offsite"] = nhost
                 break
@@ -538,7 +559,7 @@ def collect(canon, aliases=(), ua=None, edge=False, probe=None):
         robots["sitemap"] = sitemap
     obs["robots"] = robots
     sm_url = robots["sitemap"] or base + "sitemap.xml"
-    sm_host = _host_of(base, sm_url)
+    sm_host = _place_of(base, sm_url)
     sitemap = {"named": bool(robots["sitemap"]), "host": sm_host if sm_host != canon else ""}
     sm_locs = []
     if sm_host == canon:
@@ -567,7 +588,7 @@ def collect(canon, aliases=(), ua=None, edge=False, probe=None):
         if not src or src.startswith("data:"):
             continue
         u = urllib.parse.urljoin(url, src)
-        if _host_of(base, u) == canon and u not in seen:
+        if _place_of(base, u) == canon and u not in seen:
             seen.add(u)
             named.append(u)
     big, uncached, hashed, fetched = [], 0, 0, 0
@@ -627,9 +648,11 @@ def collect(canon, aliases=(), ua=None, edge=False, probe=None):
                             + [(hr, "link") for hr, _t in page.anchors]):
             if not src or src.startswith(("#", "mailto:", "tel:", "javascript:", "data:")):
                 continue
+            if _place_of(url, src) != canon:
+                continue
             u = urllib.parse.urljoin(url, src)
             sp = urllib.parse.urlsplit(u)
-            if sp.scheme not in ("http", "https") or (sp.hostname or "").lower() != canon:
+            if sp.scheme not in ("http", "https"):
                 continue
             u = sp._replace(fragment="", scheme="https").geturl()
             if u in seen_p:
