@@ -147,7 +147,7 @@ K = setup()
 ok("A0 Ausgangslage: alle öffnen ihre Instanz",
    opens(K["api", "wiki"], "wiki") and opens(K["anna", "wiki"], "wiki"))
 n = a.instance_access_retire("wiki")
-ok("A1 Entfernen beendet Abo, Schlüssel und Ticket", n == {"clients": 1, "keys": 2, "tickets": 1}, n)
+ok("A1 Entfernen beendet Abo, Schlüssel und Ticket", n == {"clients": 1, "keys": 2, "tickets": 1, "people": 0}, n)
 ok("A2 ... keiner öffnet eine neue Instanz gleichen Namens",
    not opens(K["api", "wiki"], "wiki") and not opens(K["anna", "wiki"], "wiki"))
 ok("A3 ... die der anderen Instanz und der unbegrenzte bleiben",

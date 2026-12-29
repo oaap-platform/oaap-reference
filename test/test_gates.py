@@ -348,8 +348,8 @@ ok("... und eine ganze Site gilt deswegen nicht als veraltet (Identitaets-Kopfze
    "request_header -X-OAAP-Gate-Name" in full and not m._site_identity_stale(full))
 ok("eine Site mit der Kopfzeilenliste von vorher (ohne Tor-Streichung) ist veraltet (Marker)",
    m.cases_marker({"vorgaenge": INSTS["vorgaenge"]}, "vorgaenge").startswith(
-       f"{m.CASES_MARKER}14 "))
-ok("Blockformat 14", m.CASES_BLOCK_FORMAT == 14)
+       f"{m.CASES_MARKER}15 "))
+ok("Blockformat 15 (0.1.586)", m.CASES_BLOCK_FORMAT == 15)
 
 # store round trip
 m.save_gates(doc)

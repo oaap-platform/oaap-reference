@@ -5112,12 +5112,17 @@ def _names_instance(rec, instance):
     return bool(instance) and rec.get("instance") == instance
 
 
-def retire_instance_access(instance, who="root"):
+def retire_instance_access(instance, who="root", iid="", back=False):
     """Called by appctl when an instance is removed, and before a new one
     takes the name (0.1.585): its app clients, every key limited to it and
     every open ticket for one of them end -- they name it by its key, as the
-    terminals below do. -> counts {'clients', 'keys', 'tickets'}."""
-    n = {"clients": 0, "keys": 0, "tickets": 0}
+    terminals below do. -> counts {'clients', 'keys', 'tickets', 'people'}.
+
+    0.1.586: the people it invited are filed under its identity `iid`
+    (`former:<id>`; without one, nobody's), so whoever takes the name neither
+    reads nor locks them, nor hears of them. With `back` the instance of that
+    identity is being installed again under `instance` and gets them back."""
+    n = {"clients": 0, "keys": 0, "tickets": 0, "people": 0}
     if not instance:
         return n
     now = _now_iso()
@@ -5128,6 +5133,11 @@ def retire_instance_access(instance, who="root"):
             audit("app_client.remove", u.get("tenant", ""), subject=u["username"], who=who,
                   role="server_admin", detail=f"instance {instance} is gone")
         if gone:
+            save_users(users)
+        moved = _people_move(users, f"instance:{instance}", f"former:{iid or '-'}")
+        kept = _people_move(users, f"former:{iid}", f"instance:{instance}") if back and iid else 0
+        n["people"] = max(0, moved - kept)
+        if moved or kept:
             save_users(users)
         n["clients"] = len(gone)
         recs = load_couplings()
@@ -5151,7 +5161,7 @@ def follow_instance_access(old, new, who="root"):
     """Called by appctl when an instance gets another key: the same accesses
     keep opening the same instance. What lay under `new` belonged to an
     earlier one and ends first."""
-    n = {"clients": 0, "keys": 0, "tickets": 0}
+    n = {"clients": 0, "keys": 0, "tickets": 0, "people": 0}
     if not old or not new or old == new:
         return n
     retire_instance_access(new, who)
@@ -5164,7 +5174,8 @@ def follow_instance_access(old, new, who="root"):
                 renamed[u["username"]] = to
                 u.update(username=to, app_client=dict(ac, instance=new),
                          display_name=f"Abo {ac.get('label', '')} an {new}"[:80])
-        if renamed:
+        n["people"] = _people_move(users, f"instance:{old}", f"instance:{new}")
+        if renamed or n["people"]:
             save_users(users)
         n["clients"] = len(renamed)
         recs = load_couplings()
@@ -5184,7 +5195,7 @@ def follow_instance_access(old, new, who="root"):
     if any(n.values()):
         audit("instance.access", "", subject=new, who=who, role="server_admin",
               detail=f"followed from {old}: {n['clients']} client(s), {n['keys']} key(s), "
-                     f"{n['tickets']} ticket(s)")
+                     f"{n['tickets']} ticket(s), {n['people']} invited person(s)")
     return n
 
 
@@ -7901,7 +7912,7 @@ def _people_hours(t):
 
 def _people_public(u, realm, src, hours):
     try:
-        doc = realm.read(u["idp"]["subject"], src)
+        doc = realm.read(u["idp"]["subject"], _people_mark(u))
         status = people_kc.status_of(doc, (u.get("people") or {}).get("invited_at_ts"), hours)
     except people_kc.RealmError as e:
         status = "unknown" if e.status != 403 else "foreign"
@@ -7978,6 +7989,24 @@ def people_invite():
     return {"user_id": record["id"], "status": "invited", "ref": ref}, 201
 
 
+def _people_mark(u):
+    """The name the realm's own marker carries: the one the inviting instance
+    had then. Whose person it is NOW says `invited_by` (0.1.586)."""
+    return (u.get("people") or {}).get("mark") or (u.get("invited_by") or "")[len("instance:"):]
+
+
+def _people_move(users, was, now):
+    """Persons invited by `was` are `now`'s; the realm's marker is remembered."""
+    n = 0
+    for u in users:
+        if u.get("invited_by") == was:
+            if was.startswith("instance:"):
+                u.setdefault("people", {}).setdefault("mark", was[len("instance:"):])
+            u["invited_by"] = now
+            n += 1
+    return n
+
+
 def _people_mine(users, src, uid):
     u = next((x for x in users if x.get("id") == uid), None)
     if not u or u.get("invited_by") != f"instance:{src}":
@@ -8027,7 +8056,7 @@ def people_act(uid, action):
         sub = u["idp"]["subject"]
         try:
             if action == "resend":
-                st_now = people_kc.status_of(realm.read(sub, src),
+                st_now = people_kc.status_of(realm.read(sub, _people_mark(u)),
                                              (u.get("people") or {}).get("invited_at_ts"),
                                              _people_hours(t))
                 if st_now not in ("invited", "expired"):
@@ -8037,7 +8066,7 @@ def people_act(uid, action):
                 why = _people_limit(src, u.get("email", ""), "resend")
                 if why:
                     return {"error": why}, 429
-                realm.mail(sub, src, _people_hours(t))
+                realm.mail(sub, _people_mark(u), _people_hours(t))
                 _people_sent(src, u.get("email", ""), "resend")
                 u.setdefault("people", {})["invited_at_ts"] = time.time()
             else:
@@ -8049,7 +8078,7 @@ def people_act(uid, action):
                           detail="not locked by the app")
                     return {"error": "this person was not locked by the app -- an "
                                      "administrator of the tenant unlocks them"}, 409
-                realm.set_enabled(sub, src, action == "unlock")
+                realm.set_enabled(sub, _people_mark(u), action == "unlock")
                 changed = u.get("active", True) != (action == "unlock")
                 u["active"] = action == "unlock"
                 if action == "lock":

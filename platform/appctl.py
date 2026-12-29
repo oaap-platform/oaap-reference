@@ -8255,6 +8255,27 @@ def retained_data_refusal(name, tenant):
             f"choose a different name")
 
 
+def retained_app_refusal(reg, tenant, name, app_id, app_name=""):
+    """Why this APP may not take over what is left under this name, or ''
+    (0.1.586). The promise "reinstall under the same name and find the data
+    again" is made to the app that wrote it: another one would mount its
+    storage, read its secrets out of instance.env and answer for it wherever
+    the identity counts. A note from before 0.1.586 has no app id; there the
+    app's name has to match. Same tenant, so the message may say which app."""
+    rec = retained_record(reg, tenant, name)
+    if not rec:
+        return ""
+    if rec["app_id"] == app_id if rec.get("app_id") else (
+            bool(app_name) and rec.get("app_name") == app_name):
+        return ""
+    label = tenant_label(tenant)
+    scope = "" if single_tenant() or not label else f" --tenant {label}"
+    return (f"the name '{name}' belonged to another app ('{rec.get('app_name') or rec.get('app_id') or '?'}'), "
+            f"removed {str(rec.get('removed') or '?')[:10]}. Its data and settings are still on this node "
+            f"and are not handed to a different app -- choose a different name, or an administrator "
+            f"deletes them with 'sudo oaap app purge {name}{scope} --yes'")
+
+
 def former_names(inst):
     """The unexpired former names of an instance (RFC-0026 3.3).
 
@@ -22869,16 +22890,21 @@ def instance_keys_retire(name, keep_authz=False):
     return json.loads(out.strip().splitlines()[-1])
 
 
-def instance_access_retire(name):
+def instance_access_retire(name, iid="", back=False):
     """Every access limited to instance `name` ends with it (0.1.585): the
     subscriptions of its API, every key limited to it -- a person's too --,
     and the open tickets for either. They name the instance by its key, so the
     next one under that name would be open to them. Raises when identity does
-    not answer. Returns {'clients', 'keys', 'tickets'} (counts)."""
+    not answer. Returns {'clients', 'keys', 'tickets', 'people'} (counts).
+
+    `iid` is the identity of the instance that goes: the people it invited are
+    filed under it (0.1.586), so an app that takes the name does not get them.
+    `back`: the same instance is being installed again and gets them back."""
     out = _identity_exec(
         "import json, os, app as m\n"
-        "print(json.dumps(m.retire_instance_access(os.environ['OAAP_T_INST'])))\n",
-        {"OAAP_T_INST": name})
+        "print(json.dumps(m.retire_instance_access(os.environ['OAAP_T_INST'],"
+        " iid=os.environ['OAAP_T_ID'], back=bool(os.environ['OAAP_T_BACK']))))\n",
+        {"OAAP_T_INST": name, "OAAP_T_ID": iid or "", "OAAP_T_BACK": "1" if back else ""})
     return json.loads(out.strip().splitlines()[-1])
 
 
@@ -22894,17 +22920,19 @@ def instance_access_follow(old, new):
 
 def _access_words(n):
     return ", ".join(f"{n.get(k, 0)} {w}" for k, w in (
-        ("clients", "API subscription(s)"), ("keys", "key(s)"), ("tickets", "open ticket(s)"))
+        ("clients", "API subscription(s)"), ("keys", "key(s)"), ("tickets", "open ticket(s)"),
+        ("people", "invited person(s)"))
         if n.get(k))
 
 
-def instance_name_clear(name, tid):
+def instance_name_clear(name, tid, back=""):
     """Before a NEW instance takes a name: whatever an earlier one left under
     it ends (0.1.585). A removal cleans up best effort, and nodes before this
     version left things behind; here it must hold, so a failure stops the
-    install before anything is built."""
+    install before anything is built. `back`: the identity left under the
+    name, when this install takes it up again."""
     try:
-        gone = _access_words(instance_access_retire(name))
+        gone = _access_words(instance_access_retire(name, back, bool(back)))
         if has_profile("store") and _store_running():
             model_unbind(name)
             app_shares_end_all(name, tid or "", who="name taken again")
@@ -27346,6 +27374,11 @@ def mcp_sources_of(insts, scope):
         if mcp_store_kind(i):
             # manifest 0.23 (portal 2.20): named only when declared
             out[-1]["store_kind"] = mcp_store_kind(i)
+        if i.get("source") and package_from_operator(i["source"]):
+            # 0.1.586: `app` is what the package calls itself. Who treats an app
+            # id specially (a gateway approves a help's tools by itself) needs
+            # to know that the operator chose where the package came from.
+            out[-1]["from_operator"] = True
     twin = twin_mcp_source(me, out)
     if twin:
         out.append(twin)
@@ -29711,8 +29744,11 @@ CASES_APP_ID = "vorgaenge"
 # them straight to the `vorgaenge` instance's own address and claim any
 # source it likes. Named apart from IDENTITY_HEADERS on purpose: they
 # say where a report came from, not who is asking.
+# The last one, the instance's own id, goes only through the backend's case
+# door (0.1.586): a name is given again after a removal, the id is not.
 SOURCE_HEADERS = ("X-OAAP-Source-Instance", "X-OAAP-Source-App",
-                  "X-OAAP-Source-Version", "X-OAAP-Source-Tenant")
+                  "X-OAAP-Source-Version", "X-OAAP-Source-Tenant",
+                  "X-OAAP-Source-Id")
 
 # One line in each instance site that says which target and which source
 # version its feedback block was written for. The target lives in ANOTHER
@@ -29747,7 +29783,8 @@ CASES_MARKER = "# platform-feedback "
 #     target believes them on /platform/cases/gate.
 # 14: the desk door /platform/cases/desk(/*) beside the feedback route
 #     (RFC-0138 §5): the same identity, the same source headers.
-CASES_BLOCK_FORMAT = 14
+# 15: the backend's case door names the instance's id, every site strips it.
+CASES_BLOCK_FORMAT = 15
 
 # RFC-0069 stage 2: the NODE opens a case for its reboot plan in every
 # inbox on it. The credential is a key of the machine principal
@@ -30026,7 +30063,7 @@ def _platform_site_lines(routes, groups, scope, tenant, login_only):
             lines += _AUTH_NO_UPGRADE + ["\t\t}"]
         source = (scope or "-", me.get("app_id") or "-",
                   me.get("version") or "-",
-                  tenant or (instance_tenant_ref(me) if me else "-"))
+                  tenant or (instance_tenant_ref(me) if me else "-"), me.get("id") or "-")
         lines += _proxy(target, "\t\t", extra=[
             f"header_up {h} {v}" for h, v in zip(SOURCE_HEADERS, source)])
     lines.append("\t}")
@@ -39803,6 +39840,9 @@ def _install_from_dir(pkg, args, source):
         # tenant_for_new_instance).
         refusal = retained_data_refusal(
             name, tenant_for_new_instance(None, permit={"tenant": chosen_tenant}))
+        refusal = refusal or retained_app_refusal(
+            reg, tenant_for_new_instance(None, permit={"tenant": chosen_tenant}),
+            local, app["id"], app["name"])
         if refusal:
             die(refusal)
     # Same version onto production is refused (runtime spec 2.3) -- but
@@ -39909,7 +39949,8 @@ def _install_from_dir(pkg, args, source):
             die(why)
     # after every refusal above: an install that does not happen ends nothing
     if inst is None:
-        instance_name_clear(name, twin_tenant)
+        instance_name_clear(name, twin_tenant, back=(
+            retained_record(reg, twin_tenant, local) or {}).get("id", ""))
     if not is_artefact and not rehearsal:
         if authz_decl is not None:
             _authz_register_declaration(
@@ -40968,7 +41009,7 @@ def remove_instance(reg, name, purge):
         print(f"WARNING: could not retire the keys of '{local}': {e}. "
               "The next `oaap update` clears them (RFC-0062 D4).")
     try:
-        gone = _access_words(instance_access_retire(name))
+        gone = _access_words(instance_access_retire(name, inst.get("id") or ""))
         if gone:
             print(f"Ended what was limited to '{local}': {gone}.")
     except (Exception, SystemExit) as e:        # noqa: BLE001
@@ -41033,7 +41074,7 @@ def remove_instance(reg, name, purge):
     if inst.get("id"):
         kept[retained_key(tid, local)] = {
             "id": inst["id"], "name": local, "tenant": tid,
-            "app_name": inst.get("app_name", ""), "removed": _iso_now()}
+            "app_id": inst.get("app_id", ""), "app_name": inst.get("app_name", ""), "removed": _iso_now()}
         save_registry(reg)
     return f"removed '{local}'; data kept at {data_dir}"
 
@@ -41057,7 +41098,11 @@ def cmd_purge(args):
     """
     name = args.name
     reg = load_registry()
-    if name in reg["instances"]:
+    # The refusals have always said `--tenant`; until 0.1.586 the verb did
+    # not know it, and data left under one name by two tenants -- or under
+    # a name another tenant's instance has -- could not be deleted at all.
+    tid = resolve_tenant_arg(getattr(args, "tenant", "") or "")
+    if name in reg["instances"] and tid in ("", _instance_tenant_id(reg["instances"][name])):
         die(f"'{name}' is an installed instance — remove it first "
             f"('oaap app remove {name} --purge' deletes it with its data)")
 
@@ -41065,7 +41110,9 @@ def cmd_purge(args):
     # is unfinished: a note left by `oaap app remove` (the tenant tree),
     # and a bare directory under the old flat layout.
     matches = [(k, v) for k, v in (reg.get("retained") or {}).items()
-               if v.get("name") == name]
+               if v.get("name") == name and tid in ("", v.get("tenant"))]
+    if tid and not matches:
+        die(f"tenant '{tenant_label(tid)}' left no data behind under the name '{name}'")
     if len(matches) > 1:
         print(f"Several tenants left data behind under the name '{name}':")
         for k, v in sorted(matches):
@@ -41104,7 +41151,8 @@ def cmd_purge(args):
         print(f"This deletes {d} and everything in it —")
         print(f"the storage and the configured secrets of {whose}.")
         print("There is no undo and no backup taken here.")
-        print(f"Repeat with --yes to carry it out: oaap app purge {name} --yes")
+        scope = f" --tenant {label}" if tid else ""
+        print(f"Repeat with --yes to carry it out: oaap app purge {name}{scope} --yes")
         return
     shutil.rmtree(d, ignore_errors=True)
     if rkey:
@@ -49438,7 +49486,8 @@ def announce_artifact(name, manifest_text, artifact_sha, artifact_bytes,
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name or ""):
             raise ArtifactRejected(
                 "instance name: lowercase letters, digits and hyphens")
-        if grant_check("create", name, create_digest) is None:
+        permit = grant_check("create", name, create_digest)
+        if permit is None:
             raise ArtifactRejected(
                 "no valid creation grant for this instance — have an "
                 "administrator issue one in the portal (it is single-use "
@@ -49475,6 +49524,12 @@ def announce_artifact(name, manifest_text, artifact_sha, artifact_bytes,
         raise ArtifactRejected(
             "the announced manifest is invalid — "
             + (detail or "validate it against the published schema"))
+    if creating:
+        # asked before a byte is uploaded; the install asks again
+        why = retained_app_refusal(load_registry(), permit.get("tenant") or default_tenant_id(),
+                                   permit.get("name") or name, m["app"]["id"], m["app"]["name"])
+        if why:
+            raise ArtifactRejected(why)
     # A new instance has no envelope to widen: what the manifest asks
     # for IS the envelope the administrator agreed to when they issued
     # the grant. Reviewing it against nothing would refuse every first
@@ -50156,7 +50211,8 @@ def sideload_review(reg, zip_path, tenant, target_name, path=""):
         if instance_name_taken(reg, tenant, target_name, key):
             raise SideloadRefused(
                 name_taken_msg(target_name))
-        refusal = retained_data_refusal(key, tenant)
+        refusal = retained_data_refusal(key, tenant) or retained_app_refusal(
+            reg, tenant, target_name, m["app"]["id"], m["app"]["name"])
         if refusal:
             raise SideloadRefused(refusal)
         return m, sideload_envelope(m) + manifest_warnings(m), key, None, sha, size
@@ -50441,7 +50497,8 @@ def rehearsal_review(reg, source, new_name, code_from="", archive="", days=0):
     key = instance_key(tenant, new_name)
     if instance_name_taken(reg, tenant, new_name, key):
         raise RehearsalRefused(name_taken_msg(new_name))
-    refusal = retained_data_refusal(key, tenant)
+    refusal = retained_data_refusal(key, tenant) or retained_app_refusal(
+        reg, tenant, new_name, src.get("app_id", ""), src.get("app_name", ""))
     if refusal:
         raise RehearsalRefused(refusal)
 
@@ -53427,6 +53484,10 @@ def cmd_process_deploys(_args):
                                + ("" if single_tenant()
                                   else f", tenant '{label}', deploy under "
                                        f"'{key}'"))
+                        left = retained_record(reg, permit_tenant, local_name)
+                        if left:
+                            msg += (f". Data of a removed app ('{left.get('app_name') or '?'}') is still "
+                                    "under this name: only that app may take it, with its data")
         elif action == "rename":
             # RFC-0026 3.3. The tenant boundary is already handled: a
             # cross-tenant request never reaches here (see cross_tenant
@@ -58374,6 +58435,8 @@ def build_parser():
     ppu = sub.add_parser("purge",
                          help="delete data left behind by a removed instance")
     ppu.add_argument("name")
+    ppu.add_argument("--tenant", default="",
+                     help="tenant label: whose data, when several left some under this name")
     ppu.add_argument("--yes", action="store_true",
                      help="carry it out after reading what is deleted")
     ppu.set_defaults(fn=cmd_purge)

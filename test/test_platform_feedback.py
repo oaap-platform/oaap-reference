@@ -380,8 +380,8 @@ ok("der Block steht vor /platform/* und vor der App-Route",
 ok("eine App-Site traegt die Tuer NICHT",
    block(site("hbvp-portal"), "handle /platform/cases/node {") is None
    and block(site("fremd"), "handle /platform/cases/node {") is None)
-ok("der Marker zaehlt das Format 13 (RFC-0135: Tor-Kopfzeilen gestrichen), damit Sites auf der Platte nachgezogen werden",
-   m.CASES_BLOCK_FORMAT == 14 and f"{m.CASES_MARKER}14 " in body)
+ok("der Marker zaehlt das Format 15 (0.1.586: Kennung der Instanz), damit Sites auf der Platte nachgezogen werden",
+   m.CASES_BLOCK_FORMAT == 15 and f"{m.CASES_MARKER}15 " in body)
 ok("die Migration (Abschnitt 5) findet nichts mehr zu tun", m._cases_sites_behind() == [])
 
 print("")
