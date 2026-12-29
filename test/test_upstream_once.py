@@ -178,6 +178,26 @@ for have, want in (("oaap_session=S", ""), ("oaap_session=S; a=1", "a=1"), ("a=1
                    ("xoaap_session=1; oaap_session_x=2", "xoaap_session=1; oaap_session_x=2")):
     ok(f"{have!r} -> {want!r}", after(have) == want, after(have))
 
+print("=== Connection des Aufrufers (0.1.588) ===")
+hop = m.upstream_once("# x\n:80 {\n\thandle /a {\n\t\treverse_proxy app:1\n\t}\n}\n"
+                      "https://a.example, https://b.example {\n\troute {\n\t\treverse_proxy app:2\n\t}\n}\n"
+                      "http://a.example {\n\tredir https://{host}{uri} permanent\n}\n").split("\n")
+ok("jede Seite mit Ziel beginnt mit der Regel, eine Umleitung nicht",
+   [tuple(hop[i + 1:i + 5]) == m.HOP_LINES for i, ln in enumerate(hop) if re.match(r"^\S.*\{$", ln)]
+   == [True, True, False], hop)
+ok("ein zweites Mal ändert nichts", m.upstream_once("\n".join(hop)) == "\n".join(hop))
+ok("auch eine erzeugte Seite", site.split("\n") [1:5] == list(m.HOP_LINES), site[:400])
+ok("auch der Edge", all(ln in edge_text.split("\n") for ln in m.HOP_LINES), edge_text)
+with open(os.path.join(HERE, "..", "platform", "Caddyfile"), encoding="utf-8") as f:
+    base = f.read().split("\n")
+at = base.index(":80 {")
+ok("das feste Caddyfile trägt dieselben Zeilen vor dem ersten handle",
+   [ln for ln in base[at:next(i for i in range(at, len(base)) if base[i].startswith("\thandle"))]
+    if ln in m.HOP_LINES] == list(m.HOP_LINES))
+for have, up in (("Upgrade", True), ("keep-alive, Upgrade", True), ("upgrade,X-OAAP-User", True),
+                 ("X-OAAP-User", False), ("X-Upgrade", False), ("close", False)):
+    ok(f"Connection: {have} -> {'Upgrade' if up else 'weg'}", bool(re.search(m._HOP_RE, have)) == up)
+
 print("=== das Neuladen ergänzt, was andere schrieben ===")
 os.makedirs(m.CADDY_APPS_DIR, exist_ok=True)
 hand = os.path.join(m.CADDY_APPS_DIR, "von-hand.caddy")

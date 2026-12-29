@@ -83,7 +83,7 @@ ok("robots.txt: eine Gruppe Disallow, danach alle erlaubt",
 
 
 def rx_of(lines):
-    line = next(ln for ln in lines if "header_regexp" in ln)
+    line = next(ln for ln in lines if "header_regexp oaap_ai" in ln)
     return re.search(r'"\(\?i\)\((.*)\)"', line).group(1)
 
 

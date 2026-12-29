@@ -45,6 +45,14 @@
 # one of the strip blocks below is not a missing feature, it is an app
 # believing a name a visitor typed.
 :80 {
+	# What a caller writes into `Connection` a proxy drops before the app,
+	# the verified identity headers included (0.1.588). Put right here,
+	# before any handle; the same lines as appctl.HOP_LINES.
+	@oaap_hop_up header_regexp Connection `(?i)(^|,)\s*upgrade\s*(,|$)`
+	@oaap_hop_no not header_regexp Connection `(?i)(^|,)\s*upgrade\s*(,|$)`
+	request_header @oaap_hop_up Connection Upgrade
+	request_header @oaap_hop_no -Connection
+
 	handle /auth/* {
 		request_header -X-OAAP-User
 		request_header -X-OAAP-Roles

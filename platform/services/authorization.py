@@ -837,15 +837,51 @@ def _handing_on_refused(state, tenant, app, a, coll, context):
                 return f"the context '{fk}' is not one you hold"
     # The same for what a role fixes in values: a holder limited to area=news
     # does not hand on a role for area=sponsoring.
-    mine = {}
-    for rid in (state["collections"].get(a["collection"]) or {}).get("roles", []):
-        for fk, vs in ((state["roles"].get(rid) or {}).get("values") or {}).items():
-            mine.setdefault(fk, set()).update(vs)
-    for rid in coll["roles"]:
-        for fk, vs in (state["roles"][rid].get("values") or {}).items():
-            if fk in mine and not set(vs) <= mine[fk]:
-                return f"the role reaches a value of '{fk}' you do not hold"
+    # Fixed in the template or filled in the tenant is the same limit, and only
+    # this app's roles speak: another app's `area` is another field (CS 1396).
+    decl = _decl(state, tenant, app)
+    own = (state["collections"].get(a["collection"]) or {}).get("roles", [])
+    mine = _value_reach(state, tenant, app, decl, own)
+    for (ob, fk), want in _value_reach(state, tenant, app, decl, coll["roles"]).items():
+        if (ob, fk) in mine:
+            have = mine[(ob, fk)]
+        else:
+            # an object the holder does not have: the limit they carry on the
+            # same field elsewhere still holds
+            same = [vs for (_o, f), vs in mine.items() if f == fk]
+            have = set().union(*same) if same and None not in same else None
+        if have is not None and (want is None or not want <= have):
+            return f"the role reaches a value of '{fk}' you do not hold"
     return ""
+
+
+def _value_reach(state, tenant, app, decl, role_ids):
+    """{(object, field): values reached, None = every value} of the fields
+    with a value list, over these roles as far as they are of this app."""
+    lists = {(o["key"], f["key"]) for o in decl.get("objects") or []
+             for f in o.get("fields") or [] if "values" in f}
+    out = {}
+    for rid in role_ids:
+        r = state["roles"].get(rid)
+        if not r or r["app"] != app or r["tenant"] != tenant:
+            continue
+        try:
+            tpl = _template(decl, r["template"])
+        except AuthzError:
+            continue
+        for g in tpl.get("grants") or []:
+            for ob, fk in lists:
+                if ob != g.get("object"):
+                    continue
+                spec = g.get(fk)
+                if spec is None:
+                    out[(ob, fk)] = None
+                    continue
+                vs = ((r.get("values") or {}).get(fk) or [] if spec == VALUE
+                      else spec if isinstance(spec, list) else [spec])
+                if out.get((ob, fk), ()) is not None:
+                    out[(ob, fk)] = set(out.get((ob, fk), ())) | set(vs)
+    return out
 
 
 def _granting(state, tenant, holder, today):

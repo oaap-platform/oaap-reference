@@ -182,6 +182,36 @@ refuses("ein Verzeichnis ist keine Paketdatei",
         lambda: cs.stage(BASE, dict(e, package=dict(
             e["package"], zip="packages/website")), STAGE, 10_000_000), "regular")
 
+print("\n=== eine Pipe haelt niemanden auf (0.1.588) ===")
+if hasattr(os, "mkfifo"):
+    import signal
+
+    def zu_lang(*_a):
+        raise RuntimeError("haengt")
+    signal.signal(signal.SIGALRM, zu_lang)
+    os.mkfifo(os.path.join(BASE, "rohr.zip"))
+    signal.alarm(5)
+    refuses("ein Paket, das eine Pipe ist, wird sofort abgelehnt",
+            lambda: cs.open_regular(BASE, "rohr.zip"), "not a regular file")
+    echt = cs.os.lstat
+    liste = os.path.join(BASE, cs.LIST_FILE)
+    write_list([])
+    st_vorher = echt(liste)
+    os.remove(liste)
+    os.mkfifo(liste)
+    # zwischen Ansehen und Oeffnen getauscht
+    cs.os.lstat = lambda p, *a, **k: st_vorher if p == liste else echt(p, *a, **k)
+    signal.alarm(5)
+    refuses("eine Liste, die nach dem Ansehen zur Pipe wird, auch",
+            lambda: cs.read_list(BASE), "not a regular file")
+    signal.alarm(0)
+    cs.os.lstat = echt
+    os.remove(liste)
+    os.remove(os.path.join(BASE, "rohr.zip"))
+with open(os.path.join(BASE, cs.LIST_FILE), "w", encoding="utf-8") as f:
+    f.write("[" * 200000)
+refuses("eine zu tief verschachtelte Liste ist ein Satz, kein Absturz", lambda: cs.read_list(BASE), "JSON")
+
 print("\n=== aufraeumen ===")
 import time                                                    # noqa: E402
 old = os.path.join(STAGE, "pkg-alt.zip")

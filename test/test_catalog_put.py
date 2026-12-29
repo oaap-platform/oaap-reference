@@ -293,6 +293,34 @@ os.remove(box)
 code, out = put_cli("bdt-bdt-app-test", wait=1)
 ok("der Katalog antwortet nicht: 'noch nicht geantwortet', nicht 'abgelehnt'",
    code == 0 and "not answered" in out, out)
+
+
+def rohr():
+    """Legt statt der Antwort eine Pipe hin, sobald der Zettel da ist."""
+    bis = time.time() + 10
+    while time.time() < bis:
+        for n in os.listdir(box) if os.path.isdir(box) else []:
+            if n.endswith(".json") and not n.endswith(".result.json"):
+                try:
+                    os.mkfifo(os.path.join(box, n[:-5] + ".result.json"))
+                except FileExistsError:
+                    pass
+                return
+        time.sleep(0.05)
+
+
+for n in os.listdir(box):
+    os.remove(os.path.join(box, n))
+threading.Thread(target=rohr, daemon=True).start()
+antwort = []
+t = threading.Thread(target=lambda: antwort.append(put_cli("bdt-bdt-app-test", wait=8)), daemon=True)
+t.start()
+t.join(15)
+ok("eine Pipe statt der Antwort hält niemanden auf (0.1.588)",
+   not t.is_alive() and antwort and antwort[0][0] != 0 and "not a file" in antwort[0][1], antwort)
+for n in os.listdir(box):
+    if n.endswith(".result.json"):
+        os.remove(os.path.join(box, n))
 STOP.clear()
 threading.Thread(target=catalog_loop, daemon=True).start()
 deadline = time.time() + 5

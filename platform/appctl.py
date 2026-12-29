@@ -29542,10 +29542,43 @@ SESSION_STRIP = ("header_up Cookie `(^|;)\\s*oaap_session=[^;]*` \"\"",
                  "header_up Cookie `^\\s*;\\s*` \"\"")
 
 
+# 0.1.588: a caller names in `Connection` the headers a proxy drops before
+# it passes a request on (hop-by-hop). Caddy obeys that AFTER it wrote the
+# headers the platform vouches for, so `Connection: X-OAAP-User` took the
+# verified name away from the app again, and X-OAAP-Twin-Door from the twin.
+# So every site that proxies puts the header right at its entry, before any
+# handle: `Upgrade` when the caller asks for one (WebSocket), otherwise none.
+_HOP_RE = r"(?i)(^|,)\s*upgrade\s*(,|$)"
+HOP_LINES = (f"\t@oaap_hop_up header_regexp Connection `{_HOP_RE}`",
+             f"\t@oaap_hop_no not header_regexp Connection `{_HOP_RE}`",
+             "\trequest_header @oaap_hop_up Connection Upgrade",
+             "\trequest_header @oaap_hop_no -Connection")
+_SITE_OPEN_RE = re.compile(r"^[^\s#{}(].*\{\s*$")
+
+
+def _hop_by_hop(lines):
+    """HOP_LINES at the head of every site that proxies and lacks them."""
+    out, i = [], 0
+    while i < len(lines):
+        out.append(lines[i])
+        i += 1
+        if not _SITE_OPEN_RE.match(lines[i - 1]):
+            continue
+        end = next((k for k in range(i, len(lines)) if lines[k].rstrip() == "}"), len(lines))
+        body = lines[i:end]
+        if any(ln.lstrip().startswith("reverse_proxy ") for ln in body):
+            out += HOP_LINES
+            body = [ln for ln in body if ln not in HOP_LINES]
+        out += body
+        i = end
+    return out
+
+
 def upstream_once(text, nets=None):
     """The site text with `keepalive off` in every reverse_proxy block,
-    without the login cookie towards every app, and with every target of this
-    node by its full name (0.1.556). Idempotent."""
+    without the login cookie towards every app, with every target of this
+    node by its full name (0.1.556), and with the caller's `Connection`
+    put right in every site that proxies (0.1.588). Idempotent."""
     nets = container_nets() if nets is None else nets
     edge = text.startswith(EDGE_SITE_MARK)
     lines, out, i = text.split("\n"), [], 0
@@ -29584,7 +29617,7 @@ def upstream_once(text, nets=None):
                 body += [f"{ind}\ttransport http {{", f"{ind}\t\t{UPSTREAM_ONCE}",
                          f"{ind}\t}}"]
         out += [f"{ind}reverse_proxy {target} {{"] + body + [f"{ind}}}"]
-    return "\n".join(out)
+    return "\n".join(_hop_by_hop(out))
 
 
 def sweep_upstreams():
@@ -51705,8 +51738,9 @@ def catalog_put(name, catalog="", by="", wait=CATALOG_PUT_WAIT):
         deadline = time.time() + max(0, wait)
         while True:
             try:
-                rfd = os.open(stem + ".result.json", os.O_RDONLY | nofollow,
-                              dir_fd=fd)
+                # O_NONBLOCK: a pipe under this name must not hold the worker
+                rfd = os.open(stem + ".result.json",
+                              os.O_RDONLY | nofollow | os.O_NONBLOCK, dir_fd=fd)
             except FileNotFoundError:
                 if time.time() >= deadline:
                     return (None, "the catalog has not answered yet -- is it "

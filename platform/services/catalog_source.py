@@ -126,7 +126,9 @@ def open_regular(base, rel):
             nxt = os.open(p, os.O_RDONLY | os.O_DIRECTORY | nofollow, dir_fd=fd)
             os.close(fd)
             fd = nxt
-        last = os.open(parts[-1], os.O_RDONLY | nofollow, dir_fd=fd)
+        # O_NONBLOCK: opening a pipe waits for a writer otherwise, and the
+        # deploy worker with it, for every tenant (CS 1396)
+        last = os.open(parts[-1], os.O_RDONLY | nofollow | os.O_NONBLOCK, dir_fd=fd)
     except OSError:
         raise CatalogError(f"package file '{rel}' does not exist or goes "
                            "through a symbolic link")
@@ -199,9 +201,13 @@ def read_list(base):
     if st.st_size > MAX_LIST_BYTES:
         raise CatalogError("the catalog's list is too large")
     try:
-        with open(path, encoding="utf-8") as f:
-            doc = json.load(f)
-    except (OSError, ValueError) as e:
+        # opened like a package: what lstat saw may be a pipe by now
+        with open_regular(base, LIST_FILE) as f:
+            raw = f.read(MAX_LIST_BYTES + 1)
+        if len(raw) > MAX_LIST_BYTES:
+            raise CatalogError("the catalog's list is too large")
+        doc = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, RecursionError) as e:
         raise CatalogError(f"the catalog's list is not valid JSON: {e}")
     if not isinstance(doc, dict) or not isinstance(doc.get("apps"), list):
         raise CatalogError("the catalog's list has no 'apps' list")

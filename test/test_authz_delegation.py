@@ -367,6 +367,48 @@ names = {x["name"] for row in door("get", "grantable",
 ok("grantable sagt dasselbe wie die Tuer",
    "Hilfe News" in names and "Hilfe Sponsoring" not in names, names)
 
+# 0.1.588: ein Wert, den die Vorlage selbst festlegt, ist dieselbe Grenze
+FEST = {"objects": [{"key": "news", "title": "News", "activities": ["read", "publish"],
+                     "fields": [{"key": "area", "values": ["news", "sponsoring"]}]}],
+        "role_templates": [
+            {"key": "leitung", "title": "Leitung News", "may_grant": ["hilfe", "alles"],
+             "grants": [{"object": "news", "activities": ["publish"], "area": ["news"]}]},
+            {"key": "chef", "title": "Chef", "may_grant": ["hilfe", "alles"],
+             "grants": [{"object": "news", "activities": ["publish"]}]},
+            {"key": "alles", "title": "Ohne Grenze",
+             "grants": [{"object": "news", "activities": ["read"]}]},
+            {"key": "hilfe", "title": "Hilfe",
+             "grants": [{"object": "news", "activities": ["read"], "area": "$value"}]}]}
+ok("die Erklärung ist gültig", az.validate_declaration(FEST) == [], az.validate_declaration(FEST))
+
+
+def reicht(vorlage, ziel, wert=None, dazu=None):
+    s = az.empty_state()
+    az.register(s, "t", "a", "1", FEST)
+    az.register(s, "t", "b", "1", FEST)
+    rollen = [az.create_role(s, "t", "a", vorlage, "Mein", None)]
+    if dazu:
+        rollen.append(az.create_role(s, "t", "b", "hilfe", "Anderswo", {"area": [dazu]}))
+    meins = az.create_collection(s, "t", "Meins", rollen)
+    gibt = az.create_collection(s, "t", "Gibt", [
+        az.create_role(s, "t", "a", ziel, "Gibt", {"area": [wert]} if wert else None)])
+    az.assign(s, "t", meins, "anna")
+    try:
+        az.hand_on(s, "t", "a", "anna", "bob", gibt)
+        return ""
+    except az.AuthzError as e:
+        return str(e)
+
+
+ok("fester Wert news gibt news weiter", reicht("leitung", "hilfe", "news") == "")
+ok("KOEDER: fester Wert news gibt sponsoring nicht weiter", "value" in reicht("leitung", "hilfe", "sponsoring"))
+ok("KOEDER: und keine Rolle ohne Grenze", "value" in reicht("leitung", "alles"))
+ok("KOEDER: der Wert aus einer anderen App zählt nicht",
+   "value" in reicht("leitung", "hilfe", "sponsoring", dazu="sponsoring"))
+ok("ohne Grenze gibt jeden Wert weiter, auch mit einer Grenze in einer anderen App",
+   reicht("chef", "hilfe", "sponsoring") == "" and reicht("chef", "alles", dazu="news") == ""
+   and reicht("chef", "hilfe", "sponsoring", dazu="news") == "")
+
 # --- Maschinen --------------------------------------------------------------
 r = give("Untertrainer", target="u-agent")
 ok("Maschine bekommt an dieser Tuer kein may_grant: 403",
