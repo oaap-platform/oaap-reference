@@ -163,6 +163,7 @@ a.subprocess.run = fake
 a.image_uid = lambda image: None
 a.state_view_write = lambda *x, **k: None
 a.reload_gateway = lambda: None
+a.instance_access_retire = lambda name: {}      # 0.1.585: identity gibt es hier nicht
 a.refresh_destinations = lambda *x, **k: None
 REAL_WRITE = a.write_destinations_caddy
 a.write_destinations_caddy = lambda *x, **k: False

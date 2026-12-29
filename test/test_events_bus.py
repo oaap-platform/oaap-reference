@@ -474,8 +474,8 @@ ok("Namen werden als SQL-Literal gesetzt", "'x''; DROP TABLE y; --'" in SQL[-1][
 n0 = len(SQL)
 a.events_follow_instance({"tenant": "kein-mandant"}, "evp-b")
 ok("ohne gueltigen Mandanten: nichts", len(SQL) == n0)
-rsrc = inspect.getsource(a.remove_instance) + inspect.getsource(a.rename_instance)
-ok("remove_instance und rename_instance rufen es", rsrc.count("events_follow_instance(") == 2)
+rsrc = inspect.getsource(a.remove_instance) + inspect.getsource(a.rekey_instance)
+ok("remove_instance und rekey_instance rufen es (0.1.585: auch die Mandanten-Umbenennung)", rsrc.count("events_follow_instance(") == 2)
 
 print()
 print("all events-bus checks passed" if not fails else f"{fails} check(s) FAILED")

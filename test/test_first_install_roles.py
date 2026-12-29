@@ -49,6 +49,7 @@ def ok(label, cond, detail=""):
 
 m.run = lambda cmd, *a, **kw: types.SimpleNamespace(stdout="", stderr="", returncode=0)
 m.reload_gateway = lambda: None
+m.instance_access_retire = lambda name: {}      # 0.1.585: identity gibt es hier nicht
 m.image_uid = lambda img: None
 m.recreate_instance_containers = lambda name, *a, **kw: None
 m.container_env = lambda container: None

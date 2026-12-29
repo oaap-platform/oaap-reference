@@ -779,7 +779,7 @@ check("auch beim Entfernen und beim Konfigurieren",
       and m.cross_tenant_refusal("config", "studio") == "unknown instance")
 check("eine Installation dagegen hoert, dass der Name vergeben ist",
       m.cross_tenant_refusal("install", "studio")
-      == "an instance named 'studio' already exists")
+      == "an instance named 'studio' already exists, or the name still answers after a rename")
 check("und erfaehrt dabei nicht, wem er gehoert",
       "tenant" not in m.cross_tenant_refusal("install", "studio")
       and "cls" not in m.cross_tenant_refusal("install", "studio"))

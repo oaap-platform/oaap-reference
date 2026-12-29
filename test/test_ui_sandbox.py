@@ -45,6 +45,7 @@ NETS = {"oaap_default": ["172.18.0.0/16"]}
 m.docker_subnets = lambda net=None: [ipaddress.ip_network(s) for k, v in NETS.items()
                                      for s in v if net is None or k == net]
 m.run = lambda cmd, *a, **kw: types.SimpleNamespace(stdout="", stderr="", returncode=0)
+m.instance_access_retire = lambda name: {}      # 0.1.585: identity gibt es hier nicht
 m.reload_gateway = lambda: None
 m.image_uid = lambda img: None
 m.recreate_instance_containers = lambda name, *a, **kw: None

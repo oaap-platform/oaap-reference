@@ -53,6 +53,7 @@ def fake_run(cmd, *a, **kw):
 
 RECREATED = []
 m.run = fake_run
+m.instance_access_retire = lambda name: {}      # 0.1.585: identity gibt es hier nicht
 m.reload_gateway = lambda: None
 m.image_uid = lambda img: None
 m.recreate_instance_containers = lambda name, *a, **kw: RECREATED.append(name)

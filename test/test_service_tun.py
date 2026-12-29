@@ -57,6 +57,7 @@ def fake_run(cmd, *x, **kw):
 
 
 a.run = fake_run
+a.instance_access_retire = lambda name: {}      # 0.1.585: identity gibt es hier nicht
 a.subprocess.run = lambda *x, **k: types.SimpleNamespace(
     stdout="", stderr="", returncode=0)
 a.ensure_app_network = lambda name, closed=None: "net-" + name

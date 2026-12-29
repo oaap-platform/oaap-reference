@@ -5108,6 +5108,104 @@ def _display_retire(rec, actor_name, role):
           detail=f"key {rec['id']}, {rec['display'].get('place', '')}, {rec['paths'][0]['path']}")
 
 
+def _names_instance(rec, instance):
+    return bool(instance) and rec.get("instance") == instance
+
+
+def retire_instance_access(instance, who="root"):
+    """Called by appctl when an instance is removed, and before a new one
+    takes the name (0.1.585): its app clients, every key limited to it and
+    every open ticket for one of them end -- they name it by its key, as the
+    terminals below do. -> counts {'clients', 'keys', 'tickets'}."""
+    n = {"clients": 0, "keys": 0, "tickets": 0}
+    if not instance:
+        return n
+    now = _now_iso()
+    with users_rw() as users:
+        gone = [u for u in users if _names_instance(u.get("app_client") or {}, instance)]
+        for u in gone:
+            users.remove(u)
+            audit("app_client.remove", u.get("tenant", ""), subject=u["username"], who=who,
+                  role="server_admin", detail=f"instance {instance} is gone")
+        if gone:
+            save_users(users)
+        n["clients"] = len(gone)
+        recs = load_couplings()
+        for r in recs:
+            if _names_instance(r, instance) and r.get("state") == "open":
+                r.update(state="withdrawn", withdrawn=now, withdrawn_by=who)
+                n["tickets"] += 1
+        if n["tickets"]:
+            _save(COUPLINGS_FILE, recs)
+    names = {u["username"] for u in gone}
+    for k in load_keys():
+        if not k["revoked"] and (_names_instance(k, instance) or k["principal"] in names):
+            revoke_key(k["id"])
+            n["keys"] += 1
+            audit("key.revoke", k.get("tenant", ""), subject=k["principal"], who=who,
+                  role="server_admin", detail=f"key {k['id']}, instance {instance} is gone")
+    return n
+
+
+def follow_instance_access(old, new, who="root"):
+    """Called by appctl when an instance gets another key: the same accesses
+    keep opening the same instance. What lay under `new` belonged to an
+    earlier one and ends first."""
+    n = {"clients": 0, "keys": 0, "tickets": 0}
+    if not old or not new or old == new:
+        return n
+    retire_instance_access(new, who)
+    renamed = {}
+    with users_rw() as users:
+        for u in users:
+            ac = u.get("app_client") or {}
+            if _names_instance(ac, old):
+                to = f"{API_PREFIX}{new}.{ac.get('label', '')}"
+                renamed[u["username"]] = to
+                u.update(username=to, app_client=dict(ac, instance=new),
+                         display_name=f"Abo {ac.get('label', '')} an {new}"[:80])
+        if renamed:
+            save_users(users)
+        n["clients"] = len(renamed)
+        recs = load_couplings()
+        for r in recs:
+            if _names_instance(r, old) and r.get("state") == "open":
+                r.update(instance=new, principal=renamed.get(r.get("principal"), r.get("principal")))
+                n["tickets"] += 1
+        if n["tickets"]:
+            _save(COUPLINGS_FILE, recs)
+        with _keys_lock():
+            keys = load_keys()
+            for k in keys:
+                if _names_instance(k, old):
+                    n["keys"] += not k["revoked"]
+                    k.update(instance=new, principal=renamed.get(k["principal"], k["principal"]))
+            _save(KEYS_FILE, keys)
+    if any(n.values()):
+        audit("instance.access", "", subject=new, who=who, role="server_admin",
+              detail=f"followed from {old}: {n['clients']} client(s), {n['keys']} key(s), "
+                     f"{n['tickets']} ticket(s)")
+    return n
+
+
+def instance_access_leftovers(names):
+    """{instance: [what]} of live accesses to instances not in `names`.
+    A capability's scope (`oaap.…`) is no instance."""
+    out, names = {}, set(names)
+
+    def note(inst, what):
+        if inst and inst not in names and not inst.startswith("oaap."):
+            out.setdefault(inst, []).append(what)
+    for u in load_users():
+        ac = u.get("app_client") or {}
+        note(ac.get("instance"), f"API subscription '{ac.get('label', '')}'")
+    now = _now_iso()
+    for k in load_keys():
+        if not k["revoked"] and not (k.get("expires") and k["expires"] <= now):
+            note(k["instance"], f"key {k['id']} of {k['principal']}")
+    return out
+
+
 def retire_instance_terminals(instance, who="root"):
     """Called by appctl when an instance is removed or gets another key:
     its displays and the workplace terminals limited to it end. They name

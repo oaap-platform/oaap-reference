@@ -271,17 +271,31 @@ def _client_record(label):
     if c or not label.startswith(tas.LABEL_PREFIX):
         return c
     inst = tas.instance_of(label)
-    where = resolve_instance(inst) if inst else None
-    if where is None:
+    if not inst:
         return None
-    conn = get_conn(where["tenant"])
-    if conn is None:
-        return None
-    try:
-        with conn:
-            return tas.record(conn, where["tenant"], CLIENT_PREFIX + label)
-    finally:
-        conn.close()
+    where = resolve_instance(inst)
+    first = [t for t in (_SHARE_TENANT.get(label), (where or {}).get("tenant")) if t]
+    # 0.1.585: a renamed instance keeps the shares it laid, under the name
+    # they were laid with -- then the row is looked for in every tenant
+    rest = sorted(_load_json(TENANTS_FILE, {}).get("tenants") or {})
+    for tid in dict.fromkeys(first + rest):
+        conn = get_conn(tid)
+        if conn is None:
+            continue
+        try:
+            with conn:
+                rec = tas.record(conn, tid, CLIENT_PREFIX + label)
+        finally:
+            conn.close()
+        if rec:
+            if len(_SHARE_TENANT) > 1000:
+                _SHARE_TENANT.clear()
+            _SHARE_TENANT[label] = tid
+            return rec
+    return None
+
+
+_SHARE_TENANT = {}      # label of an app share -> the tenant its row was found in
 
 
 def tenant_record(tenant_id):
@@ -3741,9 +3755,7 @@ def v1_app_share_end(principal):
         return fail
     name, _tid, _origin, conn = got
     try:
-        if not principal.startswith(f"{tas.PREFIX}{name}-"):
-            return jsonify({"error": "not a share of this app"}), 404
-        with conn:
+        with conn:              # the row says whose it is, not the name it was laid under
             rows = [r for r in tas.of_instance(conn, name) if r["principal"] == principal]
         if not rows:
             return jsonify({"error": "not a share of this app"}), 404

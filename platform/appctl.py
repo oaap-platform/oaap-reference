@@ -8445,10 +8445,27 @@ def name_taken_msg(local):
     thing holds it (`oaap.core.tenant` 2.4). Since RFC-0042 T1 that
     second half matters more: the holder may now be a tenant label.
     """
-    return f"an instance named '{local}' already exists"
+    return (f"an instance named '{local}' already exists, or the name still answers "
+            "after a rename")
 
 
-def instance_name_taken(reg, tenant, local, key=None):
+def former_name_held(reg, tenant, local, key, mine=""):
+    """True while a renamed instance still answers under this name or this
+    node key (RFC-0026 3.3: a name that still routes somewhere is not handed
+    to someone else). `mine` is the instance that asks: it may go back.
+
+    0.1.585: nobody asked at install. On oaap-test a new app under the old
+    name of a renamed one gave the gateway two sites for one address -- it
+    refused the whole configuration, for every tenant, until one of them
+    was gone."""
+    tid = resolve_tenant(tenant)
+    return any(k != mine and isinstance(i, dict)
+               and (key in former_keys(i)
+                    or (resolve_tenant(i.get("tenant")) == tid and local in former_names(i)))
+               for k, i in (reg.get("instances") or {}).items())
+
+
+def instance_name_taken(reg, tenant, local, key=None, mine=""):
     """True when no NEW instance may be created under this name.
 
     THE place that answers it. There are nine doors into the instance
@@ -8463,6 +8480,8 @@ def instance_name_taken(reg, tenant, local, key=None):
     if key in (reg.get("instances") or {}):
         return True
     if find_instance(reg, tenant, local)[1] is not None:
+        return True
+    if former_name_held(reg, tenant, local, key, mine):
         return True
     # RFC-0122 §5.2 rule 3: one namespace per tenant with guest stacks
     if stack_name_taken(tenant, local):
@@ -17150,7 +17169,8 @@ def _tenant_portal_name_cli(args, tenants):
         return
     reg = load_registry()
     held = sorted(k for k, i in reg["instances"].items()
-                  if resolve_tenant(i.get("tenant")) == tid and instance_name(k, i) == new)
+                  if resolve_tenant(i.get("tenant")) == tid
+                  and new in [instance_name(k, i)] + former_names(i))
     if held or stack_name_taken(tid, new):
         die(f"an instance of '{label}' is called '{new}' -- the portal name would take its address")
     until = (datetime.datetime.now(datetime.timezone.utc)
@@ -20717,9 +20737,9 @@ def cmd_data_model(args):
     the service not running, gets the same two-step refusal 'store'
     itself uses -- never a raw docker/psql error.
     """
-    if args.action not in ("types", "show", "register", "alias", "bindings"):
+    if args.action not in ("types", "show", "register", "alias", "bindings", "release"):
         die(f"unknown action '{args.action}' for 'data model' — available: "
-            "types, show, register, alias, bindings")
+            "types, show, register, alias, bindings, release")
     if not has_profile("store"):
         die("this node has no profile 'store' — the model registry lives "
             "in it (oaap.data.model 0.1 §2.1). Add it first: "
@@ -20727,6 +20747,13 @@ def cmd_data_model(args):
     if not _store_running():
         die(f"the '{STORE_CONTAINER}' service is not running — see "
             "'oaap data store status'.")
+
+    if args.action == "release":
+        app_id = (args.arg1 or "").strip()
+        if not app_id:
+            die("usage: oaap data model release <app-id> [--yes]")
+        model_release(app_id, yes=args.yes)
+        return
 
     if args.action == "types":
         rows = model_types(tenant_id=args.tenant or None)
@@ -21741,7 +21768,86 @@ def model_add_alias(type_key, alias):
         "ON CONFLICT (type_key, alias) DO NOTHING;")
 
 
-def model_register_data_model(origin, package, version, data_model, tenant_id=None):
+def package_from_operator(source):
+    """Did the operator of this node choose where this package comes from?
+    A store source, a Git address, a directory, or a ZIP a server_admin put
+    in (`sideloaded_by`, RFC-0037: nobody else may): yes. A package that came
+    with a deploy token or a creation permit: no -- its app id is only what
+    the package says about itself."""
+    return (source.get("kind") != "artifact" or bool(source.get("store_source"))
+            or bool(source.get("sideloaded_by")))
+
+
+def app_in_other_tenant(reg, app_id, tid):
+    """Does another tenant of this node run app `app_id` (rehearsals aside)?"""
+    return any(i.get("app_id") == app_id and not is_rehearsal(i)
+               and resolve_tenant(i.get("tenant")) != resolve_tenant(tid)
+               for i in (reg.get("instances") or {}).values())
+
+
+def model_type_users(key):
+    """What keeps a registered type: [sentence, ...], [] when nothing does."""
+    k = _sql_lit(key)
+    out = [f"bound by instance '{ln.strip()}'" for ln in _store_psql(
+        f"SELECT DISTINCT instance FROM oaap_model.bindings WHERE type_key = {k} "
+        "ORDER BY instance").stdout.splitlines() if ln.strip()]
+    for s in sorted(r["schema"] for r in store_schemas()):
+        if not re.fullmatch(r"twin_[0-9a-f-]{36}", s):
+            continue
+        for table, col in (("objects", "type_key"), ("groups", "group_key"),
+                           ("attributes", "attr_key"), ("relations", "rel_key"),
+                           ("activities", "activity_key"), ("periods", "attr_key")):
+            if not _store_psql(f"SELECT to_regclass('\"{s}\".{table}')").stdout.strip():
+                continue
+            if _store_psql(f'SELECT 1 FROM "{s}".{table} WHERE {col} = {k} LIMIT 1').stdout.strip():
+                out.append(f"used by data of tenant '{tenant_label(s[5:]) or s[5:]}'")
+                break
+    return out
+
+
+def model_release(app_id, yes=False):
+    """`oaap data model release <app-id>` (0.1.585): take back the types an
+    app registered and nothing uses. The way out when a package that only
+    CLAIMED this app id came first and the real one is refused since."""
+    _model_ensure_schema()
+    rows = [json.loads(ln) for ln in _store_psql(
+        "SELECT json_build_object('key', key, 'version', version, 'definition', definition) "
+        f"FROM oaap_model.type_definitions WHERE origin = {_sql_lit('app:' + app_id)} "
+        "ORDER BY key").stdout.splitlines() if ln.strip()]
+    if not rows:
+        die(f"app '{app_id}' has registered no types")
+    kept = {r["key"]: u for r in rows for u in [model_type_users(r["key"])] if u}
+    others = [json.loads(ln) for ln in _store_psql(
+        "SELECT json_build_object('key', key, 'definition', definition) "
+        "FROM oaap_model.type_definitions").stdout.splitlines() if ln.strip()]
+    # a type another one names stays with it
+    grew = True
+    while grew:
+        grew = False
+        going = {r["key"] for r in rows} - set(kept)
+        for d in others:
+            if d["key"] in going:
+                continue
+            for key in going:
+                if key not in kept and json.dumps(key) in d["definition"]:
+                    kept[key] = [f"named by type '{d['key']}'"]
+                    grew = True
+    free = [r["key"] for r in rows if r["key"] not in kept]
+    for key, why in sorted(kept.items()):
+        print(f"stays: {key} -- {'; '.join(why)}")
+    for key in free:
+        print(f"{'released' if yes else 'free'}: {key}")
+    if not free:
+        die("nothing can be released -- remove what uses these types first")
+    if not yes:
+        die("nothing was changed -- repeat with --yes to release the free types")
+    for key in free:
+        _store_psql(f"DELETE FROM oaap_model.type_definitions WHERE key = {_sql_lit(key)};")
+    return free
+
+
+def model_register_data_model(origin, package, version, data_model, tenant_id=None,
+                              foreign=False, check_only=False):
     """Register every entry of a 'data_model' section (spec §2.3).
     All-or-nothing: every entry is checked against the registry BEFORE
     any is written, so a conflict on entry five of six never leaves
@@ -21752,6 +21858,10 @@ def model_register_data_model(origin, package, version, data_model, tenant_id=No
     tenant-origin case, where 'package' is the tenant-id itself); an
     app install passes None -- app-origin types are node-wide from the
     start (D2), never scoped to one tenant at registration time.
+
+    `foreign` (0.1.585): the package was uploaded and another tenant runs
+    this app -- the types are shared by the whole node, so it may use them as
+    they are and change none. `check_only`: a rehearsal registers nothing.
     """
     _model_ensure_schema()
     plan = []  # [(kind, key, action, entry)]
@@ -21778,8 +21888,22 @@ def model_register_data_model(origin, package, version, data_model, tenant_id=No
                     "twin yet to ask whether the removed part has "
                     "instances, so every destructive change is refused "
                     "unconditionally; add the new shape under a "
-                    "different key instead.")
+                    "different key instead. If another package came first "
+                    "under this app's id: 'oaap data model release "
+                    f"{package}' takes back the types nothing uses.")
             plan.append((kind, key, change, entry))
+    changed = [key for _, key, action, _ in plan if action != "unchanged"]
+    if foreign and changed:
+        # the text travels in the exit itself: the deploy worker answers the
+        # uploader with it (a plain die() would tell them "1")
+        why = (f"this package would change data types of '{package}' for the whole node "
+               f"({', '.join(changed)}), and it is not the only tenant running this app. "
+               "An uploaded package may use them as they are; a new version of the types "
+               "comes from a store, or a server_admin installs it.")
+        print(f"ERROR: {why}", file=sys.stderr)
+        raise SystemExit(why)
+    if check_only:
+        return plan
     for kind, key, action, entry in plan:
         if action == "create":
             _store_psql(
@@ -21890,6 +22014,33 @@ def model_unbind(instance):
     _model_ensure_schema()
     _store_psql("DELETE FROM oaap_model.bindings "
                 f"WHERE instance = {_sql_lit(instance)};")
+
+
+def model_follow_instance(inst, old, new):
+    """A rename carries what the tenant's data keeps under an instance's name
+    (0.1.585): its bindings -- the grants the tenant gave it among them --, the
+    shares it laid, and, for a package with twin rights per instance, the
+    origin it writes under (`app:<id>:<instance>`, oaap.data.twin 2.35).
+    Before, the renamed instance lost its rights and the next one under the
+    old name had them. Whatever lay under the new name is nobody's: it goes."""
+    if not has_profile("store") or not _store_running():
+        return
+    _model_ensure_schema()
+    o, n = _sql_lit(old), _sql_lit(new)
+    _store_psql(f"DELETE FROM oaap_model.bindings WHERE instance = {n};")
+    _store_psql(f"UPDATE oaap_model.bindings SET instance = {n} WHERE instance = {o};")
+    tid = _instance_tenant_id(inst)
+    if not re.fullmatch(r"[0-9a-f-]{36}", tid or "") or not _twin_schema_exists(f"twin_{tid}"):
+        return
+    schema = f"twin_{tid}"
+    if _store_psql(f"SELECT to_regclass('\"{schema}\".app_shares')").stdout.strip():
+        _store_psql(f'UPDATE "{schema}".app_shares SET instance = {n} WHERE instance = {o};')
+    if "twin" in (inst.get("instance_rights") or []):
+        base = f"app:{inst.get('app_id', '')}:"
+        for table, col in (("objects", "owner_origin"), ("source_keys", "origin"),
+                           ("groups", "origin")):
+            _store_psql(f'UPDATE "{schema}".{table} SET {col} = {_sql_lit(base + new)} '
+                        f"WHERE {col} = {_sql_lit(base + old)};")
 
 
 def model_bindings_of(instance):
@@ -22718,6 +22869,52 @@ def instance_keys_retire(name, keep_authz=False):
     return json.loads(out.strip().splitlines()[-1])
 
 
+def instance_access_retire(name):
+    """Every access limited to instance `name` ends with it (0.1.585): the
+    subscriptions of its API, every key limited to it -- a person's too --,
+    and the open tickets for either. They name the instance by its key, so the
+    next one under that name would be open to them. Raises when identity does
+    not answer. Returns {'clients', 'keys', 'tickets'} (counts)."""
+    out = _identity_exec(
+        "import json, os, app as m\n"
+        "print(json.dumps(m.retire_instance_access(os.environ['OAAP_T_INST'])))\n",
+        {"OAAP_T_INST": name})
+    return json.loads(out.strip().splitlines()[-1])
+
+
+def instance_access_follow(old, new):
+    """... and a rename carries them over: it is the same instance."""
+    out = _identity_exec(
+        "import json, os, app as m\n"
+        "print(json.dumps(m.follow_instance_access(os.environ['OAAP_T_INST'],"
+        " os.environ['OAAP_T_NEW'])))\n",
+        {"OAAP_T_INST": old, "OAAP_T_NEW": new})
+    return json.loads(out.strip().splitlines()[-1])
+
+
+def _access_words(n):
+    return ", ".join(f"{n.get(k, 0)} {w}" for k, w in (
+        ("clients", "API subscription(s)"), ("keys", "key(s)"), ("tickets", "open ticket(s)"))
+        if n.get(k))
+
+
+def instance_name_clear(name, tid):
+    """Before a NEW instance takes a name: whatever an earlier one left under
+    it ends (0.1.585). A removal cleans up best effort, and nodes before this
+    version left things behind; here it must hold, so a failure stops the
+    install before anything is built."""
+    try:
+        gone = _access_words(instance_access_retire(name))
+        if has_profile("store") and _store_running():
+            model_unbind(name)
+            app_shares_end_all(name, tid or "", who="name taken again")
+    except (Exception, SystemExit) as e:        # noqa: BLE001
+        die(f"what an earlier instance left under the name '{name}' could not be cleared "
+            f"({e}) -- nothing was installed; try again when identity and the store answer")
+    if gone:
+        print(f"NOTE: ended what an earlier instance named '{name}' had left: {gone}.")
+
+
 def instance_terminals_retire(name):
     """RFC-0159 §14: the displays of an instance, and the workplace
     terminals limited to it, end with its key. Best effort and said aloud,
@@ -22875,6 +23072,13 @@ def cmd_instance_keys(args):
         return
     if args.action == "orphans":
         cmd_migrate_instance_keys(args)
+    if args.action == "clear":
+        if not args.name:
+            die("usage: oaap app instance-keys clear --name <name> -- 'orphans' lists the names")
+        if args.name in (load_registry().get("instances") or {}):
+            die(f"'{args.name}' is an installed instance; only names nobody has are cleared")
+        instance_name_clear(args.name, "")
+        print(f"Nothing is left under the name '{args.name}'.")
 
 
 def cmd_migrate_assertion_key(_args):
@@ -22904,6 +23108,39 @@ def cmd_assertion_key_state(_args):
         assertion_key_present()])
 
 
+def instance_leftovers(names):
+    """What still names an instance that is gone (0.1.585): {name: [what]}.
+    Only read: a person's key may have been meant to stay."""
+    out = _identity_exec(
+        "import json, os, app as m\n"
+        "print(json.dumps(m.instance_access_leftovers("
+        "json.loads(os.environ['OAAP_T_NAMES']))))\n",
+        {"OAAP_T_NAMES": json.dumps(sorted(names))})
+    found = json.loads(out.strip().splitlines()[-1])
+    if has_profile("store") and _store_running():
+        _model_ensure_schema()
+        for ln in _store_psql("SELECT DISTINCT instance FROM oaap_model.bindings "
+                              "ORDER BY instance").stdout.splitlines():
+            if ln.strip() and ln.strip() not in names:
+                found.setdefault(ln.strip(), []).append("data rights")
+    return found
+
+
+def instance_leftovers_report(names):
+    try:
+        found = instance_leftovers(names)
+    except (Exception, SystemExit) as e:        # noqa: BLE001
+        print(f"  (leftovers of removed instances could not be listed: {e})", file=sys.stderr)
+        return
+    if not found:
+        return
+    print("")
+    print("Left under names no instance has any more -- they end when the name is used "
+          "again, or now with 'oaap app instance-keys clear --name <name>':")
+    for n, what in sorted(found.items()):
+        print(f"  {n}: {', '.join(what)}")
+
+
 def cmd_migrate_instance_keys(_args):
     """D4: principals `instance:<name>` and authorization records whose
     instance is gone -- the keys of a removed instance before 0.1.202.
@@ -22924,7 +23161,7 @@ def cmd_migrate_instance_keys(_args):
         {"OAAP_T_NAMES": json.dumps(sorted(names))})
     found = json.loads(out.strip().splitlines()[-1])
     if not found["principals"] and not found["authz"]:
-        return
+        return instance_leftovers_report(names)
     print("")
     print("Retiring keys of instances that no longer exist (RFC-0062) ...")
     revoked = 0
@@ -22938,6 +23175,7 @@ def cmd_migrate_instance_keys(_args):
           f"and {len(found['authz'])} authorization record(s) cleared"
           + (f": {', '.join(found['principals'] + [a for a in found['authz'] if a not in found['principals']])}"
              if found["principals"] or found["authz"] else "") + ".")
+    instance_leftovers_report(names)
 
 
 # ------------------------------------------------ the event bus (RFC-0127)
@@ -39669,6 +39907,9 @@ def _install_from_dir(pkg, args, source):
             getattr(args, "confirm_administer", False))
         if why:
             die(why)
+    # after every refusal above: an install that does not happen ends nothing
+    if inst is None:
+        instance_name_clear(name, twin_tenant)
     if not is_artefact and not rehearsal:
         if authz_decl is not None:
             _authz_register_declaration(
@@ -39689,8 +39930,11 @@ def _install_from_dir(pkg, args, source):
             print(f"NOTE (RFC-0145 D14): {shares_sentence(shares_of(m))}")
         if has_profile("store") and _store_running():
             if dm_section:
-                model_register_data_model(dm_origin, app["id"],
-                                          app["version"], dm_section)
+                model_register_data_model(
+                    dm_origin, app["id"], app["version"], dm_section,
+                    foreign=(not package_from_operator(source)
+                             and app_in_other_tenant(reg, app["id"], twin_tenant)),
+                    check_only=bool(rehearsal))
             if contributes or consumes:
                 explicit_bind = {}
                 for pair in (getattr(args, "bind", None) or []):
@@ -40723,6 +40967,14 @@ def remove_instance(reg, name, purge):
     except (Exception, SystemExit) as e:        # noqa: BLE001
         print(f"WARNING: could not retire the keys of '{local}': {e}. "
               "The next `oaap update` clears them (RFC-0062 D4).")
+    try:
+        gone = _access_words(instance_access_retire(name))
+        if gone:
+            print(f"Ended what was limited to '{local}': {gone}.")
+    except (Exception, SystemExit) as e:        # noqa: BLE001
+        print(f"WARNING: subscriptions and keys limited to '{local}' stay: {e}. They end "
+              "when the name is used again; end them now in the portal under 'Zugänge'.",
+              file=sys.stderr)
     # RFC-0031 D7: the instance's data-model bindings go with it, or a
     # later instance of the same name inherits its read grants. Best
     # effort, like the keys.
@@ -40916,6 +41168,22 @@ def rekey_instance(reg, old_key, new_key, grace):
     # instance and the case key failing at its own door.
     # A display holds the old key AND the old address: it is paired again.
     instance_terminals_retire(old_key)
+    # 0.1.585: what others hold FOR this instance, and what the tenant granted
+    # it, follow -- before the containers start again under the new name.
+    try:
+        moved = _access_words(instance_access_follow(old_key, new_key))
+        if moved:
+            print(f"Carried over to '{new_key}': {moved}.")
+    except (Exception, SystemExit) as e:        # noqa: BLE001
+        print(f"WARNING: subscriptions and keys limited to '{old_key}' did not follow: {e}. "
+              "They no longer open it; issue them again in the portal.", file=sys.stderr)
+    try:
+        model_follow_instance(inst, old_key, new_key)
+    except (Exception, SystemExit) as e:        # noqa: BLE001
+        print(f"WARNING: the data rights of '{old_key}' did not follow: {e}. Grant them "
+              f"again for '{new_key}'.", file=sys.stderr)
+    events_follow_instance(inst, old_key, new_key)  # oaap.events.bus: grants, cursor, records
+    gates_follow_instance(old_key, new_key)
     env = load_env(new_key, inst)
     had = [v for v in INSTANCE_KEY_VARS if env.get(v)]
     if had:
@@ -40996,7 +41264,7 @@ def rename_check(reg, given, new):
     tid = resolve_tenant(inst.get("tenant"))
     if instance_name(key, inst) == new:
         return "", f"'{new}' is already its name"
-    if instance_name_taken(reg, tid, new):
+    if instance_name_taken(reg, tid, new, mine=key):
         # Covers both halves of the namespace since RFC-0042 T1: a
         # sibling instance, and -- in the default tenant -- a tenant
         # label. A rename is a door into the host namespace exactly
@@ -41023,7 +41291,6 @@ def rename_instance(reg, key, new, grace, who="root"):
     inst["name"] = new
     new_key = instance_key(tid, new)
     rekey_instance(reg, key, new_key, grace)
-    events_follow_instance(inst, key, new_key)  # oaap.events.bus: grants, cursor, records
     refresh_generated_sites()
     refresh_name_links()
     reload_gateway()
@@ -41945,6 +42212,25 @@ def save_gates(doc):
     # names, fields and which queue a delivery goes to
     _state_save(GATES_FILE, doc, _gates_shape, depth=2, mode=0o644,
                 sort_keys=True, ensure_ascii=False)
+
+
+def gates_follow_instance(old, new):
+    """A process and the tenant's short-link service name an instance by its
+    key; a rename carries both over (0.1.585)."""
+    doc = load_gates()
+    procs = [p for p in doc["processes"].values() if p.get("instance") == old]
+    for p in procs:
+        p["instance"] = new
+    if procs:
+        save_gates(doc)
+    with _registry_lock():
+        tenants = load_tenants()
+        named = [t for t in tenants.values() if isinstance(t.get("shortlinks"), dict)
+                 and t["shortlinks"].get("instance") == old]
+        for t in named:
+            t["shortlinks"] = dict(t["shortlinks"], instance=new)
+        if named:
+            save_tenants(tenants)
 
 
 def gate_target(insts, tid, proc):
@@ -58565,8 +58851,9 @@ def build_parser():
     pmi.set_defaults(fn=cmd_migrate_identity_headers)
     pik = sub.add_parser("instance-keys",
                          help="the platform's keys of each instance (RFC-0062): "
-                              "renew those that expire soon, or clear orphans")
-    pik.add_argument("action", choices=["renew", "orphans"])
+                              "renew those that expire soon, clear orphans, or end what "
+                              "a removed instance left under its name")
+    pik.add_argument("action", choices=["renew", "orphans", "clear"])
     pik.add_argument("--days", type=int, default=RENEW_DAYS,
                      help=f"renew what expires within this many days "
                           f"(default {RENEW_DAYS})")
@@ -59554,7 +59841,7 @@ def build_parser():
                                         "copy", "drop", "restore",
                                         "migrate-twin", "close",
                                         "types", "show", "register",
-                                        "alias", "bindings",
+                                        "alias", "bindings", "release",
                                         "readers", "add-reader",
                                         "remove-reader", "clients", "add-client",
                                         "remove-client", "erase", "erasures",

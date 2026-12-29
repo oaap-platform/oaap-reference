@@ -215,6 +215,7 @@ def fake_subnets(net=None):
 
 m.docker_subnets = fake_subnets
 m.run = lambda cmd, *a, **kw: types.SimpleNamespace(stdout="", stderr="", returncode=0)
+m.instance_access_retire = lambda name: {}      # 0.1.585: identity gibt es hier nicht
 m.reload_gateway = lambda: None
 m.image_uid = lambda img: None
 m.recreate_instance_containers = lambda name, *a, **kw: None
