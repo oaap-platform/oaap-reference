@@ -29,7 +29,8 @@
  *  - the user menu from /auth/whoami (guidelines §5.1 -- display name,
  *    Portal, Passwort ändern, Abmelden as a POST; never the roles),
  *  - "Feedback" in the footer through feedback.js (RFC-0061 §3.1),
- *  - "läuft auf OAAP <version>" in the footer.
+ *  - "läuft auf OAAP <version>" in the footer,
+ *  - a choice in the filter bar of a list applies at once (0.1.589).
  * It never invents: no display name made up from a login, no link to an
  * app the tenant does not have, no menu without a session.
  */
@@ -180,6 +181,16 @@
       document.head.appendChild(sc);
     });
   }
+
+  // The filter bar of lib/appframe sends itself with an `onchange` attribute. An
+  // app whose Content-Security-Policy allows no inline script never runs that,
+  // and the choice did nothing until "Anzeigen". Where the attribute does run,
+  // both submit the same form: one load.
+  document.addEventListener("change", function (e) {
+    var s = e.target;
+    if (s && s.tagName === "SELECT" && s.form && s.form.classList.contains("oaap-filter")
+        && /submit/.test(s.getAttribute("onchange") || "")) s.form.submit();
+  });
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
   else start();
