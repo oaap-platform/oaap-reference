@@ -84,7 +84,7 @@ ok("der Schluessel gehoert instance:<name>, auf genau diesen Scope, Rolle user",
 T = "T-bec"
 INSTS = {
     "bec-shop": {"tenant": T, "app_id": "shop", "version": "1.0.0", "channel": "production",
-                 "container": "oaap-app-bec-shop", "svc_port": 8000, "shortlinks_create": True},
+                 "container": "oaap-app-bec-shop", "svc_port": 8000, "shortlinks_create": True, "id": "i-shop-0001"},
     "bec-go": {"tenant": T, "app_id": "wegweiser", "version": "0.8.0", "channel": "production",
                "container": "oaap-app-bec-go", "svc_port": 8000, "provides": ["shortlinks"]},
     "bec-old": {"tenant": T, "app_id": "wegweiser", "version": "0.7.0", "channel": "production",
@@ -133,6 +133,8 @@ ok("die uebrigen Identitaets-Kopfzeilen der App gehen nicht mit (Zusicherung, E-
    all(f"header_up -{h}" in blk for h in ("X-OAAP-User-Assertion", "X-OAAP-Email", "X-OAAP-User-Idp")))
 ok("die Instanz als Quelle: der Besitzer jedes Links, den sie anlegt",
    "header_up X-OAAP-Source-Instance bec-shop" in blk and f"header_up X-OAAP-Source-Tenant {T}" in blk)
+ok("... mit ihrer Kennung (0.1.587): ein Name wird nach dem Entfernen wieder frei",
+   "header_up X-OAAP-Source-Id i-shop-0001" in blk and "\trequest_header -X-OAAP-Source-Id" in site, blk)
 ok("alles in `route`, damit die Reihenfolge haelt", '\t\troute {' in blk)
 ok("eine Site streicht von Clients gesendete Quell-Kopfzeilen (Ebene der Site)",
    "\trequest_header -X-OAAP-Source-Instance" in site)

@@ -176,7 +176,7 @@ ok("die Namen des Mandanten: eigene Instanzen und Aliasse",
 ok("... nicht die eines anderen Mandanten, nicht eine Generalprobe",
    "fremd.example.org" not in hosts and "probe.example.org" not in hosts, hosts)
 
-HELD = {"hosts": None}
+HELD = {"hosts": None, "owners": None}
 CALLS = []
 
 
@@ -188,6 +188,10 @@ def fake_http(key, prov, method, path, body=None, source="", timeout=8):
         if method == "PUT":
             HELD["hosts"] = list(body["hosts"])
         return 200, {"hosts": HELD["hosts"]}
+    if path == "owners" and HELD["owners"] is not None:
+        if method == "PUT":
+            HELD["owners"] = dict(body["owners"])
+        return 200, {"owners": HELD["owners"]}
     return 404, None
 
 
@@ -201,6 +205,22 @@ ok("eine Änderung: gesagt", a.shortlinks_follow_sync("go", insts["go"], insts, 
 CALLS.clear()
 ok("... danach jede Minute nur nachgesehen", a.shortlinks_follow_sync("go", insts["go"], insts, tid) == "ok"
    and CALLS == [("GET", "follow")], CALLS)
+
+CALLS.clear()
+named = {k: dict(v, id=f"id-{k}-0001") for k, v in insts.items()}
+ok("0.1.587: ein Dienst vor Vertrag 0.4: in Ruhe gelassen",
+   a.shortlinks_owners_sync("go", named["go"], named, tid) == "unsupported" and CALLS == [("GET", "owners")], CALLS)
+HELD["owners"] = {}
+ok("... sonst: Name und Kennung, nur dieser Mandant, keine Generalprobe",
+   a.shortlinks_owners_sync("go", named["go"], named, tid) == "set"
+   and {"go", "web"} <= set(HELD["owners"]) and HELD["owners"]["web"] == "id-web-0001"
+   and not {"fremd", "probe"} & set(HELD["owners"]), HELD["owners"])
+CALLS.clear()
+ok("... danach nur nachgesehen", a.shortlinks_owners_sync("go", named["go"], named, tid) == "ok"
+   and CALLS == [("GET", "owners")], CALLS)
+moved = {("neu" if k == "web" else k): v for k, v in named.items()}
+ok("... eine Umbenennung geht mit derselben Kennung hinaus", a.shortlinks_owners_sync("go", named["go"], moved, tid) == "set"
+   and HELD["owners"].get("neu") == "id-web-0001" and "web" not in HELD["owners"], HELD["owners"])
 
 # the daily pull reads the arrivals from every instance of the tenant
 sdir = a.instance_metrics.instance_dir(a.METRICS_DIR, tid, "web")

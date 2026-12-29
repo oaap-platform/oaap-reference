@@ -23945,7 +23945,7 @@ def shortlinks_http(key, prov, method, path, body=None, source="", timeout=8):
         me = load_registry()["instances"].get(source) or {}
         headers.update(zip(SOURCE_HEADERS, (source, me.get("app_id") or "-",
                                             me.get("version") or "-",
-                                            instance_tenant_ref(me) or "-")))
+                                            instance_tenant_ref(me) or "-", me.get("id") or "-")))
     data = None
     if body is not None:
         data = json.dumps(body).encode("utf-8")
@@ -23993,6 +23993,8 @@ def _shortlinks_tenant_view(insts, tid, sl, tenants):
     # RFC-0144 §4 / D5: the provider appends utm_ only to targets on these
     # names -- told again whenever the tenant's names change
     rec["follow"] = shortlinks_follow_sync(key, prov, insts, tid)
+    # 0.1.587: and which instance has which name -- before the links are read
+    rec["owners"] = shortlinks_owners_sync(key, prov, insts, tid)
     code, body = shortlinks_http(key, prov, "GET", "links")
     if code != 200 or not isinstance(body, dict):
         rec["error"] = f"links: {code or 'no answer'}"
@@ -24057,6 +24059,24 @@ def shortlinks_follow_sync(key, prov, insts, tid):
     if sorted(str(h) for h in (body.get("hosts") or [])) == want:
         return "ok"
     code, _body = shortlinks_http(key, prov, "PUT", "follow", {"hosts": want})
+    return "set" if code == 200 else "error"
+
+
+def shortlinks_owners_sync(key, prov, insts, tid):
+    """Tell the provider {name: id} of the tenant's instances when it holds
+    something else -> as shortlinks_follow_sync (contract 0.4). A link belongs
+    to the identity of the instance that made it: a name is given again after
+    a removal, and changes with a rename."""
+    want = {name: str(inst["id"]).lower() for name, inst in (insts or {}).items()
+            if inst.get("id") and instance_tenant_ref(inst) == tid and not is_rehearsal(inst)}
+    code, body = shortlinks_http(key, prov, "GET", "owners")
+    if code == 404:
+        return "unsupported"
+    if code != 200 or not isinstance(body, dict):
+        return "error"
+    if want and body.get("owners") == want:
+        return "ok"
+    code, _body = shortlinks_http(key, prov, "PUT", "owners", {"owners": want})
     return "set" if code == 200 else "error"
 
 
@@ -29745,7 +29765,7 @@ CASES_APP_ID = "vorgaenge"
 # source it likes. Named apart from IDENTITY_HEADERS on purpose: they
 # say where a report came from, not who is asking.
 # The last one, the instance's own id, goes only through the backend's case
-# door (0.1.586): a name is given again after a removal, the id is not.
+# door (0.1.586) and the short-link door (0.1.587): a name is given again after a removal, the id is not.
 SOURCE_HEADERS = ("X-OAAP-Source-Instance", "X-OAAP-Source-App",
                   "X-OAAP-Source-Version", "X-OAAP-Source-Tenant",
                   "X-OAAP-Source-Id")
@@ -29784,7 +29804,8 @@ CASES_MARKER = "# platform-feedback "
 # 14: the desk door /platform/cases/desk(/*) beside the feedback route
 #     (RFC-0138 §5): the same identity, the same source headers.
 # 15: the backend's case door names the instance's id, every site strips it.
-CASES_BLOCK_FORMAT = 15
+# 16: the short-link door names the instance's id too.
+CASES_BLOCK_FORMAT = 16
 
 # RFC-0069 stage 2: the NODE opens a case for its reboot plan in every
 # inbox on it. The credential is a key of the machine principal
@@ -30139,7 +30160,7 @@ def _platform_site_lines(routes, groups, scope, tenant, login_only):
         sl_target = shortlinks_target(insts, scope)
         source = (scope or "-", me.get("app_id") or "-",
                   me.get("version") or "-",
-                  tenant or instance_tenant_ref(me))
+                  tenant or instance_tenant_ref(me), me.get("id") or "-")
         for matcher in ("/platform/shortlinks", "/platform/shortlinks/*"):
             lines += [f"\thandle {matcher} {{", "\t\troute {"]
             lines += ["\t\t\tforward_auth identity:8000 {", f"\t\t\t\turi {uri}",
