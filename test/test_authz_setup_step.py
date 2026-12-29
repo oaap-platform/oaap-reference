@@ -56,7 +56,7 @@ DECL = {
     ],
 }
 STATE = az.empty_state()
-az.register(STATE, APP, "1.0.0", copy.deepcopy(DECL))
+az.register(STATE, TID, APP, "1.0.0", copy.deepcopy(DECL))
 SEEN = {"argv": None}
 
 
@@ -68,7 +68,7 @@ def fake_route(method, path, body=None):
             return 200, {"declarations": [
                 {"app": a, "version": d["version"],
                  "declaration": d["declaration"], "roles": 0}
-                for a, d in STATE["declarations"].items()]}
+                for a, d in STATE["tenant_declarations"][TID].items()]}
         key = route.rsplit("/", 1)[1]
         return 200, {key: mine(STATE[key])}
     try:

@@ -7,7 +7,11 @@ Nothing here reads a file, opens a socket or knows Flask.
 
 The state is one dict:
 
-    {"declarations": {app: {"version", "registered", "declaration"}},
+    {"tenant_declarations": {tenant: {app: {"version", "registered",
+                                            "declaration"} or None}},
+     "declarations": {app: {...}},     # before 0.1.584, read only: one per
+                                       # node, so a package in one tenant
+                                       # moved the roles of all the others
      "roles":        {id: {tenant, app, template, name, values, ...}},
      "collections":  {id: {tenant, name, roles: [role id], ...}},
      "assignments":  {id: {tenant, collection, subject, context,
@@ -49,7 +53,8 @@ class AuthzError(ValueError):
 
 
 def empty_state():
-    return {"declarations": {}, "roles": {}, "collections": {},
+    return {"declarations": {}, "tenant_declarations": {},
+            "roles": {}, "collections": {},
             "assignments": {}, "instances": {}, "mappings": {}}
 
 
@@ -225,6 +230,40 @@ def validate_declaration(decl):
 
 
 # ---------------------------------------------------------------------------
+# Whose declaration (spec 2.2, since 0.1.584)
+
+def registered(state, tenant, app):
+    """What `tenant` registered for `app`: {"version", "declaration", ...}
+    or None. A tenant that has registered nothing since 0.1.584 still reads
+    the node-wide one from before, which nothing writes any more; None in its
+    own map says it withdrew the app's."""
+    own = (state.get("tenant_declarations") or {}).get(tenant) or {}
+    if app in own:
+        return own[app] or None
+    return (state.get("declarations") or {}).get(app) or None
+
+
+def registered_apps(state, tenant):
+    """The apps `registered` answers for, sorted."""
+    names = set((state.get("tenant_declarations") or {}).get(tenant) or {}) \
+        | set(state.get("declarations") or {})
+    return sorted(a for a in names if registered(state, tenant, a))
+
+
+def _before(state, tenant, app):
+    """What a new declaration is compared with. The node-wide one from before
+    0.1.584 counts only where the tenant had the app: a tenant that installs
+    it for the first time has nothing to lose."""
+    own = (state.get("tenant_declarations") or {}).get(tenant) or {}
+    if app in own or any(
+            r.get("tenant") == tenant and r.get("app") == app
+            for k in ("roles", "instances")
+            for r in (state.get(k) or {}).values()):
+        return registered(state, tenant, app)
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Comparing two declarations (spec 2.2)
 
 def _index(decl):
@@ -258,6 +297,33 @@ def _index(decl):
     return toks
 
 
+def _grant_entries(decl):
+    """{(template, object, activity): the restrictions it is given under},
+    one per grant entry. A template may name one object in several entries;
+    the tokens of `_index` cannot tell those apart."""
+    out = {}
+    for t in (decl or {}).get("role_templates", []) or []:
+        for g in t.get("grants", []):
+            limits = tuple(sorted(
+                (fk, spec if isinstance(spec, str) else tuple(sorted(spec)))
+                for fk, spec in g.items() if fk not in GRANT_RESERVED))
+            for a in g.get("activities", []):
+                out.setdefault((t["key"], g["object"], a), set()).add(limits)
+    return out
+
+
+def widened(old, new):
+    """What roles built on `old` would allow MORE under `new`: a grant, a
+    handing-on or a lifted restriction on a template that existed."""
+    if old is None or new is None:
+        return []
+    had = {t["key"] for t in old.get("role_templates", []) or []}
+    _kind, _removed, added = compare(old, new)
+    return [t for t in added
+            if t.split(":")[0] in ("grant", "may_grant", "restriction")
+            and re.split("[:>]", t)[1] in had]
+
+
 def compare(old, new):
     """(kind, removed, added). kind: new / unchanged / additive / destructive.
 
@@ -278,14 +344,23 @@ def compare(old, new):
                 "field", "restriction"):
             removed.append(t)
             added.append(t)
+    # The same activity, given under other restrictions than before (0.1.584:
+    # a second entry for the object without the restriction used to compare
+    # as unchanged and lifted it).
+    ea, eb = _grant_entries(old), _grant_entries(new)
+    for k, ob, act in ea:
+        if (k, ob, act) in eb and ea[k, ob, act] != eb[k, ob, act] and not any(
+                t.startswith(f"restriction:{k}:{ob}.") for t in removed + added):
+            removed.append(f"restriction:{k}:{ob}.{act}")
+            added.append(f"restriction:{k}:{ob}.{act}")
     removed, added = sorted(set(removed)), sorted(set(added))
     if removed:
         return "destructive", removed, added
     return ("additive" if added else "unchanged"), [], added
 
 
-def affected(state, app, removed):
-    """Roles (and their assignments) that lose something, per tenant.
+def affected(state, tenant, app, removed):
+    """The tenant's roles (and their assignments) that lose something.
 
     `removed` is the destructive token list of `compare`. A role is hit
     when its template is gone, when a grant its template had is gone, or
@@ -301,7 +376,7 @@ def affected(state, app, removed):
     gone_f = {t.split(":", 1)[1] for t in removed if t.startswith("field:")}
     out = {}
     for rid, r in state.get("roles", {}).items():
-        if r.get("app") != app:
+        if r.get("app") != app or r.get("tenant") != tenant:
             continue
         hit = r.get("template") in hit_t
         if not hit and (gone_v or gone_f):
@@ -323,8 +398,9 @@ def affected(state, app, removed):
     return out
 
 
-def register(state, app, version, declaration, confirm=False):
-    """(kind, removed, impact). Stores the declaration, all or nothing.
+def register(state, tenant, app, version, declaration, confirm=False):
+    """(kind, removed, impact). Stores the tenant's declaration of the app,
+    all or nothing. Another tenant's is never touched.
 
     A destructive change is not written unless `confirm` is true; the
     caller gets the impact back to show first (spec 2.2). The same
@@ -332,41 +408,50 @@ def register(state, app, version, declaration, confirm=False):
     """
     if not (isinstance(app, str) and app):
         raise AuthzError("an app id is needed")
+    if not (isinstance(tenant, str) and tenant):
+        raise AuthzError("a tenant is needed")
     errs = validate_declaration(declaration)
     if errs:
         raise AuthzError("the declaration is not sound: " + "; ".join(errs))
-    old = (state["declarations"].get(app) or {}).get("declaration")
+    prev = _before(state, tenant, app) or {}
+    old = prev.get("declaration")
     kind, removed, _added = compare(old, declaration)
-    impact = affected(state, app, removed) if kind == "destructive" else {}
+    impact = affected(state, tenant, app, removed) if kind == "destructive" else {}
     if kind == "destructive" and not confirm:
         return kind, removed, impact
     if kind in ("new", "additive", "destructive") or (
             kind == "unchanged" and
-            state["declarations"].get(app, {}).get("version") != version):
-        state["declarations"][app] = {
+            (prev.get("version") != version or prev != registered_own(state, tenant, app))):
+        state.setdefault("tenant_declarations", {}).setdefault(tenant, {})[app] = {
             "version": str(version or ""), "registered": now_iso(),
             "declaration": declaration}
     return kind, removed, impact
 
 
-def withdraw(state, app, confirm=False):
+def registered_own(state, tenant, app):
+    return ((state.get("tenant_declarations") or {}).get(tenant) or {}).get(app)
+
+
+def withdraw(state, tenant, app, confirm=False):
     """A package that no longer has the section: everything it had is removed."""
-    old = (state["declarations"].get(app) or {}).get("declaration")
+    if not (isinstance(tenant, str) and tenant):
+        raise AuthzError("a tenant is needed")
+    old = (_before(state, tenant, app) or {}).get("declaration")
     if old is None:
         return "unchanged", [], {}
     removed = sorted(_index(old))
-    impact = affected(state, app, removed)
+    impact = affected(state, tenant, app, removed)
     if not confirm:
         return "destructive", removed, impact
-    del state["declarations"][app]
+    state.setdefault("tenant_declarations", {}).setdefault(tenant, {})[app] = None
     return "destructive", removed, impact
 
 
 # ---------------------------------------------------------------------------
 # What the tenant builds
 
-def _decl(state, app):
-    d = (state["declarations"].get(app) or {}).get("declaration")
+def _decl(state, tenant, app):
+    d = (registered(state, tenant, app) or {}).get("declaration")
     if d is None:
         raise AuthzError(f"the app '{app}' has registered no authorization "
                          "declaration")
@@ -406,7 +491,7 @@ def context_fields(decl, template):
 
 
 def create_role(state, tenant, app, template, name, values=None, who=""):
-    decl = _decl(state, app)
+    decl = _decl(state, tenant, app)
     tpl = _template(decl, template)
     if not NAME_RE.match(name or ""):
         raise AuthzError("a role needs a name of up to 80 characters")
@@ -478,7 +563,7 @@ def collection_contexts(state, collection):
     out = []
     for rid in collection["roles"]:
         r = state["roles"][rid]
-        decl = _decl(state, r["app"])
+        decl = _decl(state, r["tenant"], r["app"])
         for ob, fk in context_fields(decl, _template(decl, r["template"])):
             out.append((r["app"], r["template"], ob, fk))
     return out
@@ -605,7 +690,7 @@ def effective(state, tenant, app, user, today=None):
     """
     today = today or datetime.now(timezone.utc).date()
     grants = []
-    decl = (state["declarations"].get(app) or {}).get("declaration")
+    decl = (registered(state, tenant, app) or {}).get("declaration")
     if decl is None:
         return grants
     for a in state["assignments"].values():
@@ -699,7 +784,7 @@ def has_may_grant(state, collection):
         if not r:
             continue
         try:
-            tpl = _template(_decl(state, r["app"]), r["template"])
+            tpl = _template(_decl(state, r["tenant"], r["app"]), r["template"])
         except AuthzError:
             continue
         if tpl.get("may_grant"):
@@ -716,7 +801,7 @@ def _listed(state, tenant, app, a):
         if not r or r["app"] != app or r["tenant"] != tenant:
             continue
         try:
-            out |= set(_template(_decl(state, app),
+            out |= set(_template(_decl(state, tenant, app),
                                  r["template"]).get("may_grant") or [])
         except AuthzError:
             continue
@@ -905,7 +990,7 @@ def collection_blockers(state, collection):
                 + "): a group says 'is a trainer', not 'of which team'")
     for rid in collection["roles"]:
         r = state["roles"][rid]
-        tpl = _template(_decl(state, r["app"]), r["template"])
+        tpl = _template(_decl(state, r["tenant"], r["app"]), r["template"])
         if tpl.get("may_grant"):
             return (f"the role '{r['name']}' may hand rights on "
                     "(may_grant): a delegation chain must not start in the "
@@ -1012,7 +1097,7 @@ def plan_setup(state, tenant, app, only=None, skip=None, group_for=None,
     name of the role and of the collection instead of the template's title --
     the way out of a conflict.
     """
-    decl = _decl(state, app)
+    decl = _decl(state, tenant, app)
     templates = decl.get("role_templates") or []
     keys = [t["key"] for t in templates]
     only, skip = list(only or ()), list(skip or ())

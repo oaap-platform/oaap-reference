@@ -84,7 +84,8 @@ APP, T1, T2 = "hib", "t-eins", "t-zwei"
 
 def fresh():
     st = az.empty_state()
-    az.register(st, APP, "1.0.0", copy.deepcopy(DECL))
+    for t in (T1, T2):
+        az.register(st, t, APP, "1.0.0", copy.deepcopy(DECL))
     return st
 
 

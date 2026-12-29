@@ -111,7 +111,7 @@ DECL = {
     ],
 }
 r = c.post("/internal/authz/register", headers=H, json={
-    "app": "vereinsportal", "version": "0.1.0", "declaration": DECL})
+    "tenant": "t-vp", "app": "vereinsportal", "version": "0.1.0", "declaration": DECL})
 assert r.status_code == 200, r.get_json()
 
 users = m.load_users()
@@ -255,7 +255,7 @@ for method, path in (("post", "register"), ("post", "instance"),
     ok(f"{method.upper()} /{path}: 404", r.status_code == 404, r.status_code)
 ok("nichts angelegt, keine Instanz freigegeben, Deklarationen unveraendert",
    len(state()["instances"]) == n_inst
-   and state()["declarations"] == before["declarations"])
+   and state()["tenant_declarations"] == before["tenant_declarations"])
 
 print("Wer darf was -- mit Herkunft")
 r = door("get", "effective", args="&user=u-vp-ben")

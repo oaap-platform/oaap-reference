@@ -131,15 +131,15 @@ def audit_lines():
 
 
 print("Registrierung (Abschnitt 2.2)")
-r = post("/internal/authz/register", {"app": "vereinsportal", "version": "0.1.0",
+r = post("/internal/authz/register", {"tenant": "t-vp", "app": "vereinsportal", "version": "0.1.0",
                                       "declaration": DECL})
 ok("die erste Registrierung gelingt", r.status_code == 200
    and r.get_json()["kind"] == "new", r.get_json())
-r = post("/internal/authz/register", {"app": "vereinsportal", "version": "0.1.0",
+r = post("/internal/authz/register", {"tenant": "t-vp", "app": "vereinsportal", "version": "0.1.0",
                                       "declaration": DECL})
 ok("dieselbe noch einmal ist unveraendert",
    r.get_json()["kind"] == "unchanged")
-r = post("/internal/authz/register", {"app": "vereinsportal", "version": "0.1",
+r = post("/internal/authz/register", {"tenant": "t-vp", "app": "vereinsportal", "version": "0.1",
                                       "declaration": {"objects": 5}})
 ok("eine unsaubere Erklaerung wird abgelehnt", r.status_code == 400)
 r = c.post("/internal/authz/register", json={})
@@ -308,19 +308,19 @@ a_ben = post("/internal/authz/assignments",
 d2 = copy.deepcopy(DECL)
 d2["objects"][0]["activities"].remove("edit_lineup")
 d2["role_templates"][0]["grants"][0]["activities"] = ["read"]
-r = post("/internal/authz/register", {"app": "vereinsportal",
+r = post("/internal/authz/register", {"tenant": "t-vp", "app": "vereinsportal",
                                       "version": "0.2.0", "declaration": d2})
 j = r.get_json()
 ok("ohne Bestaetigung: 409, nichts geschrieben, Rolle und Zahl genannt",
    r.status_code == 409 and j["impact"]["t-vp"]["roles"] == ["Trainer Jugend"]
    and j["impact"]["t-vp"]["assignments"] == 1, j)
 ok("die alte Erklaerung gilt weiter",
-   m.load_authz()["declarations"]["vereinsportal"]["version"] == "0.1.0")
-r = post("/internal/authz/register", {"app": "vereinsportal",
+   m.load_authz()["tenant_declarations"]["t-vp"]["vereinsportal"]["version"] == "0.1.0")
+r = post("/internal/authz/register", {"tenant": "t-vp", "app": "vereinsportal",
                                       "version": "0.2.0", "declaration": d2,
                                       "confirm": True})
 ok("mit Bestaetigung wird geschrieben", r.status_code == 200
-   and m.load_authz()["declarations"]["vereinsportal"]["version"] == "0.2.0")
+   and m.load_authz()["tenant_declarations"]["t-vp"]["vereinsportal"]["version"] == "0.2.0")
 ok("das Protokoll nennt die betroffene Rolle",
    any(e["action"] == "authz.register" and "Trainer Jugend"
        in e.get("detail", "") for e in audit_lines()))

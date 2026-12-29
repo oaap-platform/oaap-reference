@@ -121,7 +121,7 @@ print("Im Install und beim Entfernen (nur lesbar)")
 src = open(os.path.join(HERE, "..", "platform", "appctl.py"),
            encoding="utf-8").read()
 i_gate = src.index("authz_admin_refusal(\n            app[\"id\"]")
-i_reg = src.index("_authz_register_declaration(\n                app[\"id\"]")
+i_reg = src.index("_authz_register_declaration(\n                twin_tenant, app[\"id\"]")
 ok("die Schranke steht VOR der Registrierung (vor allem, was gebaut wird)",
    i_gate < i_reg)
 ok("der Schluessel wird nie fuer eine Probe-Instanz oder ein Artefakt gemacht",

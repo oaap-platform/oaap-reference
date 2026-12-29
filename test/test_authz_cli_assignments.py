@@ -156,9 +156,10 @@ def rows(out):
 
 
 print("Aufbau (durch dieselbe Kommandozeile)")
-r = c.post("/internal/authz/register", headers={"X-OAAP-Internal-Key":
-                                                "test-internal-key"},
-           json={"app": "vereinsportal", "version": "0.1.0", "declaration": {
+for tid in ("t-vp", "t-sgl"):      # 0.1.584: je Mandant
+    r = c.post("/internal/authz/register", headers={"X-OAAP-Internal-Key":
+                                                    "test-internal-key"},
+           json={"tenant": tid, "app": "vereinsportal", "version": "0.1.0", "declaration": {
                "objects": [{"key": "news", "title": "News",
                             "activities": ["read", "publish"],
                             "fields": [{"key": "area",

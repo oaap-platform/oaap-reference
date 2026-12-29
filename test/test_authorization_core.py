@@ -170,7 +170,8 @@ ok("eine entfernte Vorlage ist zerstoerend",
 
 print("Rollen, Sammlungen, Zuordnungen (Abschnitt 2.3)")
 S = az.empty_state()
-az.register(S, "vereinsportal", "0.1.0", DECL)
+for _t in ("T1", "T2"):
+    az.register(S, _t, "vereinsportal", "0.1.0", DECL)
 refuses("eine Rolle fuer eine App ohne Erklaerung",
         lambda: az.create_role(S, "T1", "andere", "trainer", "X"),
         "no authorization")
@@ -277,26 +278,26 @@ ok("Platzhalter ($context) steht nie in der Antwort",
 
 print("Die Erklaerung wird ersetzt")
 S2 = copy.deepcopy(S)
-kind, removed, impact = az.register(S2, "vereinsportal", "0.2.0", d4)
+kind, removed, impact = az.register(S2, "T1", "vereinsportal", "0.2.0", d4)
 ok("zerstoerende Aenderung ohne Bestaetigung: nichts geschrieben",
    kind == "destructive"
-   and S2["declarations"]["vereinsportal"]["version"] == "0.1.0")
+   and S2["tenant_declarations"]["T1"]["vereinsportal"]["version"] == "0.1.0")
 ok("... und die betroffene Rolle samt Zuordnungen wird genannt",
    impact.get("T1", {}).get("roles") == ["Trainer Jugend"]
    and impact["T1"]["assignments"] >= 1
-   and "T2" in impact, impact)
-kind, removed, impact = az.register(S2, "vereinsportal", "0.2.0", d4,
+   and "T2" not in impact, impact)
+kind, removed, impact = az.register(S2, "T1", "vereinsportal", "0.2.0", d4,
                                     confirm=True)
 ok("mit Bestaetigung wird geschrieben",
-   S2["declarations"]["vereinsportal"]["version"] == "0.2.0")
+   S2["tenant_declarations"]["T1"]["vereinsportal"]["version"] == "0.2.0")
 ok("eine additive Aenderung braucht keine Bestaetigung",
-   az.register(copy.deepcopy(S), "vereinsportal", "0.1.1", d2)[0]
+   az.register(copy.deepcopy(S), "T1", "vereinsportal", "0.1.1", d2)[0]
    == "additive")
-kind, removed, impact = az.withdraw(copy.deepcopy(S), "vereinsportal")
+kind, removed, impact = az.withdraw(copy.deepcopy(S), "T1", "vereinsportal")
 ok("ein Paket ohne den Abschnitt wird gezeigt, nicht still entfernt",
    kind == "destructive" and "T1" in impact)
 refuses("eine unsaubere Erklaerung wird nicht registriert",
-        lambda: az.register(copy.deepcopy(S), "x", "1", {"objects": 5}),
+        lambda: az.register(copy.deepcopy(S), "T1", "x", "1", {"objects": 5}),
         "not sound")
 
 print("Die Gruppen des Anbieters (RFC-0045 Abschnitt 5)")
@@ -317,7 +318,8 @@ DG = {
     ],
 }
 G = az.empty_state()
-az.register(G, "portal", "1", DG)
+for _t in ("T1", "T2"):
+    az.register(G, _t, "portal", "1", DG)
 r_leser = az.create_role(G, "T1", "portal", "leser", "Leser")
 r_obmann = az.create_role(G, "T1", "portal", "obmann", "Obmann")
 r_trainer = az.create_role(G, "T1", "portal", "trainer", "Trainer")

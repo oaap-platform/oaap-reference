@@ -6966,14 +6966,19 @@ def authz_register():
     """
     body = request.get_json(force=True, silent=True) or {}
     app_id = str(body.get("app") or "").strip()
+    # Since 0.1.584 a declaration belongs to ONE tenant: the one the package
+    # is installed in. Named, never assumed.
+    tenant = str(body.get("tenant") or "").strip()
+    if tenant not in known_tenants():
+        return {"error": "Welcher Mandant? 'tenant' nennen."}, 400
     with authz_rw() as st:
         try:
             if body.get("declaration") is None:
                 kind, removed, impact = authz.withdraw(
-                    st, app_id, confirm=bool(body.get("confirm")))
+                    st, tenant, app_id, confirm=bool(body.get("confirm")))
             else:
                 kind, removed, impact = authz.register(
-                    st, app_id, body.get("version"), body["declaration"],
+                    st, tenant, app_id, body.get("version"), body["declaration"],
                     confirm=bool(body.get("confirm")))
         except authz.AuthzError as e:
             return {"error": str(e)}, 400
@@ -6987,7 +6992,7 @@ def authz_register():
                      + ", ".join(row["roles"])
                      + f"; Zuordnungen: {row['assignments']}")
     if not impact:
-        audit("authz.register", "", app_id, who="root", role="root",
+        audit("authz.register", tenant, app_id, who="root", role="root",
               detail=f"{kind} v{body.get('version', '')}")
     return {"ok": True, "kind": kind, "removed": removed, "impact": impact}
 
@@ -7024,7 +7029,8 @@ def authz_declarations():
         return bad
     st = load_authz()
     out = []
-    for app_id, d in sorted(st["declarations"].items()):
+    for app_id in authz.registered_apps(st, tenant):
+        d = authz.registered(st, tenant, app_id)
         out.append({"app": app_id, "version": d["version"],
                     "declaration": d["declaration"],
                     "roles": sum(1 for r in st["roles"].values()
@@ -7331,7 +7337,8 @@ def authz_admin_effective():
     st = load_authz()
     today = datetime.now(timezone.utc).date()
     apps = sorted({i["app"] for i in st["instances"].values()
-                   if i["tenant"] == tenant and i["app"] in st["declarations"]})
+                   if i["tenant"] == tenant
+                   and authz.registered(st, tenant, i["app"])})
     rows = []
     for a in st["assignments"].values():
         if a["tenant"] != tenant or a["subject"] != uid:

@@ -120,7 +120,7 @@ with open(m.USERS_FILE, "w", encoding="utf-8") as f:
 c = m.app.test_client()
 H = {"X-OAAP-Internal-Key": "test-internal-key"}
 r = c.post("/internal/authz/register", headers=H, json={
-    "app": "vereinsportal", "version": "0.1.0", "declaration": {
+    "tenant": "t-a", "app": "vereinsportal", "version": "0.1.0", "declaration": {
         "objects": [{"key": "news", "title": "News", "activities": ["read"]}],
         "role_templates": [{"key": "leser", "title": "Leser",
                             "grants": [{"object": "news", "activities": ["read"]}]}]}})

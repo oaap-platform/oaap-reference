@@ -135,7 +135,7 @@ DECL = {
     ],
 }
 r = c.post("/internal/authz/register", headers=H, json={
-    "app": "vereinsportal", "version": "0.1.0", "declaration": DECL})
+    "tenant": "t-vp", "app": "vereinsportal", "version": "0.1.0", "declaration": DECL})
 assert r.status_code == 200, r.get_json()
 ANDERE = {"objects": [{"key": "x", "title": "X", "activities": ["read"],
                        "fields": [{"key": "team", "context": "Mannschaft"}]}],
@@ -143,7 +143,7 @@ ANDERE = {"objects": [{"key": "x", "title": "X", "activities": ["read"],
                               "grants": [{"object": "x", "activities": ["read"],
                                           "team": "$context"}]}]}
 r = c.post("/internal/authz/register", headers=H, json={
-    "app": "andere-app", "version": "0.1.0", "declaration": ANDERE})
+    "tenant": "t-vp", "app": "andere-app", "version": "0.1.0", "declaration": ANDERE})
 assert r.status_code == 200, r.get_json()
 
 users = m.load_users()

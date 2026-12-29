@@ -114,7 +114,7 @@ DECL = {"objects": [{"key": "news", "title": "News",
                                         "activities": ["read"],
                                         "team": "$context"}]}]}
 assert ic.post("/internal/authz/register", headers=HI, json={
-    "app": "vereinsportal", "version": "1", "declaration": DECL}
+    "tenant": "t-vp", "app": "vereinsportal", "version": "1", "declaration": DECL}
 ).status_code == 200
 with m.authz_rw() as st:
     st["instances"]["vp-prod"] = {"app": "vereinsportal", "tenant": "t-vp"}

@@ -21699,10 +21699,14 @@ def model_type_index():
     _model_ensure_schema()
     # only object types: a manifest binds an object type ('contributes' /
     # 'consumes' type), never an attribute or group type (0.1.481)
-    keys = _store_psql("SELECT key FROM oaap_model.type_definitions "
-                       "WHERE kind = 'object_types' ORDER BY key").stdout
-    return [{"key": k, "aliases": _model_aliases_of(k)}
-            for k in (l.strip() for l in keys.splitlines()) if k]
+    # and really ONE query: one per type took 7 s for 52 types (0.1.584)
+    rows = _store_psql(
+        "SELECT json_build_object('key', d.key, 'aliases', COALESCE("
+        "json_agg(a.alias ORDER BY a.alias) FILTER (WHERE a.alias IS NOT NULL), '[]')) "
+        "FROM oaap_model.type_definitions d "
+        "LEFT JOIN oaap_model.type_aliases a ON a.type_key = d.key "
+        "WHERE d.kind = 'object_types' GROUP BY d.key ORDER BY d.key").stdout
+    return [json.loads(line) for line in rows.splitlines() if line.strip()]
 
 
 def model_show(type_key):
@@ -27666,8 +27670,9 @@ def _authz_impact_lines(removed, impact):
     return lines
 
 
-def _authz_register_declaration(app_id, version, declaration, confirm=False):
+def _authz_register_declaration(tenant_id, app_id, version, declaration, confirm=False):
     """Hand a package's declaration to identity, BEFORE anything is built.
+    It counts for the tenant the package is installed in, and no other.
 
     A destructive change is not written unless the operator confirmed it;
     the install stops here and says whose roles would lose something
@@ -27676,8 +27681,8 @@ def _authz_register_declaration(app_id, version, declaration, confirm=False):
     it declared, and that is the same kind of change.
     """
     status, doc = _authz_call("POST", "/internal/authz/register", {
-        "app": app_id, "version": version, "declaration": declaration,
-        "confirm": bool(confirm)})
+        "tenant": tenant_id, "app": app_id, "version": version,
+        "declaration": declaration, "confirm": bool(confirm)})
     if status == 409:
         print(f"This version of '{app_id}' REMOVES something its earlier "
               "version declared for business authorization:")
@@ -27785,6 +27790,16 @@ def _authz_instance_record(name):
             return (json.load(f).get("instances") or {}).get(name) or {}
     except (OSError, ValueError):
         return {}
+
+
+def _authz_registered(tenant_id, app_id):
+    """The declaration the tenant has registered for the app, or None."""
+    try:
+        with open(AUTHZ_STATE_FILE, encoding="utf-8") as f:
+            return (authorization.registered(json.load(f), tenant_id, app_id)
+                    or {}).get("declaration")
+    except (OSError, ValueError):
+        return None
 
 
 def _authz_admin_open(name):
@@ -39381,7 +39396,7 @@ def cmd_install(args):
                 die(str(e))
             finally:
                 shutil.rmtree(probe, ignore_errors=True)
-            hard, confirm = envelope_review(inst, probed)
+            hard, confirm = envelope_review(inst, probed, name)
             # 0.1.328: an update FROM THE STORE never goes back -- also on
             # the test channel, where the deploy hook may be ahead of the
             # store (bdt on oaapx01: test 0.831, store 0.774)
@@ -39580,7 +39595,7 @@ def _install_from_dir(pkg, args, source):
     # widened a production instance without a word (measured 2026-11-09
     # with keycloak 0.1.7 on oaap-test). One gate, every path.
     if inst and not getattr(args, "envelope_checked", False):
-        hard, confirm = envelope_review(inst, m)
+        hard, confirm = envelope_review(inst, m, name)
         # The artifact's version sentence is not this path's rule: a
         # same-version redeploy from a directory is refused above for
         # production and is the normal case on test.
@@ -39657,25 +39672,15 @@ def _install_from_dir(pkg, args, source):
     if not is_artefact and not rehearsal:
         if authz_decl is not None:
             _authz_register_declaration(
-                app["id"], app["version"], authz_decl,
+                twin_tenant, app["id"], app["version"], authz_decl,
                 confirm=getattr(args, "confirm_authorization", False))
             print("NOTE: this app declares business authorization "
                   "(oaap.core.authorization 0.1) -- a tenant builds roles "
                   "from it with `oaap authz`.")
-        elif os.path.isfile(os.path.join(DATA_DIR, "data", "identity",
-                                         "authorization.json")):
-            try:
-                with open(os.path.join(DATA_DIR, "data", "identity",
-                                       "authorization.json"),
-                          encoding="utf-8") as _f:
-                    _had = app["id"] in (json.load(_f).get("declarations")
-                                         or {})
-            except (OSError, ValueError):
-                _had = False
-            if _had:
-                _authz_register_declaration(
-                    app["id"], app["version"], None,
-                    confirm=getattr(args, "confirm_authorization", False))
+        elif _authz_registered(twin_tenant, app["id"]):
+            _authz_register_declaration(
+                twin_tenant, app["id"], app["version"], None,
+                confirm=getattr(args, "confirm_authorization", False))
     if dm_section or contributes or consumes:
         text = declaration_text(contributes, consumes)
         if text:
@@ -48809,12 +48814,116 @@ def _storage_keys(storage):
     return {(s.get("name", ""), s.get("mount", "")) for s in (storage or [])}
 
 
-def envelope_review(inst, m):
+def _data_reach(entries):
+    """{(direction, type key): what of it} from bindings or resolved entries."""
+    return {(e["direction"], e["type_key"]):
+            (e.get("role") or "", e.get("group_key") or "", frozenset(e.get("fields") or []))
+            for e in entries}
+
+
+def data_widenings(bound, wanted):
+    """['reads <type>', 'writes <type> (...)'] -- what `wanted` reaches in the
+    tenant's twin beyond `bound`. Pure. No field list means every field."""
+    have, out = _data_reach(bound), []
+    for (direction, key), (role, group, fields) in sorted(_data_reach(wanted).items()):
+        verb = "reads" if direction == "consumes" else "writes"
+        old = have.get((direction, key))
+        if old is None:
+            out.append(f"{verb} {key}")
+        elif direction == "consumes":
+            if old[2] and not (fields and fields <= old[2]):
+                out.append(f"{verb} more of {key}: "
+                           + (", ".join(sorted(fields - old[2])) or "every field"))
+        elif role != "contributor" and old[0] == "contributor":
+            out.append(f"{verb} {key} as its owner")
+        elif group != old[1]:
+            out.append(f"{verb} {key} in group {group or 'none (any)'}")
+    return out
+
+
+def _manifest_reach(m, index, bound=()):
+    """The manifest's contributes/consumes with the type each word means here
+    (as model_bind_declarations resolves it). A word that is not one type of
+    this node keeps its own name; a type the package itself brings and nobody
+    registered yet holds nothing and is left out."""
+    dm = m.get("data_model") or {}
+    own = {t.get("key") for t in (dm.get("object_types") or []) if isinstance(t, dict)}
+    has = {(b["direction"], b["type_key"]) for b in bound}
+    out = []
+    for direction in ("consumes", "contributes"):
+        for e in m.get(direction) or []:
+            if not isinstance(e, dict) or not e.get("type"):
+                continue        # the validator refuses it by name
+            word = str(e["type"])
+            cands = bind_candidates(word, index)
+            if len(cands) > 1:  # told apart by --bind at the first install
+                cands = [c for c in cands if (direction, c) in has] or cands
+            if not cands and word in own:
+                continue
+            out.append({"direction": direction,
+                        "type_key": cands[0] if len(cands) == 1 else word,
+                        "role": e.get("role", ""), "group_key": e.get("group", ""),
+                        "fields": e.get("fields") or []})
+    return out
+
+
+# The keys a manifest asks for by a section of its own, and what each opens.
+ENVELOPE_KEYS = (
+    ("OAAP_AUTHZ_ADMIN_KEY", lambda m: authz_split_section(m.get("authorization"))[1],
+     "administers the tenant's business authorization"),
+    ("OAAP_CASES_KEY", lambda m: cases_submit_wanted(m), "opens cases"),
+    ("OAAP_PEOPLE_KEY", lambda m: people_wanted(m), "reads and invites people"),
+    ("OAAP_SHORTLINKS_KEY", lambda m: shortlinks_wanted(m), "makes short links"),
+    ("OAAP_MCP_SOURCES_KEY", lambda m: mcp_sources_wanted(m), "reads the MCP sources"),
+    ("OAAP_MCP_CLIENT_KEY", lambda m: mcp_client_wanted(m), "calls MCP gateways for people"),
+    ("OAAP_AI_CLIENT_KEY", lambda m: ai_client_wanted(m), "calls AI gateways for people"),
+)
+
+
+def reach_review(name, inst, m):
+    """What the package may reach INSIDE the platform beyond what the instance
+    `name` reaches now, as sentences (0.1.584). Until then the envelope knew
+    routes, endpoints and storage only: a deploy token could add `consumes`
+    and read the tenant's twin without anyone having seen it."""
+    out = []
+    if (m.get("consumes") or m.get("contributes")) and has_profile("store"):
+        if not _store_running():
+            out.append("the data it reads or writes cannot be compared now "
+                       "(the store does not answer)")
+        else:
+            bound = model_bindings_of(name)
+            data = data_widenings(bound, _manifest_reach(m, model_type_index(), bound))
+            if data:
+                out.append("reaches more of the tenant's data: " + "; ".join(data))
+    ev = m.get("events") if isinstance(m.get("events"), dict) else {}
+    had = {s.get("type") for s in (inst.get("events") or {}).get("subscribes") or []}
+    more = {str(s.get("type") if isinstance(s, dict) else s)
+            for s in ev.get("subscribes") or []} - had
+    if more:
+        out.append("receives events it did not receive before: " + ", ".join(sorted(more)))
+    env = load_env(name, inst)
+    keys = [what for key, asks, what in ENVELOPE_KEYS if key not in env and asks(m)]
+    if keys:
+        out.append("gets a key of the platform it did not have: it " + "; ".join(keys))
+    # A TEST instance shares the declaration of its tenant's production
+    # instance: what it adds to a role people hold already counts there too.
+    if inst.get("channel") == "test":
+        more = authorization.widened(
+            _authz_registered(resolve_tenant(inst.get("tenant")), m["app"]["id"]),
+            authz_split_section(m.get("authorization"))[0])
+        if more:
+            out.append("existing business roles would allow more: " + ", ".join(more))
+    return out
+
+
+def envelope_review(inst, m, name=""):
     """What a deployment may do on its own, and what needs a person.
 
     RFC-0019 §3: a deploy token redeploys within the envelope already
     granted to the instance; anything that WIDENS the envelope requires
     a human. Returns (hard, confirm) — two lists of sentences.
+    `name` is the instance's key; with it, what the package reaches inside
+    the platform is weighed too (reach_review).
     """
     hard, confirm = [], []
     app = m["app"]
@@ -48843,6 +48952,8 @@ def envelope_review(inst, m):
     if new_st:
         confirm.append("new storage mounts: "
                        + ", ".join(sorted(s[0] for s in new_st)))
+    if name:
+        confirm += reach_review(name, inst, m)
     return hard, confirm
 
 
@@ -49082,7 +49193,7 @@ def announce_artifact(name, manifest_text, artifact_sha, artifact_bytes,
     # for IS the envelope the administrator agreed to when they issued
     # the grant. Reviewing it against nothing would refuse every first
     # package that declares a public route.
-    hard, confirm = ([], []) if creating else envelope_review(inst, m)
+    hard, confirm = ([], []) if creating else envelope_review(inst, m, name)
     if hard:
         raise ArtifactRejected("; ".join(hard))
     manifest_sha = hashlib.sha256(manifest_text.encode()).hexdigest()
@@ -49450,7 +49561,7 @@ def promotion_review(reg, source, target_name):
                 "production takes a higher version only. Going back is a "
                 f"rollback ('oaap app artifact rollback {target_name}'), "
                 "which is a different and deliberate act")
-        hard, confirm = envelope_review(target, m)
+        hard, confirm = envelope_review(target, m, _key)
         # Hard refusals of RFC-0019 §3 do not apply here the way they do
         # to a token: an app id change is caught above, and the version
         # rule is production's own. What remains is the widening, and a
@@ -49680,6 +49791,12 @@ def sideload_envelope(m):
     st = _storage_keys(m.get("storage"))
     if st:
         notes.append("storage mounts: " + ", ".join(sorted(s[0] for s in st)))
+    data = declaration_text(m.get("contributes"), m.get("consumes"))
+    if data:
+        notes.append("the tenant's data: " + data)
+    keys = [what for _key, asks, what in ENVELOPE_KEYS if asks(m)]
+    if keys:
+        notes.append("gets keys of the platform: it " + "; ".join(keys))
     return notes
 
 
@@ -49797,7 +49914,7 @@ def sideload_review(reg, zip_path, tenant, target_name, path=""):
             "takes a higher version only. Going back is a rollback "
             f"('oaap app artifact rollback {target_name}'), which is a "
             "different and deliberate act")
-    hard, confirm = envelope_review(existing, m)
+    hard, confirm = envelope_review(existing, m, key)
     # The hard refusals of RFC-0019 §3 do not apply the way they do to a
     # token: the app-id change and the version rule are both answered
     # above, in production's own words. What remains is the widening,
